@@ -43,8 +43,11 @@ jobs:
           python3 scripts/update_d1v_formula.py
           brew style Formula/d1v.rb
           brew trust --formula d1vai/tap/d1v
-          brew install --formula Formula/d1v.rb
-          brew test d1v
+          # Newer Homebrew refuses to install a formula from a file path, so
+          # install the edited formula by its tap name. Auto-update is off so
+          # brew does not reset the tap and drop the local edit.
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --formula d1vai/tap/d1v
+          brew test d1vai/tap/d1v
           git config user.name github-actions
           git config user.email github-actions@github.com
           git checkout -b "update-d1v-${version}"
