@@ -30,7 +30,9 @@ impl Confirm {
     pub fn prompt(self) -> Result<bool, Error> {
         let mut selected = self.default;
         let options = [t!("confirm-yes"), t!("confirm-no")];
-        let mut term = Terminal::new(1)?;
+        let Some(mut term) = Terminal::open(1) else {
+            return super::line::confirm(&self.label, self.default);
+        };
 
         loop {
             let idx = usize::from(!selected);

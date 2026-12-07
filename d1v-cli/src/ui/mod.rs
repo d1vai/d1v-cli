@@ -1,6 +1,7 @@
 pub mod confirm;
 pub mod input;
 pub mod keys;
+pub mod line;
 pub mod password;
 pub mod prompt;
 pub mod select;
@@ -22,7 +23,7 @@ use ratatui::buffer::Buffer;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use ratatui::{TerminalOptions, Viewport, backend::CrosstermBackend};
-use std::io::{self, Stdout, Write};
+use std::io::{self, IsTerminal, Stdout, Write};
 use tracing::debug;
 use unicode_width::UnicodeWidthStr;
 
@@ -65,6 +66,25 @@ impl Terminal {
         })?;
 
         Ok(Self { inner, height })
+    }
+
+    /// Like [`Self::new`], but returns `None` when the inline viewport cannot
+    /// be used, so the caller can fall back to the plain [`line`] prompts.
+    ///
+    /// The inline viewport reads the cursor position by writing `ESC [ 6 n`
+    /// to stdout and waiting for the reply on stdin. That fails when stdout
+    /// is not a terminal (the query goes into the pipe) or when the terminal
+    /// does not answer within crossterm's 2s timeout.
+    pub fn open(height: u16) -> Option<Self> {
+        if !io::stdout().is_terminal() {
+            debug!("stdout is not a terminal; using line-mode prompts");
+            return None;
+        }
+        Self::new(height)
+            .inspect_err(|err| {
+                debug!("inline terminal unavailable, using line-mode prompts: {err}")
+            })
+            .ok()
     }
 
     /// Adjusts the viewport height, clearing stale content beforehand.

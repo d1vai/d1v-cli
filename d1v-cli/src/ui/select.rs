@@ -230,9 +230,17 @@ impl<T> Select<T> {
             .collect();
 
         let visible_count = n.min(MAX_VISIBLE_OPTIONS);
-        let mut term = Terminal::new(
+        let Some(mut term) = Terminal::open(
             as_u16(visible_count) + 6 + if self.description.is_some() { 2 } else { 0 },
-        )?;
+        ) else {
+            let idx = super::line::select(
+                &self.label,
+                self.description.as_deref(),
+                &display,
+                self.default,
+            )?;
+            return Ok(self.options.remove(idx).value);
+        };
 
         loop {
             let hint = if state.exit_pending {
