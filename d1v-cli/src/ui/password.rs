@@ -64,7 +64,12 @@ fn read_password(
     validator: Option<&Validator>,
 ) -> Result<SecretString, Error> {
     let mut error = error;
-    let mut term = Terminal::new(if error.is_some() { 2 } else { 1 })?;
+    let Some(mut term) = Terminal::open(if error.is_some() { 2 } else { 1 }) else {
+        if let Some(msg) = error {
+            eprintln!("  {}{msg}", crate::symbols::ERROR_PREFIX);
+        }
+        return super::line::password(label, validator);
+    };
 
     loop {
         let mut input = InputState::new();

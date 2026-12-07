@@ -9,7 +9,8 @@ use super::widgets::{Answered, Canceled, Pending};
 use crate::error::Error;
 
 pub struct PendingPrompt {
-    term: Terminal,
+    /// `None` when the prompt ran in line mode; there is nothing to redraw.
+    term: Option<Terminal>,
     label: String,
     display: String,
     value: String,
@@ -23,10 +24,21 @@ impl PendingPrompt {
         value: impl Into<String>,
     ) -> Self {
         Self {
-            term,
+            term: Some(term),
             label: label.into(),
             display: display.into(),
             value: value.into(),
+        }
+    }
+
+    /// A prompt answered in line mode, without an inline terminal.
+    pub fn detached(label: impl Into<String>, value: impl Into<String>) -> Self {
+        let value = value.into();
+        Self {
+            term: None,
+            label: label.into(),
+            display: value.clone(),
+            value,
         }
     }
 
@@ -36,13 +48,17 @@ impl PendingPrompt {
 
     /// Marks the prompt as answered and returns the collected value.
     pub fn commit(mut self) -> String {
-        self.term.commit(&Answered::new(&self.label, &self.display));
+        if let Some(term) = &mut self.term {
+            term.commit(&Answered::new(&self.label, &self.display));
+        }
         self.value
     }
 
     /// Marks the prompt as canceled and discards the value.
     pub fn dismiss(mut self) {
-        self.term.commit(&Canceled::new(&self.label, &self.display));
+        if let Some(term) = &mut self.term {
+            term.commit(&Canceled::new(&self.label, &self.display));
+        }
     }
 
     /// Like [`spin`](Self::spin), but commits on `Ok` and dismisses on `Err`.
@@ -65,11 +81,17 @@ impl PendingPrompt {
 
     /// Animates a spinner while `task` runs, catching Ctrl+C as [`Error::Canceled`].
     pub async fn spin<T>(mut self, task: impl Future<Output = T>) -> Result<(Self, T), Error> {
+        let Some(term) = self.term.as_mut() else {
+            // Line mode: no viewport to animate, just wait for the task.
+            return tokio::select! {
+                result = task => Ok((self, result)),
+                _ = tokio::signal::ctrl_c() => Err(Error::Canceled),
+            };
+        };
         let _ = terminal::disable_raw_mode();
 
         // Extra line below spinner as visual "Enter pressed" feedback.
-        let _ = self
-            .term
+        let _ = term
             .set_viewport_height(2)
             .inspect_err(|err| tracing::debug!("failed to expand viewport: {err}"));
 
@@ -77,7 +99,7 @@ impl PendingPrompt {
         let interval = rattler.interval();
 
         // Render the first frame immediately.
-        let _ = self.term.render(&Pending::new(
+        let _ = term.render(&Pending::new(
             &self.label,
             &self.display,
             rattler.current_frame(),
@@ -94,7 +116,7 @@ impl PendingPrompt {
                 result = &mut task => break Ok(result),
                 _ = tokio::signal::ctrl_c() => break Err(()),
                 _ = timer.tick() => {
-                    let _ = self.term.render(&Pending::new(
+                    let _ = term.render(&Pending::new(
                         &self.label,
                         &self.display,
                         rattler.current_frame(),

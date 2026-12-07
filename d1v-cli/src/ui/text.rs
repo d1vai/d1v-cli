@@ -36,7 +36,10 @@ impl Text {
     pub fn prompt_pending(self) -> Result<PendingPrompt, Error> {
         let mut input = InputState::new();
         let mut error: Option<String> = None;
-        let mut term = Terminal::new(1)?;
+        let Some(mut term) = Terminal::open(1) else {
+            let value = super::line::text(&self.label, self.validator.as_deref())?;
+            return Ok(PendingPrompt::detached(self.label, value));
+        };
 
         loop {
             loop {
