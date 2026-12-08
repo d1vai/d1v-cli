@@ -321,6 +321,7 @@ async fn github_ops_pull_workspace() {
             "proj_123",
             &PullWorkspaceRequest {
                 branch: Some("dev".to_string()),
+                only_if_running: None,
             },
         )
         .await

@@ -360,6 +360,22 @@ d1v auth login
 | Expose | Publish a local HTTP port temporarily | `d1v expose 3000` |
 | Runtime | Pair and run a local runtime | `d1v agent pair` |
 
+### Create A New App
+
+```sh
+d1v create my-app                       # default template: remix-neon-auth-pay
+d1v create my-app --template html-template
+```
+
+Creates a cloud development environment without starting a cloud container,
+clones the template into `./my-app`, binds the directory and writes `.env`.
+git is required; the installer warns when it is missing.
+
+Inside a bound git workspace, `d1v deploy preview|prod` and `d1v --preview`
+push local commits, upload new `.env` keys (platform-managed keys are never
+uploaded), and deploy the pushed commit from GitHub without the cloud
+container. Use `--remote-workspace` to deploy the cloud workspace instead.
+
 ### Initialize A Development Environment
 
 `d1v init` first checks `.env` for `D1V_PROJECT_ID`. For an existing project it

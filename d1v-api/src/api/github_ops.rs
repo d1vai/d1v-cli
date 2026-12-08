@@ -20,12 +20,15 @@ impl Client {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PullWorkspaceRequest {
     pub branch: Option<String>,
+    /// Only sync when the cloud workspace container is already running.
+    pub only_if_running: Option<bool>,
 }
 
 #[skip_serializing_none]
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PullWorkspaceResponse {
     pub success: Option<bool>,
+    pub skipped: Option<bool>,
     pub message: Option<String>,
     pub commit_hash: Option<String>,
     pub branch: Option<String>,

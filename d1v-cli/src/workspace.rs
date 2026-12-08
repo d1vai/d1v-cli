@@ -894,6 +894,7 @@ fn resolve_template(
 /// and binds the directory with `.d1v/project.json` and `.env`.
 pub async fn create(ctx: &Context, args: CreateArgs) -> Result<()> {
     validate_app_name(&args.app_name)?;
+    ensure_git_available()?;
     let parent = fs::canonicalize(&args.dir)
         .with_context(|| format!("failed to resolve {}", args.dir.display()))?;
     let root = parent.join(&args.app_name);
@@ -1157,6 +1158,7 @@ async fn sync_workspace(
     dry_run: bool,
     operation: &'static str,
 ) -> Result<()> {
+    ensure_git_available()?;
     let target = match path {
         Some(path) => fs::canonicalize(path)?,
         None => std::env::current_dir()?,
@@ -1253,25 +1255,16 @@ async fn sync_workspace(
         metadata.remote_revision = Some(head.clone());
         metadata.last_pull_revision = Some(head);
     } else {
-        if dirty {
-            let commit_message = generate_commit_message(&workspace_root).await?;
-            git_stage_all(&workspace_root)?;
-            git_commit_all(&workspace_root, &commit_message)?;
-        }
-        with_temp_git_credentials(&workspace_root, repo_url, &credential, |config| {
-            git_push_head(&workspace_root, repo_url, branch, Some(config))
-        })?;
-        let _ = ctx
-            .client
-            .github_ops()
-            .pull_workspace(
-                &project_id,
-                &PullWorkspaceRequest {
-                    branch: Some(branch.to_string()),
-                },
-            )
-            .await?;
-        let head = git_head_revision(&workspace_root)?;
+        let head = commit_and_push(
+            ctx,
+            &workspace_root,
+            &project_id,
+            repo_url,
+            branch,
+            &credential,
+            dirty,
+        )
+        .await?;
         metadata.remote_revision = Some(head.clone());
         metadata.last_push_revision = Some(head);
     }
@@ -1308,6 +1301,281 @@ async fn sync_workspace(
             status: &done_status,
         },
     )
+}
+
+/// Commits pending changes (when `dirty`), pushes HEAD to the project branch,
+/// and asks the server to sync the cloud workspace only if its container is
+/// already running. Returns the pushed HEAD revision.
+async fn commit_and_push(
+    ctx: &Context,
+    root: &Path,
+    project_id: &str,
+    repo_url: &str,
+    branch: &str,
+    credential: &GitHubProjectGitCredential,
+    dirty: bool,
+) -> Result<String> {
+    if dirty {
+        let commit_message = generate_commit_message(root).await?;
+        git_stage_all(root)?;
+        git_commit_all(root, &commit_message)?;
+    }
+    with_temp_git_credentials(root, repo_url, credential, |config| {
+        git_push_head(root, repo_url, branch, Some(config))
+    })
+    .map_err(|error| {
+        anyhow!(
+            "{error}\nThe remote branch `{branch}` may have newer commits (for example from the cloud workspace). Run `d1v pull` first, then retry."
+        )
+    })?;
+    if let Err(error) = ctx
+        .client
+        .github_ops()
+        .pull_workspace(
+            project_id,
+            &PullWorkspaceRequest {
+                branch: Some(branch.to_string()),
+                only_if_running: Some(true),
+            },
+        )
+        .await
+    {
+        ctx.message(format!(
+            "Pushed, but syncing the running cloud workspace failed: {error}"
+        ));
+    }
+    git_head_revision(root)
+}
+
+/// Fails with install instructions when git is not available.
+pub fn ensure_git_available() -> Result<()> {
+    let available = Command::new("git")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if available {
+        return Ok(());
+    }
+    let hint = if cfg!(target_os = "macos") {
+        "Install it with `xcode-select --install` or `brew install git`."
+    } else if cfg!(target_os = "windows") {
+        "Install it with `winget install --id Git.Git -e` or from https://git-scm.com/download/win."
+    } else {
+        "Install it with your package manager, e.g. `sudo apt install git` or `sudo dnf install git`."
+    };
+    Err(anyhow!("git is required for this command but was not found. {hint}").into())
+}
+
+/// Code that was pushed to the project repository and is ready to deploy.
+pub struct GitHubDeploySource {
+    pub project_id: String,
+    pub commit: String,
+    pub branch: String,
+    pub root: PathBuf,
+}
+
+/// When the current directory is a bound git workspace (for `expected_project_id`
+/// if given), commits and pushes local changes so the server can deploy them from
+/// GitHub without the cloud container. Returns `None` when the directory is not
+/// a bound git workspace, so callers can fall back to the cloud workspace.
+pub async fn push_for_deploy(
+    ctx: &Context,
+    expected_project_id: Option<&str>,
+) -> Result<Option<GitHubDeploySource>> {
+    let cwd = std::env::current_dir()?;
+    let Some(root) = find_workspace_root(&cwd)? else {
+        return Ok(None);
+    };
+    let mut metadata = read_workspace_metadata(&root)?;
+    let Some(project_id) = metadata
+        .project_id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return Ok(None);
+    };
+    if expected_project_id.is_some_and(|expected| expected != project_id) {
+        return Ok(None);
+    }
+    ensure_git_available()?;
+    if !is_git_repository(&root)? {
+        return Ok(None);
+    }
+
+    let access = ctx
+        .client
+        .github_app()
+        .project_cli_access(&project_id)
+        .await?;
+    if !access.can_push {
+        return Err(anyhow!("{}", sync_status_message("push", &access, true, false)).into());
+    }
+    let repo_url = access
+        .repository_url
+        .clone()
+        .ok_or_else(|| anyhow!("project repository URL is missing"))?;
+    let branch = access
+        .current_branch
+        .clone()
+        .or_else(|| access.default_branch.clone())
+        .ok_or_else(|| anyhow!("project branch metadata is missing"))?;
+    let credential = ctx
+        .client
+        .github_app()
+        .project_git_credential(&project_id)
+        .await?;
+    let dirty = git_is_dirty(&root)?;
+    ctx.info(format!("Pushing local commits to {branch}"));
+    let commit = commit_and_push(
+        ctx,
+        &root,
+        &project_id,
+        &repo_url,
+        &branch,
+        &credential,
+        dirty,
+    )
+    .await?;
+    metadata.remote_revision = Some(commit.clone());
+    metadata.last_push_revision = Some(commit.clone());
+    metadata.updated_at = Timestamp::now().to_string();
+    write_workspace_metadata(&root, &metadata)?;
+    Ok(Some(GitHubDeploySource {
+        project_id,
+        commit,
+        branch,
+        root,
+    }))
+}
+
+/// Keys provisioned and owned by the platform; local values never overwrite them.
+fn is_platform_managed_env_key(key: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "D1V_",
+        "DATABASE_",
+        "PAY_",
+        "STORAGE_",
+        "RESEND_",
+        "NEON_",
+        "PG",
+    ];
+    key == "DATABASE_URL" || PREFIXES.iter().any(|prefix| key.starts_with(prefix))
+}
+
+/// Which local `.env` entries should be uploaded to the cloud project.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EnvUploadPlan {
+    added: Vec<(String, String)>,
+    changed: Vec<(String, String)>,
+}
+
+fn plan_env_upload(
+    local: &HashMap<String, String>,
+    cloud: &HashMap<String, String>,
+) -> EnvUploadPlan {
+    let mut plan = EnvUploadPlan::default();
+    let mut keys = local.keys().collect::<Vec<_>>();
+    keys.sort();
+    for key in keys {
+        let value = &local[key];
+        if value.is_empty() || is_platform_managed_env_key(key) {
+            continue;
+        }
+        match cloud.get(key) {
+            None => plan.added.push((key.clone(), value.clone())),
+            Some(existing) if existing != value => plan.changed.push((key.clone(), value.clone())),
+            Some(_) => {}
+        }
+    }
+    plan
+}
+
+fn env_line(key: &str, value: &str) -> String {
+    let needs_quotes = value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch == '#' || ch == '"');
+    if needs_quotes {
+        format!(
+            "{key}=\"{}\"\n",
+            value.replace('\\', "\\\\").replace('"', "\\\"")
+        )
+    } else {
+        format!("{key}={value}\n")
+    }
+}
+
+/// Uploads variables the user added to the local `.env` so the deployment sees
+/// them. New keys are uploaded; changed keys are uploaded only after an
+/// interactive confirmation. Platform-managed keys are never uploaded.
+/// Returns the number of variables uploaded.
+pub async fn sync_local_env_to_cloud(
+    ctx: &Context,
+    root: &Path,
+    project_id: &str,
+) -> Result<usize> {
+    let content = match fs::read_to_string(root.join(".env")) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let local = parse_env_content(&content);
+    let cloud = ctx
+        .client
+        .project(project_id)
+        .env()
+        .vars(true)
+        .await?
+        .into_iter()
+        .map(|variable| (variable.key, variable.value.unwrap_or_default()))
+        .collect::<HashMap<_, _>>();
+    let plan = plan_env_upload(&local, &cloud);
+
+    let mut upload = plan.added;
+    if !plan.changed.is_empty() {
+        if std::io::stdin().is_terminal() {
+            for (key, value) in plan.changed {
+                let replace = Confirm::new(format!(
+                    "{key} differs from the cloud value. Upload the local value?"
+                ))
+                .default(false)
+                .prompt()?;
+                if replace {
+                    upload.push((key, value));
+                }
+            }
+        } else {
+            let keys = plan
+                .changed
+                .iter()
+                .map(|(key, _)| key.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            ctx.message(format!(
+                "Kept cloud values for {keys}; update them with `d1v env set` if the local value should be deployed."
+            ));
+        }
+    }
+    if upload.is_empty() {
+        return Ok(0);
+    }
+    let body = upload
+        .iter()
+        .map(|(key, value)| env_line(key, value))
+        .collect::<String>();
+    ctx.client
+        .project(project_id)
+        .env()
+        .import_vars(body, true)
+        .await?;
+    let keys = upload
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    ctx.info(format!("Uploaded environment variables: {keys}"));
+    Ok(upload.len())
 }
 
 fn workspace_file_path(root: &Path) -> PathBuf {
@@ -2180,6 +2448,44 @@ fn detect_package_manager(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn env_upload_plan_skips_platform_keys_and_splits_new_and_changed() {
+        let local = env_map(&[
+            ("DATABASE_URL", "postgres://local"),
+            ("D1V_PAI_API_KEY", "local"),
+            ("PAY_API_TOKEN", "local"),
+            ("MY_FLAG", "on"),
+            ("THEME", "dark"),
+            ("SAME", "1"),
+            ("EMPTY", ""),
+        ]);
+        let cloud = env_map(&[
+            ("DATABASE_URL", "postgres://cloud"),
+            ("THEME", "light"),
+            ("SAME", "1"),
+        ]);
+        let plan = plan_env_upload(&local, &cloud);
+        assert_eq!(plan.added, vec![("MY_FLAG".to_string(), "on".to_string())]);
+        assert_eq!(
+            plan.changed,
+            vec![("THEME".to_string(), "dark".to_string())]
+        );
+    }
+
+    #[test]
+    fn env_line_quotes_values_that_need_it() {
+        assert_eq!(env_line("A", "plain"), "A=plain\n");
+        assert_eq!(env_line("B", "has space"), "B=\"has space\"\n");
+        assert_eq!(env_line("C", "say \"hi\""), "C=\"say \\\"hi\\\"\"\n");
+    }
+
     fn template(repo: &str) -> d1v_api::api::projects::Template {
         d1v_api::api::projects::Template {
             template_repo: repo.to_string(),

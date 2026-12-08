@@ -98,6 +98,46 @@ need_cmd mktemp
 need_cmd install
 need_cmd shasum
 
+# git is needed by `d1v create`, `d1v push/pull` and local deploys. Missing git
+# only produces a warning so the rest of the CLI can still be installed.
+git_available() {
+  if [ "$(uname -s)" = "Darwin" ] && [ "$(command -v git 2>/dev/null)" = "/usr/bin/git" ]; then
+    # /usr/bin/git is a stub until the Command Line Tools are installed;
+    # calling it would pop up an installer dialog.
+    xcode-select -p >/dev/null 2>&1 || return 1
+  fi
+  command -v git >/dev/null 2>&1 && git --version >/dev/null 2>&1
+}
+
+warn_missing_git() {
+  echo "" >&2
+  echo "Warning: git was not found. d1v needs git for 'd1v create', 'd1v push/pull' and local deploys." >&2
+  case "$(uname -s)" in
+    Darwin)
+      echo "  Install it with: xcode-select --install   (or: brew install git)" >&2
+      ;;
+    Linux)
+      if command -v apt-get >/dev/null 2>&1; then
+        echo "  Install it with: sudo apt-get install -y git" >&2
+      elif command -v dnf >/dev/null 2>&1; then
+        echo "  Install it with: sudo dnf install -y git" >&2
+      elif command -v yum >/dev/null 2>&1; then
+        echo "  Install it with: sudo yum install -y git" >&2
+      elif command -v apk >/dev/null 2>&1; then
+        echo "  Install it with: sudo apk add git" >&2
+      elif command -v pacman >/dev/null 2>&1; then
+        echo "  Install it with: sudo pacman -S git" >&2
+      else
+        echo "  Install it with your system package manager." >&2
+      fi
+      ;;
+    *)
+      echo "  Download it from: https://git-scm.com/downloads" >&2
+      ;;
+  esac
+  echo "" >&2
+}
+
 has_coding_agent() {
   command -v codex >/dev/null 2>&1 || command -v claude >/dev/null 2>&1
 }
@@ -247,6 +287,10 @@ fi
 
 if [ -n "$SKILL_TARGET" ]; then
   "$INSTALL_DIR/d1v" skill install --agent "$SKILL_TARGET"
+fi
+
+if ! git_available; then
+  warn_missing_git
 fi
 
 cat <<EOF

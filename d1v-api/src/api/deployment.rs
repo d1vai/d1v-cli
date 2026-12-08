@@ -184,6 +184,22 @@ impl DeploymentApi {
             .await
     }
 
+    /// Triggers a preview deployment that builds the code already pushed to
+    /// the project repository, without using the cloud workspace container.
+    /// `git_ref` pins the expected commit; the server rejects a mismatch.
+    pub async fn preview_from_github(
+        &self,
+        project_id: impl AsRef<str>,
+        git_ref: Option<&str>,
+    ) -> Result<DeploymentResponse, Error> {
+        self.client
+            .post(format!("/api/deployment/{}/preview", project_id.as_ref()))
+            .query(&[("source", "github")])
+            .query_if_some("git_ref", git_ref)
+            .ok()
+            .await
+    }
+
     pub async fn production(
         &self,
         project_id: impl AsRef<str>,

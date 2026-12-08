@@ -28,6 +28,18 @@ If authentication is missing, ask the user to run `d1v auth login`. Do not ask
 them to paste a token into chat or a command line. An API key supplied through a
 secure standard-input workflow can be used with `d1v auth login --api-key`.
 
+## Create a new app
+
+```bash
+d1v create <app_name>                          # template: remix-neon-auth-pay
+d1v create <app_name> --template <template>    # see `d1v project templates`
+```
+
+Creates a cloud development environment (no cloud container is started),
+clones the template into `./<app_name>`, binds it, and writes `.env`. Requires
+git. Use `--no-database`, `--no-pay`, `--no-pai`, `--no-storage`, `--no-email`
+to skip integrations.
+
 ## Bind a local workspace
 
 ```bash
@@ -91,6 +103,14 @@ d1v deploy preview <project_id> --format json
 d1v deploy status <project_id> --format json
 d1v deploy history <project_id> --environment preview --format json
 ```
+
+Inside a bound git workspace, `d1v deploy preview|prod` (and `d1v --preview`)
+first commits and pushes local changes, uploads `.env` keys that the cloud
+project does not have yet (platform keys such as `DATABASE_URL`, `D1V_*`,
+`PAY_*` are never uploaded; changed values need interactive confirmation), and
+then deploys the pushed commit from GitHub without the cloud container. Pass
+`--remote-workspace` to deploy the cloud workspace's code instead. If the push
+is rejected, run `d1v pull` and retry; never force-push.
 
 `d1v deploy preview` waits for the deployment's terminal state. Report success
 only when it returns READY, and use its `production_url` when present, otherwise

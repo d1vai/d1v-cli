@@ -174,9 +174,19 @@ async fn resolve_project(ctx: &Context, path: &Path) -> Result<String> {
 pub async fn run(ctx: &Context, preview: bool) -> Result<()> {
     let path = std::env::current_dir()?;
     let project_id = resolve_project(ctx, &path).await?;
-    merge_cloud_env(ctx, &path, &project_id).await?;
+    // A bound git workspace deploys its pushed commits from GitHub (no cloud
+    // container); otherwise fall back to the cloud workspace.
+    let source = crate::deploy::prepare_local_source(ctx, Some(&project_id), false).await?;
+    if source.is_none() {
+        merge_cloud_env(ctx, &path, &project_id).await?;
+    }
     let deployment = if preview {
-        crate::deploy::wait_for_preview(ctx, &project_id).await?
+        crate::deploy::wait_for_preview(
+            ctx,
+            &project_id,
+            source.as_ref().map(|source| source.commit.as_str()),
+        )
+        .await?
     } else {
         let release = crate::deploy::production_release(ctx, &project_id).await?;
         d1v_api::DeploymentResponse {

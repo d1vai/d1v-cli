@@ -15,12 +15,57 @@ use crate::text::{Field, Fields, Line, Span, Table, TableRow, Text};
 use crate::theme;
 use crate::ui::{Confirm, Select, SelectOption};
 
-pub async fn wait_for_preview(ctx: &Context, project_id: &str) -> Result<DeploymentResponse> {
+/// Pushes local commits and uploads new `.env` variables when the current
+/// directory is a bound git workspace, so the deployment builds from GitHub
+/// without the cloud workspace container. Returns `None` to fall back to
+/// deploying the cloud workspace (or when `remote_workspace` is set).
+pub async fn prepare_local_source(
+    ctx: &Context,
+    project_id: Option<&str>,
+    remote_workspace: bool,
+) -> Result<Option<crate::workspace::GitHubDeploySource>> {
+    if remote_workspace {
+        return Ok(None);
+    }
+    let Some(source) = crate::workspace::push_for_deploy(ctx, project_id).await? else {
+        return Ok(None);
+    };
+    crate::workspace::sync_local_env_to_cloud(ctx, &source.root, &source.project_id).await?;
+    Ok(Some(source))
+}
+
+fn same_commit(actual: Option<&str>, expected: &str) -> bool {
+    actual.is_some_and(|actual| {
+        !actual.is_empty() && (actual.starts_with(expected) || expected.starts_with(actual))
+    })
+}
+
+pub async fn wait_for_preview(
+    ctx: &Context,
+    project_id: &str,
+    expected_commit: Option<&str>,
+) -> Result<DeploymentResponse> {
     let progress = ctx.deployment_progress();
-    let started = ctx.client.deployment().preview(project_id).await?;
+    let started = match expected_commit {
+        Some(commit) => {
+            ctx.client
+                .deployment()
+                .preview_from_github(project_id, Some(commit))
+                .await?
+        }
+        None => ctx.client.deployment().preview(project_id).await?,
+    };
     let deployment_id = started.deployment_id.clone();
     for _ in 0..300 {
         let status = ctx.client.deployment().preview_status(project_id).await?;
+        // A GitHub deployment is identified by its commit; earlier deployments
+        // still reported by the status endpoint are ignored.
+        if let Some(expected) = expected_commit
+            && !same_commit(status.commit_hash.as_deref(), expected)
+        {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
         let message = status.message.to_ascii_uppercase();
         if message.contains("READY") && !message.contains("NOT_READY") {
             let url = status
@@ -35,9 +80,11 @@ pub async fn wait_for_preview(ctx: &Context, project_id: &str) -> Result<Deploym
             drop(progress);
             return Ok(result);
         }
-        if ["ERROR", "FAILED", "CANCELED"]
-            .iter()
-            .any(|s| message.contains(s))
+        let failed_without_build = expected_commit.is_some() && !status.success;
+        if failed_without_build
+            || ["ERROR", "FAILED", "CANCELED"]
+                .iter()
+                .any(|s| message.contains(s))
         {
             return Err(anyhow!("preview deployment failed: {}", status.message).into());
         }
@@ -179,6 +226,9 @@ pub enum DeployCommand {
 #[derive(Args)]
 pub struct ProjectDeployArgs {
     pub project_id: Option<String>,
+    /// Deploy the code in the cloud workspace container instead of pushing local commits
+    #[arg(long)]
+    pub remote_workspace: bool,
 }
 
 #[derive(Args)]
@@ -318,7 +368,14 @@ pub async fn run(ctx: &Context, command: DeployCommand) -> Result<()> {
     match command {
         DeployCommand::Preview(args) => {
             let project_id = resolve_project_id(args.project_id)?;
-            let deployment = wait_for_preview(ctx, &project_id).await?;
+            let source =
+                prepare_local_source(ctx, Some(&project_id), args.remote_workspace).await?;
+            let deployment = wait_for_preview(
+                ctx,
+                &project_id,
+                source.as_ref().map(|source| source.commit.as_str()),
+            )
+            .await?;
             ctx.success(format!("Preview deployment requested for {}", project_id));
             ctx.present(
                 DeployResponseView {
@@ -332,6 +389,7 @@ pub async fn run(ctx: &Context, command: DeployCommand) -> Result<()> {
         }
         DeployCommand::Prod(args) => {
             let project_id = resolve_project_id(args.project_id)?;
+            prepare_local_source(ctx, Some(&project_id), args.remote_workspace).await?;
             let release = production_release(ctx, &project_id).await?;
             let deployment = DeploymentResponse {
                 success: true,
@@ -462,4 +520,19 @@ fn resolve_project_id(explicit: Option<String>) -> Result<String> {
         return Ok(project_id);
     }
     Err(anyhow!("project id is required; pass PROJECT_ID or add D1V_PROJECT_ID to .env").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_commit;
+
+    #[test]
+    fn same_commit_accepts_short_and_full_shas() {
+        assert!(same_commit(Some("abc1234def"), "abc1234def"));
+        assert!(same_commit(Some("abc1234"), "abc1234def"));
+        assert!(same_commit(Some("abc1234def"), "abc1234"));
+        assert!(!same_commit(Some("fff0000"), "abc1234"));
+        assert!(!same_commit(Some(""), "abc1234"));
+        assert!(!same_commit(None, "abc1234"));
+    }
 }
