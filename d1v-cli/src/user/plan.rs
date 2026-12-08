@@ -40,7 +40,13 @@ impl Render for PlanView<'_> {
                 Line::styled(value, theme::ansi::value()),
             )
         };
+        let source = match membership.source.as_deref() {
+            Some("subscription") => "subscription",
+            Some("grant") => "granted by d1v",
+            _ => "-",
+        };
         Fields::new([
+            field("Source", source.to_string()),
             field(
                 "Renews / expires",
                 membership
@@ -107,6 +113,7 @@ mod tests {
         Membership {
             is_member: limit.is_none(),
             plan: "free".to_string(),
+            source: None,
             expires_at: None,
             enforced: false,
             limits: PlanLimits {

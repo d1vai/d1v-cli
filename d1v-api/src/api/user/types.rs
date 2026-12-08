@@ -135,6 +135,9 @@ pub struct PlanUsage {
 pub struct Membership {
     pub is_member: bool,
     pub plan: String,
+    /// Where the plan comes from: `free`, `subscription`, or `grant` (given by an admin).
+    #[serde(default)]
+    pub source: Option<String>,
     pub expires_at: Option<String>,
     #[serde(default)]
     pub enforced: bool,
