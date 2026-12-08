@@ -111,3 +111,35 @@ pub struct CreatedApiKey {
     pub api_key: SecretString,
     pub item: UserApiKey,
 }
+
+/// Plan limits; `workspace_seconds_per_month` is `None` when unlimited.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanLimits {
+    pub max_projects: u64,
+    pub workspace_seconds_per_month: Option<u64>,
+    pub workspace_profile: String,
+    pub workspace_storage_gib: u64,
+}
+
+/// Usage counted against the plan for the current calendar month (UTC).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanUsage {
+    pub projects: u64,
+    pub workspace_seconds: u64,
+    pub period_start: String,
+    pub period_end: String,
+}
+
+/// Current plan, limits and usage from `GET /api/user/membership`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Membership {
+    pub is_member: bool,
+    pub plan: String,
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub enforced: bool,
+    pub limits: PlanLimits,
+    pub usage: PlanUsage,
+    pub can_create_project: bool,
+    pub can_use_cloud_workspace: bool,
+}

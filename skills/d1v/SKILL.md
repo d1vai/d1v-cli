@@ -28,6 +28,18 @@ If authentication is missing, ask the user to run `d1v auth login`. Do not ask
 them to paste a token into chat or a command line. An API key supplied through a
 secure standard-input workflow can be used with `d1v auth login --api-key`.
 
+## Plan and usage
+
+```bash
+d1v user plan --format json
+```
+
+Shows the plan (free / build / launch), project count against the cap, and
+cloud workspace hours used this month. API error 40301 means the project cap
+is reached; 40302 means the monthly cloud workspace hours are used up — local
+development, `d1v push` and `d1v deploy` still work. Do not retry these errors;
+report them and point the user to upgrading.
+
 ## Create a new app
 
 ```bash

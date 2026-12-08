@@ -22,7 +22,9 @@ pub use crate::locale::{IntoLocale, Locale, ParseLocaleError};
 pub use crate::response::Response;
 pub use crate::user_agent::UserAgent;
 
-pub use crate::api::user::{DailyCount, PromptDailyActivity, User};
+pub use crate::api::user::{
+    DailyCount, Membership, PlanLimits, PlanUsage, PromptDailyActivity, User,
+};
 pub use crate::api::{
     deployment::{
         CreateReleaseRequest, DeploymentInfo, DeploymentListOptions, DeploymentListResponse,

@@ -10,7 +10,10 @@ use url::Url;
 use crate::locale::{IntoLocale, Locale};
 use crate::validate::{Code, Email, Validate};
 use crate::{Client, Error, UrlError};
-pub use types::{CreatedApiKey, DailyCount, PromptDailyActivity, User, UserApiKey};
+pub use types::{
+    CreatedApiKey, DailyCount, Membership, PlanLimits, PlanUsage, PromptDailyActivity, User,
+    UserApiKey,
+};
 
 #[derive(Deserialize)]
 pub struct CliLoginSession {
@@ -240,6 +243,11 @@ impl UserApi {
     /// Returns the current user's info.
     pub async fn info(&self) -> Result<User, Error> {
         self.client.get("/api/user/info").ok().await
+    }
+
+    /// Returns the current plan, its limits and this month's usage.
+    pub async fn membership(&self) -> Result<Membership, Error> {
+        self.client.get("/api/user/membership").ok().await
     }
 
     /// Returns a public user by ID.

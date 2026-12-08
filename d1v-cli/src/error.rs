@@ -89,6 +89,12 @@ impl Error {
         match self {
             Self::NotLoggedIn => Some(t!("hint-not-logged-in")),
             Self::TokenExpired => Some(t!("hint-token-expired")),
+            Self::Api(APIError::Api(err)) if err.code.raw() == 40301 => {
+                Some(t!("hint-plan-project-limit"))
+            }
+            Self::Api(APIError::Api(err)) if err.code.raw() == 40302 => {
+                Some(t!("hint-plan-workspace-hours"))
+            }
             Self::Api(err) if err.is_timeout() => Some(t!("hint-timeout")),
             Self::Api(err) if err.is_connect() => Some(t!("hint-connection")),
             Self::Api(err) if err.is_network() => Some(t!("hint-network")),

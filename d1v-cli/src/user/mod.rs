@@ -3,6 +3,7 @@ mod email;
 mod info;
 mod invitation;
 mod password;
+mod plan;
 
 use std::io::{IsTerminal, stdin};
 
@@ -16,6 +17,8 @@ use crate::{Context, t};
 pub enum UserCommand {
     /// Show current user info
     Info,
+    /// Show the current plan, its limits and this month's usage
+    Plan,
     /// Update user info
     Update(UpdateArgs),
     /// Get a public user profile
@@ -148,6 +151,7 @@ impl UserCommand {
 pub async fn run(ctx: &Context, command: UserCommand) -> Result<()> {
     match command {
         UserCommand::Info => info::info(ctx).await,
+        UserCommand::Plan => plan::run(ctx).await,
         UserCommand::Update(args) => {
             if args.is_empty() && stdin().is_terminal() {
                 info::update_interactive(ctx).await

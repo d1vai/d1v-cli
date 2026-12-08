@@ -871,3 +871,46 @@ async fn revoke_api_key() {
     assert_eq!(key.id, 1);
     mock.assert();
 }
+
+#[tokio::test]
+async fn membership_parses_plan_contract() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(GET).path("/api/user/membership");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(json!({ "code": 0, "msg": "success", "data": {
+                "is_member": true,
+                "plan": "launch",
+                "expires_at": "2027-01-08T00:00:00",
+                "enforced": true,
+                "limits": {
+                    "max_projects": 2000,
+                    "workspace_seconds_per_month": null,
+                    "workspace_profile": "performance",
+                    "workspace_storage_gib": 50
+                },
+                "usage": {
+                    "projects": 12,
+                    "workspace_seconds": 5400,
+                    "period_start": "2026-12-01T00:00:00",
+                    "period_end": "2027-01-01T00:00:00"
+                },
+                "can_create_project": true,
+                "can_use_cloud_workspace": true
+            }}));
+    });
+
+    let client = Client::builder()
+        .base_url(server.base_url())
+        .token("token123")
+        .build()
+        .unwrap();
+    let membership = client.user().membership().await.unwrap();
+    assert_eq!(membership.plan, "launch");
+    assert_eq!(membership.limits.workspace_seconds_per_month, None);
+    assert_eq!(membership.usage.projects, 12);
+    assert!(membership.enforced);
+
+    mock.assert();
+}
