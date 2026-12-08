@@ -159,6 +159,8 @@ enum Command {
         #[command(subcommand)]
         command: skill::SkillCommand,
     },
+    /// Create a cloud development environment from a template and clone it locally
+    Create(workspace::CreateArgs),
     /// Initialize a local directory as a d1v workspace
     Init(workspace::InitArgs),
     /// Inspect local workspace pull readiness
@@ -205,7 +207,7 @@ impl Command {
             // `init` remains usable without authentication for a local-only
             // binding, but needs a loaded credential before its optional cloud
             // import/environment flow can validate it.
-            Command::Init(..) => true,
+            Command::Init(..) | Command::Create(..) => true,
             Command::Pull(..) | Command::Push(..) => true,
         }
     }
@@ -361,6 +363,7 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
             RuntimeCommand::Doctor(args) => runtime_install::run_doctor(&ctx, args).await,
         },
         Command::Skill { command } => skill::run(&ctx, command).await,
+        Command::Create(args) => workspace::create(&ctx, args).await,
         Command::Init(args) => workspace::init(&ctx, args).await,
         Command::Pull(args) => workspace::pull(&ctx, args).await,
         Command::Push(args) => workspace::push(&ctx, args).await,

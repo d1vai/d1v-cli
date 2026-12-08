@@ -89,6 +89,39 @@ pub enum InitMode {
     ImportNoDeploy,
 }
 
+/// Default template for `d1v create`.
+pub const DEFAULT_CREATE_TEMPLATE: &str = "d1v-community/remix-neon-auth-pay";
+
+#[derive(Args)]
+pub struct CreateArgs {
+    /// App name; also used as the new local directory name
+    pub app_name: String,
+    /// Template repo, short name or full name (see `d1v project templates`)
+    #[arg(long, short = 't')]
+    pub template: Option<String>,
+    /// Parent directory for the new app directory
+    #[arg(long, default_value = ".")]
+    pub dir: PathBuf,
+    /// Target organization ID; omit for a personal project
+    #[arg(long)]
+    pub organization_id: Option<u64>,
+    /// Do not enable the dedicated Postgres database
+    #[arg(long)]
+    pub no_database: bool,
+    /// Do not enable Pay checkout API
+    #[arg(long)]
+    pub no_pay: bool,
+    /// Disable the D1V PAI-compatible OpenAI API and project key
+    #[arg(long)]
+    pub no_pai: bool,
+    /// Disable project file storage credentials and public URL
+    #[arg(long)]
+    pub no_storage: bool,
+    /// Disable Resend email login and transactional email credentials
+    #[arg(long)]
+    pub no_email: bool,
+}
+
 #[derive(Args)]
 pub struct PullArgs {
     /// Resolve workspace metadata from this path instead of the current directory
@@ -737,6 +770,318 @@ fn merge_provisioned_env(
     fs::write(&temp, output)?;
     fs::rename(temp, env_path)?;
     Ok(variables.len())
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CreateResultJson<'a> {
+    metadata: &'a WorkspaceMetadata,
+    template_repo: &'a str,
+    repository_full_name: Option<&'a str>,
+    branch: &'a str,
+    enabled_integrations: &'a [String],
+    environment_variables_written: usize,
+}
+
+struct CreateResultView<'a> {
+    json: &'a CreateResultJson<'a>,
+}
+
+impl crate::text::Render for CreateResultView<'_> {
+    fn render(&self, ctx: &mut crate::text::RenderContext<'_>) -> std::io::Result<()> {
+        let json = self.json;
+        Text::new()
+            .line(Line::styled(
+                "Created development environment".to_string(),
+                theme::ansi::success(),
+            ))
+            .render(ctx)?;
+        Fields::new([
+            field("Local directory", &json.metadata.root_path),
+            field_opt("Cloud project ID", json.metadata.project_id.as_deref()),
+            field("Template", json.template_repo),
+            field_opt("Repository", json.repository_full_name),
+            field("Branch", json.branch),
+            field(
+                "Enabled integrations",
+                &json.enabled_integrations.join(", "),
+            ),
+            field(
+                "Cloud variables written",
+                &json.environment_variables_written.to_string(),
+            ),
+        ])
+        .indent(2)
+        .render(ctx)?;
+        writeln!(ctx.writer)?;
+        let dir_name = Path::new(&json.metadata.root_path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| json.metadata.root_path.clone());
+        Text::new()
+            .line(Line::styled("Next steps".to_string(), theme::ansi::label()))
+            .line(Line::styled(
+                format!("  cd {dir_name}"),
+                theme::ansi::value(),
+            ))
+            .line(Line::styled(
+                "  install dependencies and start the dev server locally".to_string(),
+                theme::ansi::value(),
+            ))
+            .line(Line::styled(
+                "  d1v push              # sync commits to the cloud repository".to_string(),
+                theme::ansi::value(),
+            ))
+            .line(Line::styled(
+                "  d1v deploy preview    # deploy a preview".to_string(),
+                theme::ansi::value(),
+            ))
+            .render(ctx)
+    }
+}
+
+/// Validates an app name that doubles as a directory name.
+fn validate_app_name(name: &str) -> Result<()> {
+    let valid = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('.')
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'));
+    if valid {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "invalid app name `{name}`: use 1-64 letters, digits, `-`, `_` or `.`, not starting with `.` or `-`"
+        )
+        .into())
+    }
+}
+
+/// Resolves a short or full template name against the server catalog.
+fn resolve_template(
+    requested: &str,
+    templates: &[d1v_api::api::projects::Template],
+) -> Result<String> {
+    let requested = requested.trim();
+    let found = templates.iter().find(|template| {
+        template.template_repo == requested
+            || template
+                .template_repo
+                .rsplit_once('/')
+                .is_some_and(|(_, short)| short == requested)
+    });
+    match found {
+        Some(template) => Ok(template.template_repo.clone()),
+        None => {
+            let names = templates
+                .iter()
+                .map(|template| {
+                    template
+                        .template_repo
+                        .rsplit_once('/')
+                        .map_or(template.template_repo.as_str(), |(_, short)| short)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(anyhow!("unknown template `{requested}`. Available: {names}").into())
+        }
+    }
+}
+
+/// Creates a cloud development environment from a template (no cloud
+/// container is started), clones the template code into `./<app_name>`,
+/// and binds the directory with `.d1v/project.json` and `.env`.
+pub async fn create(ctx: &Context, args: CreateArgs) -> Result<()> {
+    validate_app_name(&args.app_name)?;
+    let parent = fs::canonicalize(&args.dir)
+        .with_context(|| format!("failed to resolve {}", args.dir.display()))?;
+    let root = parent.join(&args.app_name);
+    if root.exists() {
+        return Err(anyhow!(
+            "{} already exists; choose another app name or --dir",
+            root.display()
+        )
+        .into());
+    }
+
+    let templates = ctx.client.projects().templates().await?;
+    let template_repo = match args.template.as_deref() {
+        Some(requested) => resolve_template(requested, &templates)?,
+        None if std::io::stdin().is_terminal() => {
+            let default_index = templates
+                .iter()
+                .position(|template| template.template_repo == DEFAULT_CREATE_TEMPLATE)
+                .unwrap_or(0);
+            let mut select = Select::new("Choose a template");
+            for template in &templates {
+                select = select.option(
+                    SelectOption::new(template.template_repo.clone(), template.name.clone())
+                        .description(template.template_repo.clone()),
+                );
+            }
+            select.default_index(default_index).prompt()?
+        }
+        None => resolve_template(DEFAULT_CREATE_TEMPLATE, &templates)?,
+    };
+
+    let selections = EnvironmentSelection {
+        pai: !args.no_pai,
+        storage: !args.no_storage,
+        pay: !args.no_pay,
+        database: !args.no_database,
+        email: !args.no_email,
+    };
+    if !(selections.pai
+        || selections.storage
+        || selections.pay
+        || selections.database
+        || selections.email)
+    {
+        return Err(anyhow!("at least one environment integration must be enabled").into());
+    }
+
+    ctx.info(format!(
+        "Creating cloud development environment {} from {} (no cloud container is started)",
+        args.app_name, template_repo
+    ));
+    let result = ctx
+        .client
+        .projects()
+        .create_with_integrations(format!(
+            "Create a development environment for {}",
+            args.app_name
+        ))
+        .project_kind("dev_environment")
+        .project_name(&args.app_name)
+        .template_repo(&template_repo)
+        .enable_newapi(selections.pai)
+        .enable_storage(selections.storage)
+        .enable_pay(selections.pay)
+        .enable_database(selections.database)
+        .enable_resend(selections.email)
+        .wait_for_integrations(false)
+        .maybe_organization_id(args.organization_id)
+        .call()
+        .await?;
+    let project_id = result.project.id.clone();
+
+    // Bind the directory first so any later failure can be resumed with `d1v pull` / `d1v init`.
+    fs::create_dir_all(&root)?;
+    let now = Timestamp::now().to_string();
+    let mut metadata = WorkspaceMetadata {
+        version: 1,
+        project_id: Some(project_id.clone()),
+        workspace_id: None,
+        project_name: result.project.project_name.clone(),
+        root_path: root.display().to_string(),
+        framework: None,
+        package_manager: None,
+        remote_revision: None,
+        last_pull_revision: None,
+        last_push_revision: None,
+        created_by_cli_version: env!("CARGO_PKG_VERSION").to_string(),
+        ignore_profile_version: IGNORE_PROFILE_VERSION,
+        bound_at: now.clone(),
+        updated_at: now,
+    };
+    write_workspace_metadata(&root, &metadata)?;
+
+    let access = ctx
+        .client
+        .github_app()
+        .project_cli_access(&project_id)
+        .await?;
+    let repo_url = access.repository_url.clone().ok_or_else(|| {
+        anyhow!("project {project_id} was created but its repository URL is missing")
+    })?;
+    let branch = access
+        .current_branch
+        .clone()
+        .or_else(|| access.default_branch.clone())
+        .unwrap_or_else(|| "main".to_string());
+
+    run_git(&root, &["init", "--quiet", "-b", &branch], None, None)?;
+    // Local-only ignores: keep the binding and secrets out of `d1v push` commits.
+    let exclude_path = root.join(".git").join("info").join("exclude");
+    let mut exclude = fs::read_to_string(&exclude_path).unwrap_or_default();
+    exclude.push_str("\n# d1v\n.d1v/\n.env\n");
+    fs::write(&exclude_path, exclude)?;
+    run_git(&root, &["remote", "add", "origin", &repo_url], None, None)?;
+
+    ctx.info(format!("Fetching template code into {}", root.display()));
+    let credential = ctx
+        .client
+        .github_app()
+        .project_git_credential(&project_id)
+        .await?;
+    // A repository generated from a template may need a few seconds before its branch exists.
+    let mut last_error = None;
+    for attempt in 0..10 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        }
+        match with_temp_git_credentials(&root, &repo_url, &credential, |config| {
+            git_fetch_branch(&root, &repo_url, &branch, Some(config))
+        }) {
+            Ok(()) => {
+                last_error = None;
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(anyhow!(
+            "project {project_id} was created and bound to {}, but fetching the template failed: {error}. Run `d1v pull` in that directory to retry.",
+            root.display()
+        )
+        .into());
+    }
+    git_merge_fetch_head(&root)?;
+    let head = git_head_revision(&root)?;
+
+    let scan = scan_workspace(&root)?;
+    metadata.framework = scan.framework;
+    metadata.package_manager = scan.package_manager;
+    metadata.remote_revision = Some(head.clone());
+    metadata.last_pull_revision = Some(head);
+    metadata.updated_at = Timestamp::now().to_string();
+    write_workspace_metadata(&root, &metadata)?;
+
+    let provisioned = ctx
+        .client
+        .project(&project_id)
+        .integrations()
+        .ensure()
+        .newapi(selections.pai)
+        .storage(selections.storage)
+        .pay(selections.pay)
+        .database(selections.database)
+        .resend(selections.email)
+        .analytics(false)
+        .call()
+        .await?;
+    if !provisioned.errors.is_empty() {
+        return Err(anyhow!(
+            "project {project_id} was created but environment provisioning failed: {}. Run `d1v init {}` to resume.",
+            provisioned.errors.join("; "),
+            root.display()
+        )
+        .into());
+    }
+    let environment_variables_written = sync_cloud_env(ctx, &root, &project_id).await?;
+    let enabled_integrations = enabled_service_names(&selections);
+
+    let json = CreateResultJson {
+        metadata: &metadata,
+        template_repo: &template_repo,
+        repository_full_name: access.repository_full_name.as_deref(),
+        branch: &branch,
+        enabled_integrations: &enabled_integrations,
+        environment_variables_written,
+    };
+    ctx.present(CreateResultView { json: &json }, &json)
 }
 
 pub async fn pull(ctx: &Context, args: PullArgs) -> Result<()> {
@@ -1835,6 +2180,49 @@ fn detect_package_manager(root: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    fn template(repo: &str) -> d1v_api::api::projects::Template {
+        d1v_api::api::projects::Template {
+            template_repo: repo.to_string(),
+            name: repo.to_string(),
+            description: String::new(),
+            category: None,
+            kind: None,
+            featured: None,
+            rank: None,
+        }
+    }
+
+    #[test]
+    fn create_resolves_short_and_full_template_names() {
+        let templates = vec![
+            template("d1v-community/remix-neon-auth-pay"),
+            template("d1v-community/html-template"),
+        ];
+        assert_eq!(
+            resolve_template("remix-neon-auth-pay", &templates).unwrap(),
+            "d1v-community/remix-neon-auth-pay"
+        );
+        assert_eq!(
+            resolve_template("d1v-community/html-template", &templates).unwrap(),
+            "d1v-community/html-template"
+        );
+        let error = resolve_template("nope", &templates)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("remix-neon-auth-pay"));
+    }
+
+    #[test]
+    fn create_validates_app_names() {
+        assert!(validate_app_name("my-app").is_ok());
+        assert!(validate_app_name("my_app.v2").is_ok());
+        assert!(validate_app_name("").is_err());
+        assert!(validate_app_name(".hidden").is_err());
+        assert!(validate_app_name("-x").is_err());
+        assert!(validate_app_name("a/b").is_err());
+        assert!(validate_app_name("中文").is_err());
+    }
+
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
