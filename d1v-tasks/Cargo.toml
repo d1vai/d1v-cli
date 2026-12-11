@@ -3,12 +3,17 @@ name = "d1v-tasks"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+description = "Task supervisor of the d1v local daemon: every long-running process and virtual task."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
 [dependencies]
 d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+async-trait = "0.1"
+libc = "0.2"
+tokio = { version = "1.52", features = ["fs", "process", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros"] }
