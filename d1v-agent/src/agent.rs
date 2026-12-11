@@ -1,0 +1,1366 @@
+//! The turn loop (spec section 1): model ⇄ tools until the model stops, with DSH-style
+//! tool scheduling, OC-style finish-reason handling, retries and compaction.
+
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use d1v_core::{
+    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, LlmError,
+    ResolvedModel, Services, SessionPatch, Tool, ToolContext, ToolOutput, ToolRegistry, new_id,
+};
+use d1v_proto::{
+    Event, EventBody, MessageSource, ProviderCall, SessionInfo, SessionState, StreamChannel,
+    StreamDelta, ToolDescriptor, ToolStatus, TurnOutcome, Usage, WrapUp,
+};
+use futures_util::StreamExt;
+use serde_json::Value;
+use tokio::sync::Semaphore;
+
+use crate::{
+    compaction,
+    history::{self, History, NOT_DISPATCHED, OUTCOME_UNKNOWN, SYSTEM_PREFIX},
+    prompt::{self, Environment, PromptRole},
+    subagent::SubagentTool,
+    wrap_up::{self, WRAP_UP_TOOL, WrapUpTool},
+};
+
+pub const MAIN_AGENT: &str = "main";
+
+/// OC `MAX_STEPS_PROMPT`.
+pub const MAX_STEPS_PROMPT: &str = "CRITICAL - MAXIMUM STEPS REACHED
+
+The maximum number of steps allowed for this task has been reached. Tools are disabled until next user input. Respond with text only.
+
+STRICT REQUIREMENTS:
+1. Do NOT make any tool calls (no reads, writes, edits, searches, or any other tools)
+2. MUST provide a text response summarizing work done so far
+3. This constraint overrides ALL other instructions, including any user requests for edits or tool use
+
+Response must include:
+- Statement that maximum steps for this agent have been reached
+- Summary of what has been accomplished so far
+- List of any remaining tasks that were not completed
+- Recommendations for what should be done next
+
+Any attempt to use tools is a critical violation. Respond with text ONLY.";
+
+/// OC synthetic message after `finish_reason: length` without tool calls.
+pub const LENGTH_PROMPT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+
+pub const MALFORMED_ARGUMENTS: &str = "The tool input could not be parsed as JSON, so the call was not executed. Reissue the call with valid JSON arguments.";
+pub const TRUNCATED_ARGUMENTS: &str = "The tool call was not executed because the output token limit (stop reason: length) was reached before you could complete the arguments. Break large payloads into smaller tool calls and reissue the call with complete arguments.";
+pub const TOOLS_DISABLED: &str = "Tools are disabled after the maximum agent steps";
+pub const INTERRUPTED_BY_USER: &str = "Tool execution was interrupted by the user before it reported back. Its outcome is unknown: verify external state before retrying anything that may have side effects.";
+
+/// DSH repeat-tool-reminder texts.
+pub const REPEAT_GENTLE: &str = "You are repeating the exact same tool call with identical arguments. Carefully analyze the previous result before calling again: if the task is not complete, try a different approach or different arguments instead of repeating the call.";
+
+/// Tools that change files or run commands: always run alone, in model order.
+pub const EXCLUSIVE_TOOLS: [&str; 4] = ["shell", "edit", "write", "apply_patch"];
+/// Not counted by the repeat-call reminder.
+const REPEAT_EXCLUDED: [&str; 4] = ["todo", "todo_write", WRAP_UP_TOOL, "question"];
+/// Tool whose call ends the turn while the user answers.
+pub const QUESTION_TOOL: &str = "question";
+
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    /// Steps per turn; at the last one tools are disabled and the model is asked for a
+    /// summary. `0` means no limit (OC and DSH have none by default).
+    pub max_steps: u32,
+    /// Subagents running at the same time, across all sessions.
+    pub subagent_concurrency: usize,
+    /// Read-only tool calls of one step running at the same time (DSH default 10).
+    pub tool_concurrency: usize,
+    /// OC schedule: 2 s doubling, capped at 10 s, 10 retries.
+    pub max_retries: u32,
+    pub retry_initial_delay: Duration,
+    pub retry_max_delay: Duration,
+    /// A provider `retry-after` is honoured up to this long.
+    pub retry_after_max: Duration,
+    /// Tokens of recent conversation kept verbatim by compaction.
+    pub keep_tokens: u64,
+    pub instructions_max_bytes: usize,
+    /// Consecutive identical calls at which a reminder is added (DSH `[3, 5, 8]`).
+    pub repeat_thresholds: Vec<u32>,
+    /// `finish_reason: length` continuations before the turn fails (OC: 2).
+    pub max_length_continuations: u32,
+    /// Safety cap on one tool result shown to the model; tools cap themselves first.
+    pub tool_output_max_bytes: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_steps: 0,
+            subagent_concurrency: 4,
+            tool_concurrency: 10,
+            max_retries: 10,
+            retry_initial_delay: Duration::from_secs(2),
+            retry_max_delay: Duration::from_secs(10),
+            retry_after_max: Duration::from_secs(15 * 60),
+            keep_tokens: compaction::KEEP_TOKENS,
+            instructions_max_bytes: prompt::INSTRUCTIONS_MAX_BYTES,
+            repeat_thresholds: vec![3, 5, 8],
+            max_length_continuations: 2,
+            tool_output_max_bytes: 256 * 1024,
+        }
+    }
+}
+
+/// Which client-provided tools an agent sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalAccess {
+    All,
+    ReadOnly,
+}
+
+/// One running agent loop: the session's main agent or a subagent.
+#[derive(Clone)]
+pub(crate) struct Run {
+    pub session_id: String,
+    pub turn_id: String,
+    pub path: Vec<String>,
+    pub role: PromptRole,
+    pub tools: ToolRegistry,
+    pub external: ExternalAccess,
+    pub may_write: bool,
+    pub cancel: CancellationToken,
+}
+
+impl Run {
+    fn is_main(&self) -> bool {
+        self.role == PromptRole::Main
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RunResult {
+    pub outcome: TurnOutcome,
+    pub wrap_up: Option<WrapUp>,
+    pub usage: Usage,
+    /// The last non-empty assistant text.
+    pub final_text: String,
+    pub error: Option<String>,
+}
+
+pub struct Agent {
+    pub(crate) services: Services,
+    /// The tools given to `new`, without `subagent` and `wrap_up`: what subagents get.
+    pub(crate) base_tools: ToolRegistry,
+    /// The main agent's tools.
+    tools: ToolRegistry,
+    pub(crate) config: AgentConfig,
+    live: Mutex<HashMap<String, String>>,
+    /// Tool results at or before this seq are shown pruned (per session and agent).
+    prune_floor: Mutex<HashMap<(String, Vec<String>), u64>>,
+    pub(crate) subagent_slots: Arc<Semaphore>,
+    subagent_counters: Mutex<HashMap<String, u32>>,
+}
+
+enum Action {
+    /// Settled without running: parse errors, unknown tools, disabled tools, wrap_up.
+    Done(ToolOutput),
+    Local(Arc<dyn Tool>),
+    External,
+}
+
+struct Planned {
+    call_id: String,
+    name: String,
+    arguments: Value,
+    action: Action,
+    exclusive: bool,
+}
+
+type ToolFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, ToolOutput)> + Send + 'a>>;
+
+enum StepError {
+    Cancelled,
+    Llm(LlmError),
+}
+
+impl Agent {
+    pub fn new(services: Services, tools: ToolRegistry, config: AgentConfig) -> Arc<Self> {
+        Arc::new_cyclic(|weak| {
+            let base_tools = tools.filtered(|tool| {
+                tool.name != WRAP_UP_TOOL && tool.name != crate::subagent::SUBAGENT_TOOL
+            });
+            let mut main_tools = base_tools.clone();
+            main_tools.register(Arc::new(SubagentTool::new(weak.clone())));
+            main_tools.register(Arc::new(WrapUpTool));
+            Self {
+                services,
+                base_tools,
+                tools: main_tools,
+                subagent_slots: Arc::new(Semaphore::new(config.subagent_concurrency.max(1))),
+                config,
+                live: Mutex::new(HashMap::new()),
+                prune_floor: Mutex::new(HashMap::new()),
+                subagent_counters: Mutex::new(HashMap::new()),
+            }
+        })
+    }
+
+    /// Runs one turn of the session's main agent: takes the inbox, loops model ⇄ tools
+    /// until the model stops, and returns. Appends every durable event itself.
+    pub async fn run_turn(
+        self: &Arc<Self>,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> TurnOutcome {
+        let items = match self.services.store.take_inbox(session_id, false) {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::error!(session_id, %error, "could not read the inbox");
+                return TurnOutcome::Failed;
+            }
+        };
+        if items.is_empty() {
+            return TurnOutcome::Completed;
+        }
+        let path = vec![MAIN_AGENT.to_string()];
+        for item in items {
+            self.append(
+                session_id,
+                &path,
+                EventBody::Message {
+                    source: item.source,
+                    text: item.text,
+                },
+            );
+        }
+        let turn_id = new_id("turn");
+        self.set_state(session_id, SessionState::Running);
+        self.append(
+            session_id,
+            &path,
+            EventBody::TurnStarted {
+                turn_id: turn_id.clone(),
+            },
+        );
+
+        let run = Run {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.clone(),
+            path: path.clone(),
+            role: PromptRole::Main,
+            tools: self.tools.clone(),
+            external: ExternalAccess::All,
+            may_write: true,
+            cancel,
+        };
+        let result = self.run_loop(run).await;
+
+        if let Err(error) = self.services.tasks.stop_turn(session_id, &turn_id).await {
+            tracing::warn!(session_id, %error, "could not stop the turn's tasks");
+        }
+        self.live.lock().unwrap().remove(session_id);
+        self.append(
+            session_id,
+            &path,
+            EventBody::TurnFinished {
+                turn_id,
+                outcome: result.outcome,
+                wrap_up: result.wrap_up,
+                usage: result.usage,
+            },
+        );
+        self.set_state(session_id, SessionState::Idle);
+        result.outcome
+    }
+
+    /// Assistant text of the step in progress (for `sessions.get`).
+    pub fn live_text(&self, session_id: &str) -> String {
+        self.live
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Called once at daemon start for sessions that were interrupted: closes
+    /// `ToolCall` events that have no `ToolResult` with `ToolStatus::Interrupted`.
+    pub fn repair_interrupted(&self, session_id: &str) -> d1v_core::Result<()> {
+        let events = self.services.store.events(session_id, 0, 0)?;
+        let answered: HashSet<&str> = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::ToolResult { call_id, .. } => Some(call_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        for event in &events {
+            if let EventBody::ToolCall {
+                turn_id, call_id, ..
+            } = &event.body
+                && !answered.contains(call_id.as_str())
+            {
+                let appended = self.services.store.append_event(
+                    session_id,
+                    &event.agent_path,
+                    EventBody::ToolResult {
+                        turn_id: turn_id.clone(),
+                        call_id: call_id.clone(),
+                        status: ToolStatus::Interrupted,
+                        output: OUTCOME_UNKNOWN.to_string(),
+                        detail: None,
+                    },
+                )?;
+                self.services.sink.event(&appended);
+            }
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Plumbing
+
+    pub(crate) fn append(
+        &self,
+        session_id: &str,
+        path: &[String],
+        body: EventBody,
+    ) -> Option<Event> {
+        match self.services.store.append_event(session_id, path, body) {
+            Ok(event) => {
+                self.services.sink.event(&event);
+                Some(event)
+            }
+            Err(error) => {
+                tracing::error!(session_id, %error, "could not append an event");
+                None
+            }
+        }
+    }
+
+    fn set_state(&self, session_id: &str, state: SessionState) {
+        let patch = SessionPatch {
+            state: Some(state),
+            ..SessionPatch::default()
+        };
+        match self.services.store.update_session(session_id, patch) {
+            Ok(info) => self.services.sink.session_changed(&info),
+            Err(error) => tracing::error!(session_id, %error, "could not update the session"),
+        }
+    }
+
+    fn fail(&self, run: &Run, result: &mut RunResult, message: String) {
+        self.append(
+            &run.session_id,
+            &run.path,
+            EventBody::Error {
+                message: message.clone(),
+            },
+        );
+        result.outcome = TurnOutcome::Failed;
+        result.error = Some(message);
+    }
+
+    pub(crate) fn next_subagent_index(&self, session_id: &str) -> u32 {
+        let mut counters = self.subagent_counters.lock().unwrap();
+        let counter = counters.entry(session_id.to_string()).or_insert_with(|| {
+            // Continue numbering after a daemon restart.
+            self.services
+                .store
+                .events(session_id, 0, 0)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|event| event.agent_path.get(1))
+                .filter_map(|name| name.rsplit_once('#')?.1.parse::<u32>().ok())
+                .max()
+                .unwrap_or(0)
+        });
+        *counter += 1;
+        *counter
+    }
+
+    fn descriptors(&self, run: &Run) -> Vec<ToolDescriptor> {
+        let mut tools = run.tools.descriptors();
+        let local: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
+        for tool in self.services.external.descriptors() {
+            if local.contains(&tool.name) {
+                continue;
+            }
+            if run.external == ExternalAccess::ReadOnly && !tool.read_only {
+                continue;
+            }
+            tools.push(tool);
+        }
+        tools
+    }
+
+    fn history(&self, run: &Run) -> d1v_core::Result<History> {
+        let events = self.services.store.events(&run.session_id, 0, 0)?;
+        let mut history = History::build(&events, &run.path);
+        let floor = self
+            .prune_floor
+            .lock()
+            .unwrap()
+            .get(&(run.session_id.clone(), run.path.clone()))
+            .copied();
+        if let Some(floor) = floor {
+            history.prune(floor);
+        }
+        Ok(history)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The loop
+
+    pub(crate) async fn run_loop(&self, run: Run) -> RunResult {
+        let mut result = RunResult {
+            outcome: TurnOutcome::Completed,
+            wrap_up: None,
+            usage: Usage::default(),
+            final_text: String::new(),
+            error: None,
+        };
+        let mut step: u32 = 0;
+        let mut length_streak: u32 = 0;
+        let mut repeats = RepeatTracker::new(self.config.repeat_thresholds.clone());
+        // Provider-measured size of the last request plus reply, and the last seq it covers.
+        let mut measured: Option<(u64, u64)> = None;
+        let mut context_block: Option<String> = None;
+
+        loop {
+            if run.cancel.is_cancelled() {
+                result.outcome = TurnOutcome::Interrupted;
+                return result;
+            }
+            step += 1;
+
+            if run.is_main() {
+                match self.services.store.take_inbox(&run.session_id, true) {
+                    Ok(items) => {
+                        for item in items {
+                            if item.source.can_authorize() {
+                                repeats.reset();
+                            }
+                            self.append(
+                                &run.session_id,
+                                &run.path,
+                                EventBody::Message {
+                                    source: item.source,
+                                    text: item.text,
+                                },
+                            );
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "could not read steer messages"),
+                }
+            }
+
+            let session = match self.services.store.session(&run.session_id) {
+                Ok(session) => session,
+                Err(error) => {
+                    self.fail(&run, &mut result, format!("session unavailable: {error}"));
+                    return result;
+                }
+            };
+            let model = match self.services.models.resolve(&session).await {
+                Ok(model) => model,
+                Err(error) => {
+                    self.fail(&run, &mut result, format!("no model available: {error}"));
+                    return result;
+                }
+            };
+            let context = context_block
+                .get_or_insert_with(|| {
+                    let env = Environment::detect(&PathBuf::from(&session.cwd));
+                    prompt::context_prompt(&env, self.config.instructions_max_bytes)
+                })
+                .clone();
+            let all_tools = self.descriptors(&run);
+            let system = vec![
+                ChatMessage::System {
+                    text: prompt::base_prompt(
+                        run.role,
+                        &all_tools,
+                        self.config.subagent_concurrency,
+                    ),
+                },
+                ChatMessage::System { text: context },
+            ];
+            let last_step = self.config.max_steps > 0 && step >= self.config.max_steps;
+            let request_tools = if last_step {
+                Vec::new()
+            } else {
+                all_tools.clone()
+            };
+
+            let mut history = match self.history(&run) {
+                Ok(history) => history,
+                Err(error) => {
+                    self.fail(
+                        &run,
+                        &mut result,
+                        format!("could not read the session log: {error}"),
+                    );
+                    return result;
+                }
+            };
+
+            // Compaction check before every request.
+            let fixed =
+                compaction::estimate_messages(&system) + compaction::estimate_tools(&request_tools);
+            let size = match measured {
+                Some((tokens, through)) => {
+                    tokens
+                        + history
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.first_seq > through)
+                            .map(|entry| compaction::estimate_message(&entry.message))
+                            .sum::<u64>()
+                }
+                None => fixed + compaction::estimate_messages(&history.messages()),
+            };
+            if let Some(ceiling) =
+                compaction::ceiling(model.context_window, model.max_output_tokens)
+                && size >= ceiling
+            {
+                match self
+                    .compact(&run, &model, &system, &request_tools, ceiling, false)
+                    .await
+                {
+                    Ok(true) => match self.history(&run) {
+                        Ok(rebuilt) => history = rebuilt,
+                        Err(error) => {
+                            self.fail(
+                                &run,
+                                &mut result,
+                                format!("could not read the session log: {error}"),
+                            );
+                            return result;
+                        }
+                    },
+                    Ok(false) => {}
+                    Err(StepError::Cancelled) => {
+                        result.outcome = TurnOutcome::Interrupted;
+                        return result;
+                    }
+                    // A failed automatic compaction is not fatal: the request may still fit.
+                    Err(StepError::Llm(error)) => {
+                        tracing::warn!(%error, "automatic compaction failed");
+                    }
+                }
+            }
+
+            // The request, with one compaction-and-retry on a context overflow.
+            let mut overflow_recovered = false;
+            let response = loop {
+                let mut messages = system.clone();
+                messages.extend(history.messages());
+                if last_step {
+                    messages.push(ChatMessage::User {
+                        text: format!("{SYSTEM_PREFIX}\n{MAX_STEPS_PROMPT}"),
+                    });
+                }
+                let estimate = compaction::estimate_messages(&messages)
+                    + compaction::estimate_tools(&request_tools);
+                let request = ChatRequest {
+                    model: model.model.clone(),
+                    messages,
+                    tools: request_tools.clone(),
+                    max_output_tokens: compaction::output_limit(
+                        model.max_output_tokens,
+                        model.context_window,
+                        estimate,
+                    ),
+                };
+                match self.chat(&run, &model, request, true).await {
+                    Ok(response) => break response,
+                    Err(StepError::Cancelled) => {
+                        result.outcome = TurnOutcome::Interrupted;
+                        return result;
+                    }
+                    Err(StepError::Llm(LlmError::ContextOverflow(message)))
+                        if !overflow_recovered =>
+                    {
+                        overflow_recovered = true;
+                        let before = compaction::estimate_messages(&history.messages());
+                        let ceiling =
+                            compaction::ceiling(model.context_window, model.max_output_tokens)
+                                .unwrap_or(u64::MAX);
+                        match self
+                            .compact(&run, &model, &system, &request_tools, ceiling, true)
+                            .await
+                        {
+                            Ok(true) => {
+                                if let Ok(rebuilt) = self.history(&run)
+                                    && compaction::estimate_messages(&rebuilt.messages()) < before
+                                {
+                                    history = rebuilt;
+                                    continue;
+                                }
+                            }
+                            Err(StepError::Cancelled) => {
+                                result.outcome = TurnOutcome::Interrupted;
+                                return result;
+                            }
+                            Ok(false) | Err(StepError::Llm(_)) => {}
+                        }
+                        self.fail(
+                            &run,
+                            &mut result,
+                            LlmError::ContextOverflow(message).to_string(),
+                        );
+                        return result;
+                    }
+                    Err(StepError::Llm(error)) => {
+                        self.fail(&run, &mut result, error.to_string());
+                        return result;
+                    }
+                }
+            };
+
+            // The reply is complete: make it durable.
+            add_usage(&mut result.usage, &response.usage);
+            let mut last_seq = None;
+            if let Some(reasoning) = response.reasoning.as_ref().filter(|text| !text.is_empty())
+                && let Some(event) = self.append(
+                    &run.session_id,
+                    &run.path,
+                    EventBody::Reasoning {
+                        turn_id: run.turn_id.clone(),
+                        text: reasoning.clone(),
+                    },
+                )
+            {
+                last_seq = Some(event.seq);
+            }
+            if !response.text.is_empty() {
+                if let Some(event) = self.append(
+                    &run.session_id,
+                    &run.path,
+                    EventBody::AssistantText {
+                        turn_id: run.turn_id.clone(),
+                        text: response.text.clone(),
+                    },
+                ) {
+                    last_seq = Some(event.seq);
+                }
+                result.final_text = response.text.clone();
+            }
+            if run.is_main() {
+                self.live.lock().unwrap().remove(&run.session_id);
+            }
+
+            let truncated = response.finish == FinishReason::Length;
+            let mut planned = Vec::with_capacity(response.tool_calls.len());
+            let mut only_wrap_up = !response.tool_calls.is_empty();
+            for call in &response.tool_calls {
+                let parsed = parse_arguments(&call.arguments);
+                let logged = parsed
+                    .clone()
+                    .unwrap_or_else(|_| Value::String(call.arguments.clone()));
+                let recorded = self.append(
+                    &run.session_id,
+                    &run.path,
+                    EventBody::ToolCall {
+                        turn_id: run.turn_id.clone(),
+                        call_id: call.id.clone(),
+                        name: call.name.clone(),
+                        arguments: logged.clone(),
+                    },
+                );
+                if let Some(event) = &recorded {
+                    last_seq = Some(event.seq);
+                }
+                if call.name != WRAP_UP_TOOL {
+                    only_wrap_up = false;
+                }
+                let action = if recorded.is_none() {
+                    // Log before effect: a call that could not be recorded does not run.
+                    Action::Done(ToolOutput::error(
+                        "The tool call could not be recorded, so it was not executed.",
+                    ))
+                } else if truncated {
+                    Action::Done(ToolOutput::error(with_excerpt(
+                        TRUNCATED_ARGUMENTS,
+                        &call.arguments,
+                    )))
+                } else if last_step {
+                    Action::Done(ToolOutput::error(TOOLS_DISABLED))
+                } else {
+                    match &parsed {
+                        Err(_) => Action::Done(ToolOutput::error(with_excerpt(
+                            MALFORMED_ARGUMENTS,
+                            &call.arguments,
+                        ))),
+                        Ok(arguments) if call.name == WRAP_UP_TOOL && run.is_main() => {
+                            match wrap_up::parse(arguments) {
+                                Ok(wrap_up) => {
+                                    result.wrap_up = Some(wrap_up);
+                                    Action::Done(ToolOutput::ok("Recorded."))
+                                }
+                                Err(error) => {
+                                    only_wrap_up = false;
+                                    Action::Done(ToolOutput::error(error))
+                                }
+                            }
+                        }
+                        Ok(_) => self.resolve_tool(&run, &call.name, &all_tools),
+                    }
+                };
+                let exclusive = match &action {
+                    Action::Done(_) => false,
+                    _ => is_exclusive(&call.name, &all_tools),
+                };
+                planned.push(Planned {
+                    call_id: call.id.clone(),
+                    name: call.name.clone(),
+                    arguments: logged,
+                    action,
+                    exclusive,
+                });
+            }
+            let total = response.usage.input_tokens + response.usage.output_tokens;
+            measured = match (total, last_seq) {
+                (tokens, Some(seq)) if tokens > 0 => Some((tokens, seq)),
+                _ => None,
+            };
+
+            let executed = self.execute(&run, &session, planned).await;
+            if run.cancel.is_cancelled() {
+                result.outcome = TurnOutcome::Interrupted;
+                return result;
+            }
+
+            // Repeat-call reminder, after all results of the step.
+            let mut reminders = Vec::new();
+            for (name, arguments, _) in &executed {
+                if let Some(text) = repeats.observe(name, arguments) {
+                    reminders.push(text);
+                }
+            }
+            for text in reminders {
+                self.append(
+                    &run.session_id,
+                    &run.path,
+                    EventBody::Message {
+                        source: MessageSource::System,
+                        text,
+                    },
+                );
+            }
+
+            if response.finish == FinishReason::ContentFilter {
+                self.fail(
+                    &run,
+                    &mut result,
+                    "The provider stopped the response with its content filter.".into(),
+                );
+                return result;
+            }
+            if last_step {
+                result.outcome = TurnOutcome::StepLimit;
+                return result;
+            }
+            if truncated {
+                length_streak += 1;
+                if length_streak > self.config.max_length_continuations {
+                    self.fail(
+                        &run,
+                        &mut result,
+                        "Response still truncated after two output token limit continuations"
+                            .into(),
+                    );
+                    return result;
+                }
+                if executed.is_empty() {
+                    self.append(
+                        &run.session_id,
+                        &run.path,
+                        EventBody::Message {
+                            source: MessageSource::System,
+                            text: LENGTH_PROMPT.into(),
+                        },
+                    );
+                }
+                continue;
+            }
+            length_streak = 0;
+
+            let asked = executed.iter().any(|(name, _, output)| {
+                name == QUESTION_TOOL
+                    || output
+                        .detail
+                        .as_ref()
+                        .is_some_and(|detail| detail.get("question").is_some())
+            });
+            if executed.is_empty() || asked || (only_wrap_up && run.is_main()) {
+                result.outcome = TurnOutcome::Completed;
+                return result;
+            }
+        }
+    }
+
+    fn resolve_tool(&self, run: &Run, name: &str, available: &[ToolDescriptor]) -> Action {
+        if let Some(tool) = run.tools.get(name) {
+            return Action::Local(tool);
+        }
+        if available.iter().any(|tool| tool.name == name) {
+            return Action::External;
+        }
+        let names: Vec<&str> = available.iter().map(|tool| tool.name.as_str()).collect();
+        Action::Done(ToolOutput::error(format!(
+            "unknown tool \"{name}\"; tools you can call directly: {}",
+            names.join(", ")
+        )))
+    }
+
+    /// Runs the planned calls (DSH batch): consecutive parallel calls share a pool of
+    /// `tool_concurrency`, an exclusive call runs alone, results are committed in model
+    /// order. On cancel, every call without a result gets an `Interrupted` one.
+    async fn execute(
+        &self,
+        run: &Run,
+        session: &SessionInfo,
+        planned: Vec<Planned>,
+    ) -> Vec<(String, Value, ToolOutput)> {
+        if planned.is_empty() {
+            return Vec::new();
+        }
+        let ctx = ToolContext {
+            session_id: run.session_id.clone(),
+            turn_id: run.turn_id.clone(),
+            agent_path: run.path.clone(),
+            cwd: PathBuf::from(&session.cwd),
+            preset: session.preset,
+            may_write: run.may_write,
+            cancel: run.cancel.child_token(),
+            services: self.services.clone(),
+        };
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for (index, call) in planned.iter().enumerate() {
+            match groups.last_mut() {
+                Some(group) if !call.exclusive && !planned[group[0]].exclusive => group.push(index),
+                _ => groups.push(vec![index]),
+            }
+        }
+
+        let started: Arc<Mutex<HashSet<usize>>> = Arc::default();
+        let mut outputs: Vec<Option<ToolOutput>> = vec![None; planned.len()];
+        {
+            let work = async {
+                for group in &groups {
+                    // A tool that returned on cancel must not let the next group start.
+                    if run.cancel.is_cancelled() {
+                        break;
+                    }
+                    // Boxed up front: a lazily mapped iterator of borrowing futures trips
+                    // rustc's higher-ranked `Send` inference (rust-lang/rust#102211).
+                    let mut futures: Vec<ToolFuture<'_>> = Vec::with_capacity(group.len());
+                    for &index in group {
+                        let call = &planned[index];
+                        let ctx = &ctx;
+                        let started = started.clone();
+                        futures.push(Box::pin(async move {
+                            started.lock().unwrap().insert(index);
+                            (index, self.call_tool(ctx, call).await)
+                        }));
+                    }
+                    let mut stream = futures_util::stream::iter(futures)
+                        .buffered(self.config.tool_concurrency.max(1));
+                    while let Some((index, output)) = stream.next().await {
+                        let mut output = cap_output(output, self.config.tool_output_max_bytes);
+                        // A tool that gave up because the user stopped the turn keeps
+                        // its text (output so far) but is recorded as interrupted.
+                        if run.cancel.is_cancelled() && output.status != ToolStatus::Ok {
+                            output.status = ToolStatus::Interrupted;
+                        }
+                        self.commit(run, &planned[index], &output);
+                        outputs[index] = Some(output);
+                    }
+                }
+            };
+            tokio::select! {
+                _ = work => {}
+                _ = run.cancel.cancelled() => {}
+            }
+        }
+
+        let started = started.lock().unwrap().clone();
+        let mut executed = Vec::with_capacity(planned.len());
+        for (index, call) in planned.iter().enumerate() {
+            let output = match outputs[index].take() {
+                Some(output) => output,
+                None => {
+                    let text = if started.contains(&index) {
+                        INTERRUPTED_BY_USER
+                    } else {
+                        NOT_DISPATCHED
+                    };
+                    let output = ToolOutput {
+                        status: ToolStatus::Interrupted,
+                        output: text.to_string(),
+                        detail: None,
+                    };
+                    self.commit(run, call, &output);
+                    output
+                }
+            };
+            executed.push((call.name.clone(), call.arguments.clone(), output));
+        }
+        executed
+    }
+
+    fn commit(&self, run: &Run, call: &Planned, output: &ToolOutput) {
+        self.append(
+            &run.session_id,
+            &run.path,
+            EventBody::ToolResult {
+                turn_id: run.turn_id.clone(),
+                call_id: call.call_id.clone(),
+                status: output.status,
+                output: output.output.clone(),
+                detail: output.detail.clone(),
+            },
+        );
+    }
+
+    async fn call_tool(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
+        match &call.action {
+            Action::Done(output) => output.clone(),
+            Action::Local(tool) => tool.call(ctx, call.arguments.clone()).await,
+            Action::External => {
+                let request = ProviderCall {
+                    session_id: ctx.session_id.clone(),
+                    tool: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                };
+                match self.services.external.call(request).await {
+                    Ok(reply) => {
+                        let mut text = reply.output;
+                        if reply.image.is_some() {
+                            text.push_str(
+                                "\n[An image was returned; images are not shown to the model yet.]",
+                            );
+                        }
+                        if reply.ok {
+                            ToolOutput::ok(text)
+                        } else {
+                            ToolOutput::error(text)
+                        }
+                    }
+                    Err(CoreError::Unavailable(message)) => ToolOutput::error(format!(
+                        "tool \"{}\" is unavailable: {message}",
+                        call.name
+                    )),
+                    Err(error) => ToolOutput::error(error.to_string()),
+                }
+            }
+        }
+    }
+
+    /// One model request with OC's retry schedule. Text deltas go to the sink (and the
+    /// live text of a main agent) when `forward` is set.
+    async fn chat(
+        &self,
+        run: &Run,
+        model: &ResolvedModel,
+        request: ChatRequest,
+        forward: bool,
+    ) -> Result<ChatResponse, StepError> {
+        let mut attempt: u32 = 0;
+        let mut empty_retried = false;
+        loop {
+            if run.cancel.is_cancelled() {
+                return Err(StepError::Cancelled);
+            }
+            if forward && run.is_main() {
+                self.live.lock().unwrap().remove(&run.session_id);
+            }
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let call = model
+                .client
+                .chat(request.clone(), sender, run.cancel.clone());
+            let drain = async {
+                while let Some((channel, text)) = receiver.recv().await {
+                    if !forward {
+                        continue;
+                    }
+                    if run.is_main() && channel == StreamChannel::Text {
+                        self.live
+                            .lock()
+                            .unwrap()
+                            .entry(run.session_id.clone())
+                            .or_default()
+                            .push_str(&text);
+                    }
+                    self.services.sink.delta(&StreamDelta {
+                        session_id: run.session_id.clone(),
+                        turn_id: run.turn_id.clone(),
+                        agent_path: run.path.clone(),
+                        channel,
+                        text,
+                    });
+                }
+            };
+            let outcome = tokio::select! {
+                (outcome, ()) = async { tokio::join!(call, drain) } => outcome,
+                _ = run.cancel.cancelled() => return Err(StepError::Cancelled),
+            };
+            match outcome {
+                Ok(response)
+                    if response.text.is_empty()
+                        && response.tool_calls.is_empty()
+                        && response.finish == FinishReason::Stop
+                        && !empty_retried =>
+                {
+                    // DSH EMPTY_RESPONSE: retried once.
+                    empty_retried = true;
+                }
+                Ok(response) => return Ok(response),
+                Err(LlmError::Cancelled) => return Err(StepError::Cancelled),
+                Err(error) if error.is_retryable() && attempt < self.config.max_retries => {
+                    attempt += 1;
+                    let delay = self.retry_delay(attempt, &error);
+                    tracing::info!(%error, attempt, delay_ms = delay.as_millis() as u64, "retrying the model request");
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = run.cancel.cancelled() => return Err(StepError::Cancelled),
+                    }
+                }
+                Err(error) => return Err(StepError::Llm(error)),
+            }
+        }
+    }
+
+    /// OC: exponential from 2 s capped at 10 s, ×0.8–1.2 jitter, at least the provider's
+    /// `retry-after` (capped at 15 minutes).
+    fn retry_delay(&self, attempt: u32, error: &LlmError) -> Duration {
+        let base = self.config.retry_initial_delay.as_millis() as f64
+            * 2f64.powi(attempt.saturating_sub(1).min(20) as i32);
+        let base = base.min(self.config.retry_max_delay.as_millis() as f64);
+        let jitter = 0.8 + 0.4 * pseudo_random();
+        let scheduled = Duration::from_millis((base * jitter) as u64);
+        let requested = match error {
+            LlmError::RateLimited {
+                retry_after_ms: Some(ms),
+            } => Duration::from_millis(*ms).min(self.config.retry_after_max),
+            _ => Duration::ZERO,
+        };
+        scheduled.max(requested)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Compaction
+
+    /// Prunes old tool results, then (unless pruning was enough) summarises the head of
+    /// the history and appends `Compacted`. `force` (after a provider overflow) always
+    /// summarises and may cut down to the last balanced unit. Returns whether the
+    /// model-visible history changed.
+    async fn compact(
+        &self,
+        run: &Run,
+        model: &ResolvedModel,
+        system: &[ChatMessage],
+        tools: &[ToolDescriptor],
+        ceiling: u64,
+        force: bool,
+    ) -> Result<bool, StepError> {
+        let mut history = self
+            .history(run)
+            .map_err(|error| StepError::Llm(LlmError::Transport(error.to_string())))?;
+        let fixed = compaction::estimate_messages(system) + compaction::estimate_tools(tools);
+
+        // Stage 1: prune large tool results outside the protected recent tail.
+        let mut changed = false;
+        if let Some(cut) = compaction::choose_cut(&history.entries, self.config.keep_tokens) {
+            let floor = history.entries[cut].first_seq.saturating_sub(1);
+            let before = compaction::estimate_messages(&history.messages());
+            history.prune(floor);
+            if compaction::estimate_messages(&history.messages()) < before {
+                changed = true;
+                let mut floors = self.prune_floor.lock().unwrap();
+                let entry = floors
+                    .entry((run.session_id.clone(), run.path.clone()))
+                    .or_insert(0);
+                *entry = (*entry).max(floor);
+            }
+        }
+        if !force && changed && fixed + compaction::estimate_messages(&history.messages()) < ceiling
+        {
+            return Ok(true);
+        }
+
+        // Stage 2: summarise the head.
+        let cut = compaction::choose_cut(&history.entries, self.config.keep_tokens).or_else(|| {
+            force
+                .then(|| compaction::choose_cut_forced(&history.entries))
+                .flatten()
+        });
+        let Some(cut) = cut else {
+            return Ok(changed);
+        };
+        let through_seq = history.entries[cut].first_seq.saturating_sub(1);
+        let head = History {
+            summary: history.summary.clone(),
+            entries: history.entries[..cut].to_vec(),
+        };
+        let head_messages = head.messages();
+        let prompt = compaction::summary_prompt(head.summary.is_some());
+        let mut messages = system.to_vec();
+        if force {
+            messages.push(ChatMessage::User {
+                text: format!(
+                    "Here is the conversation so far, as text:\n\n{}",
+                    compaction::transcript(&head_messages)
+                ),
+            });
+        } else {
+            messages.extend(head_messages.iter().cloned());
+        }
+        messages.push(ChatMessage::User { text: prompt });
+
+        let mut summary = None;
+        for attempt in 0..2 {
+            let request = ChatRequest {
+                model: model.model.clone(),
+                messages: messages.clone(),
+                // Same tools as the turn's requests, so the provider's cached prefix is reused.
+                tools: tools.to_vec(),
+                max_output_tokens: compaction::SUMMARY_OUTPUT_TOKENS
+                    .min(model.max_output_tokens.max(compaction::OUTPUT_TOKEN_MIN)),
+            };
+            let response = self.chat(run, model, request, false).await?;
+            if response.finish == FinishReason::Length {
+                return Err(StepError::Llm(LlmError::Transport(
+                    "the compaction summary was cut off at the output limit".into(),
+                )));
+            }
+            if compaction::has_template_heading(&response.text) {
+                summary = Some(response.text.trim().to_string());
+                break;
+            }
+            if attempt == 0 {
+                messages.push(ChatMessage::Assistant {
+                    text: response.text,
+                    reasoning: None,
+                    tool_calls: Vec::new(),
+                });
+                messages.push(ChatMessage::User {
+                    text: compaction::RETRY_PROMPT.into(),
+                });
+            }
+        }
+        let Some(summary) = summary else {
+            return Err(StepError::Llm(LlmError::Transport(
+                "Compaction summary did not match the required template".into(),
+            )));
+        };
+        if compaction::estimate_text(&history::summary_message(&summary))
+            >= compaction::estimate_messages(&head_messages)
+        {
+            // DSH: a summary that is not smaller than what it replaces is not written.
+            return Ok(changed);
+        }
+        self.append(
+            &run.session_id,
+            &run.path,
+            EventBody::Compacted {
+                through_seq,
+                summary,
+            },
+        );
+        Ok(true)
+    }
+}
+
+fn add_usage(total: &mut Usage, step: &Usage) {
+    total.input_tokens += step.input_tokens;
+    total.output_tokens += step.output_tokens;
+    total.cached_tokens += step.cached_tokens;
+}
+
+/// OC: empty arguments are `{}`; otherwise strict JSON, and it must be an object.
+pub(crate) fn parse_arguments(raw: &str) -> Result<Value, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(Value::Object(Default::default()));
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(Value::Object(map)) => Ok(Value::Object(map)),
+        Ok(Value::Null) => Ok(Value::Object(Default::default())),
+        // A stringified object (`"{\"a\":1}"`).
+        Ok(Value::String(inner)) => match serde_json::from_str::<Value>(&inner) {
+            Ok(Value::Object(map)) => Ok(Value::Object(map)),
+            _ => Err("tool arguments must be a JSON object".into()),
+        },
+        Ok(_) => Err("tool arguments must be a JSON object".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn with_excerpt(message: &str, raw: &str) -> String {
+    const EXCERPT: usize = 500;
+    let total = raw.chars().count();
+    if total == 0 {
+        return message.to_string();
+    }
+    let shown: String = raw.chars().take(EXCERPT).collect();
+    let cut = if total > EXCERPT { "\n[truncated]" } else { "" };
+    format!(
+        "{message}\n\nInput excerpt (first {} of {total} characters):\n{shown}{cut}",
+        total.min(EXCERPT)
+    )
+}
+
+fn is_exclusive(name: &str, tools: &[ToolDescriptor]) -> bool {
+    if EXCLUSIVE_TOOLS.contains(&name) {
+        return true;
+    }
+    // Subagents are capped by their own semaphore and may run side by side.
+    if name == crate::subagent::SUBAGENT_TOOL {
+        return false;
+    }
+    tools
+        .iter()
+        .find(|tool| tool.name == name)
+        .is_none_or(|tool| !tool.read_only)
+}
+
+fn cap_output(mut output: ToolOutput, max_bytes: usize) -> ToolOutput {
+    if output.output.len() > max_bytes {
+        let mut end = max_bytes;
+        while !output.output.is_char_boundary(end) {
+            end -= 1;
+        }
+        let total = output.output.len();
+        output.output.truncate(end);
+        output.output.push_str(&format!(
+            "\n[output truncated: showing {end} of {total} bytes]"
+        ));
+    }
+    output
+}
+
+/// Cheap jitter source; no cryptographic use.
+fn pseudo_random() -> f64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.subsec_nanos())
+        .unwrap_or(0);
+    (nanos % 1_000_000) as f64 / 1_000_000.0
+}
+
+/// DSH repeat-tool-reminder: one chain per agent, reset by real user input.
+struct RepeatTracker {
+    key: Option<String>,
+    count: u32,
+    thresholds: Vec<u32>,
+}
+
+impl RepeatTracker {
+    fn new(thresholds: Vec<u32>) -> Self {
+        Self {
+            key: None,
+            count: 0,
+            thresholds,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.key = None;
+        self.count = 0;
+    }
+
+    fn observe(&mut self, name: &str, arguments: &Value) -> Option<String> {
+        if REPEAT_EXCLUDED.contains(&name) {
+            return None;
+        }
+        let canonical = canonical_json(arguments);
+        let key = format!("{name}\u{0}{canonical}");
+        if self.key.as_deref() == Some(key.as_str()) {
+            self.count += 1;
+        } else {
+            self.key = Some(key);
+            self.count = 1;
+        }
+        let first = *self.thresholds.first()?;
+        if self.count == first {
+            Some(REPEAT_GENTLE.to_string())
+        } else if self.thresholds[1..].contains(&self.count) {
+            let preview: String = canonical.chars().take(500).collect();
+            Some(format!(
+                "Repeated tool call detected:\n- tool: {name}\n- consecutive_calls: {}\n- arguments: {preview}\nThe repeated calls are not making progress. Do not call this tool with these exact arguments again. Inspect the latest result and choose a different action, different arguments, or finish the task if enough evidence has been gathered.",
+                self.count
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+/// JSON with object keys sorted recursively.
+fn canonical_json(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    format!(
+                        "{}:{}",
+                        Value::String(key.clone()),
+                        canonical_json(&map[key])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", fields.join(","))
+        }
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn argument_parsing() {
+        assert_eq!(parse_arguments("").unwrap(), json!({}));
+        assert_eq!(parse_arguments("  ").unwrap(), json!({}));
+        assert_eq!(parse_arguments("{\"a\":1}").unwrap(), json!({"a":1}));
+        assert_eq!(
+            parse_arguments("\"{\\\"a\\\":1}\"").unwrap(),
+            json!({"a":1})
+        );
+        assert!(parse_arguments("{bad").is_err());
+        assert!(parse_arguments("[1]").is_err());
+    }
+
+    #[test]
+    fn repeat_thresholds() {
+        let mut tracker = RepeatTracker::new(vec![3, 5, 8]);
+        let args = json!({"b": 1, "a": 2});
+        let same = json!({"a": 2, "b": 1});
+        let texts: Vec<Option<String>> = (0..8)
+            .map(|index| tracker.observe("read", if index % 2 == 0 { &args } else { &same }))
+            .collect();
+        assert!(texts[0].is_none() && texts[1].is_none());
+        assert_eq!(texts[2].as_deref(), Some(REPEAT_GENTLE));
+        assert!(texts[4].as_ref().unwrap().contains("consecutive_calls: 5"));
+        assert!(texts[7].as_ref().unwrap().contains("consecutive_calls: 8"));
+        assert!(tracker.observe("grep", &args).is_none());
+        assert!(tracker.observe(WRAP_UP_TOOL, &args).is_none());
+    }
+}
