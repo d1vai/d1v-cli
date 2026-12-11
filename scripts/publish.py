@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -27,6 +30,26 @@ DEFAULT_CRATES = [
 ]
 PUBLISH_TIMEOUT_SECONDS = 300
 PUBLISH_POLL_SECONDS = 5
+# crates.io limits how fast an account may publish new crates (a burst, then roughly one
+# every ten minutes) and answers 429 with the time to try again. We wait until then.
+RATE_LIMIT_RETRIES = 12
+RATE_LIMIT_MARGIN_SECONDS = 5
+RATE_LIMIT_PATTERN = re.compile(r"429 Too Many Requests.*?try again after ([^.]+? GMT)", re.S)
+
+
+def rate_limit_retry_at(output: str) -> datetime | None:
+    """The time crates.io asked us to retry at, if `output` is a rate-limit refusal."""
+    match = RATE_LIMIT_PATTERN.search(output)
+    if match is None:
+        return None
+    try:
+        return parsedate_to_datetime(match.group(1))
+    except (TypeError, ValueError):
+        return None
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -78,8 +101,36 @@ class Publisher:
         if self.dry_run:
             command.append("--dry-run")
 
-        print(f"Running: {' '.join(command)}")
-        subprocess.check_call(command, cwd=self.root)
+        for attempt in range(RATE_LIMIT_RETRIES + 1):
+            print(f"Running: {' '.join(command)}", flush=True)
+            returncode, output = self.run_command(command)
+            if returncode == 0:
+                return
+            retry_at = rate_limit_retry_at(output)
+            if retry_at is None or attempt == RATE_LIMIT_RETRIES:
+                raise subprocess.CalledProcessError(returncode, command)
+            if crate.is_published():
+                # The upload went through even though cargo reported an error.
+                return
+            delay = max(0.0, (retry_at - utc_now()).total_seconds()) + RATE_LIMIT_MARGIN_SECONDS
+            print(
+                f"crates.io rate limit: retrying {crate.name} in {delay:.0f}s "
+                f"(after {retry_at.isoformat()}).",
+                flush=True,
+            )
+            time.sleep(delay)
+
+    def run_command(self, command: list[str]) -> tuple[int, str]:
+        """Run `command`, echoing its stderr as it arrives, and return its status and stderr."""
+        process = subprocess.Popen(
+            command, cwd=self.root, stderr=subprocess.PIPE, text=True, bufsize=1
+        )
+        assert process.stderr is not None
+        lines = []
+        for line in process.stderr:
+            sys.stderr.write(line)
+            lines.append(line)
+        return process.wait(), "".join(lines)
 
     def wait_until_published(
         self,
