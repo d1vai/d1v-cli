@@ -573,6 +573,7 @@ impl Agent {
                         model.context_window,
                         estimate,
                     ),
+                    ..ChatRequest::default()
                 };
                 match self.chat(&run, &model, request, true).await {
                     Ok(response) => break response,
@@ -1130,6 +1131,7 @@ impl Agent {
                 tools: tools.to_vec(),
                 max_output_tokens: compaction::SUMMARY_OUTPUT_TOKENS
                     .min(model.max_output_tokens.max(compaction::OUTPUT_TOKEN_MIN)),
+                ..ChatRequest::default()
             };
             let response = self.chat(run, model, request, false).await?;
             if response.finish == FinishReason::Length {

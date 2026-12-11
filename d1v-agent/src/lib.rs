@@ -5,15 +5,20 @@
 //! See docs/local-daemon/ARCHITECTURE.md and docs/local-daemon/agent-loop-spec.md.
 
 pub mod agent;
+pub mod anthropic;
 pub mod compaction;
 pub mod history;
 pub mod openai;
 pub mod prompt;
+pub mod responses;
 pub mod subagent;
+mod transport;
 pub mod wrap_up;
 
 pub use agent::{Agent, AgentConfig};
+pub use anthropic::{AnthropicAuth, AnthropicClient, AnthropicOptions};
 pub use openai::{MaxTokensField, OpenAiClient, OpenAiOptions};
+pub use responses::{ResponsesClient, ResponsesOptions};
 
 #[cfg(test)]
 mod testing;

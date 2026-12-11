@@ -308,6 +308,7 @@ mod tests {
                 ChatMessage::Tool {
                     call_id: "a".into(),
                     content: "y".repeat(400),
+                    image: None,
                 },
             ),
         ];

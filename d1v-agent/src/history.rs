@@ -199,6 +199,7 @@ impl Builder<'_> {
                 message: ChatMessage::Tool {
                     call_id: call.id,
                     content,
+                    image: None,
                 },
             });
         }
@@ -372,14 +373,16 @@ mod tests {
             messages[2],
             ChatMessage::Tool {
                 call_id: "a".into(),
-                content: "A".into()
+                content: "A".into(),
+                image: None,
             }
         );
         assert_eq!(
             messages[3],
             ChatMessage::Tool {
                 call_id: "b".into(),
-                content: OUTCOME_UNKNOWN.into()
+                content: OUTCOME_UNKNOWN.into(),
+                image: None,
             }
         );
         assert_eq!(

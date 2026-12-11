@@ -20,7 +20,39 @@ pub enum ChatMessage {
     Tool {
         call_id: String,
         content: String,
+        /// A picture the tool returned (a screenshot), sent in each protocol's native
+        /// shape. `None` for text-only results.
+        image: Option<ImagePart>,
     },
+}
+
+/// Base64-encoded image bytes and their MIME type (`image/png`, `image/jpeg`, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImagePart {
+    pub media_type: String,
+    /// Standard base64 without line breaks.
+    pub data: String,
+}
+
+impl ImagePart {
+    /// `data:<media_type>;base64,<data>`.
+    pub fn data_url(&self) -> String {
+        format!("data:{};base64,{}", self.media_type, self.data)
+    }
+}
+
+/// Whether and which tool the model must call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    /// The model decides. Nothing is sent, so the provider default applies.
+    #[default]
+    Auto,
+    /// No tool calls, even though tools are listed.
+    None,
+    /// At least one tool call.
+    Required,
+    /// This tool.
+    Tool(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,12 +63,14 @@ pub struct ToolCallRequest {
     pub arguments: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolDescriptor>,
     pub max_output_tokens: u32,
+    /// Only sent when tools are listed and the choice is not [`ToolChoice::Auto`].
+    pub tool_choice: ToolChoice,
 }
 
 #[derive(Debug, Clone, PartialEq)]
