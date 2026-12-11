@@ -1,9 +1,9 @@
 [package]
 name = "d1v-tasks"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
-description = "Task supervisor of the d1v local daemon: every long-running process and virtual task."
+description = "Task supervisor of the d1v local daemon: every long-running process and virtual task. Internal crate of d1v-cli, no stability guarantees."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
@@ -12,8 +12,8 @@ license = "MIT"
 bench = false
 
 [dependencies]
-d1v-core = { version = "0.1.0", path = "../d1v-core" }
-d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+d1v-core.workspace = true
+d1v-proto.workspace = true
 async-trait = "0.1"
 libc = "0.2"
 tokio = { version = "1.52", features = ["fs", "process", "rt", "sync", "time", "macros"] }

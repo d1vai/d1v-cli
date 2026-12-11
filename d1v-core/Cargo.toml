@@ -1,14 +1,14 @@
 [package]
 name = "d1v-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
-description = "Interfaces shared by the parts of the d1v local daemon."
+description = "Interfaces shared by the parts of the d1v local daemon. Internal crate of d1v-cli, no stability guarantees."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
 [dependencies]
-d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+d1v-proto.workspace = true
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

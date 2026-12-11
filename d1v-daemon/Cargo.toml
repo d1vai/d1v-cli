@@ -1,9 +1,9 @@
 [package]
 name = "d1v-daemon"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
-description = "The d1v local daemon: runs coding-agent sessions behind a Unix socket."
+description = "The d1v local daemon: runs coding-agent sessions behind a Unix socket. Internal crate of d1v-cli, no stability guarantees."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
@@ -12,12 +12,12 @@ name = "d1vd"
 path = "src/main.rs"
 
 [dependencies]
-d1v-core = { version = "0.1.0", path = "../d1v-core" }
-d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
-d1v-store = { version = "0.1.0", path = "../d1v-store" }
-d1v-tasks = { version = "0.1.0", path = "../d1v-tasks" }
-d1v-tools = { version = "0.1.0", path = "../d1v-tools" }
-d1v-agent = { version = "0.1.0", path = "../d1v-agent" }
+d1v-core.workspace = true
+d1v-proto.workspace = true
+d1v-store.workspace = true
+d1v-tasks.workspace = true
+d1v-tools.workspace = true
+d1v-agent.workspace = true
 anyhow = "1.0"
 async-trait = "0.1"
 serde = { version = "1.0", features = ["derive"] }

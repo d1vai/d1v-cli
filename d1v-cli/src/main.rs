@@ -13,10 +13,13 @@ use d1v_cli::config::cmd::ConfigKey;
 use d1v_cli::error::Result;
 use d1v_cli::output::{Format, Output, format_duration};
 use d1v_cli::{
-    BaseUrlCandidate, Context, agent, api_key, auth, base_url, config, daemon, db, debug, deploy,
-    env, expose, github, i18n, logging, node, project, runtime_install, session, shell, skill, t,
+    BaseUrlCandidate, Context, agent, api_key, auth, base_url, config, db, debug, deploy, env,
+    expose, github, i18n, logging, node, project, runtime_install, session, shell, skill, t,
     upgrade, user, workspace,
 };
+// The local daemon is Unix-only (process groups, Unix sockets).
+#[cfg(unix)]
+use d1v_cli::daemon;
 
 #[derive(Parser)]
 #[command(name = "d1v", version, before_help = banner())]
@@ -150,6 +153,7 @@ enum Command {
         command: agent::AgentCommand,
     },
     /// Run and inspect the local daemon behind the D1V Mac app
+    #[cfg(unix)]
     Daemon {
         #[command(subcommand)]
         command: daemon::DaemonCommand,
@@ -189,12 +193,13 @@ impl Command {
             | Command::Config { .. }
             | Command::Debug
             | Command::Runtime { .. }
-            | Command::Daemon { .. }
             | Command::Skill { .. }
             | Command::Upgrade(..)
             | Command::Uninstall(..)
             | Command::Banner => false,
             Command::Node { .. } => false,
+            #[cfg(unix)]
+            Command::Daemon { .. } => false,
             Command::Agent { command } => !matches!(
                 command,
                 agent::AgentCommand::InitHome(_) | agent::AgentCommand::Status
@@ -363,6 +368,7 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
         Command::Env { command } => env::run(&ctx, command).await,
         Command::ApiKey { command } => api_key::run(&ctx, command).await,
         Command::Agent { command } => agent::run(&ctx, command).await,
+        #[cfg(unix)]
         Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Runtime { command } => match command {
             RuntimeCommand::Install(args) => runtime_install::run_install(&ctx, args).await,

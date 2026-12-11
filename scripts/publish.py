@@ -12,7 +12,19 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_CRATES = ["d1v-api", "d1v-cli"]
+# Dependency order: each crate's internal dependencies come before it.
+DEFAULT_CRATES = [
+    "d1v-api",
+    "d1v-proto",
+    "d1v-core",
+    "d1v-store",
+    "d1v-tasks",
+    "d1v-tools",
+    "d1v-agent",
+    "d1v-daemon",
+    "d1v-chrome",
+    "d1v-cli",
+]
 PUBLISH_TIMEOUT_SECONDS = 300
 PUBLISH_POLL_SECONDS = 5
 

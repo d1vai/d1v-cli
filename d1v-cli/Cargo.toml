@@ -1,6 +1,6 @@
 [package]
 name = "d1v-cli"
-version = "0.1.49"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
 description = "Experimental command-line interface for d1v.ai"
@@ -20,9 +20,6 @@ mock = ["d1v-api/mock"]
 
 [dependencies]
 d1v-api = { version = "0.1.15", path = "../d1v-api" }
-d1v-daemon = { version = "0.1.0", path = "../d1v-daemon" }
-d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
-d1v-chrome = { version = "0.1.0", path = "../d1v-chrome" }
 anstyle = "1.0"
 anstream = "1.0"
 anyhow = "1.0"
@@ -68,6 +65,12 @@ tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 url = "2.5"
 base64 = "0.22"
 getrandom = "0.3"
+
+# The local daemon (`d1v daemon`) runs on Unix only.
+[target.'cfg(unix)'.dependencies]
+d1v-daemon.workspace = true
+d1v-proto.workspace = true
+d1v-chrome.workspace = true
 
 [dev-dependencies]
 indoc = "2"

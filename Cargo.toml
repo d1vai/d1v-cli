@@ -3,6 +3,22 @@ resolver = "3"
 members = ["d1v-api", "d1v-cli", "d1v-proto", "d1v-core", "d1v-store", "d1v-tasks", "d1v-tools", "d1v-agent", "d1v-daemon", "d1v-chrome"]
 default-members = ["d1v-cli"]
 
+# d1v-cli and the crates of the local daemon are released together, in lockstep: a release
+# bumps `version` here and nothing else. The internal crates are published to crates.io only
+# so that `cargo install d1v-cli` works; they have no stability guarantees of their own.
+[workspace.package]
+version = "0.1.50"
+
+[workspace.dependencies]
+d1v-proto = { version = "=0.1.50", path = "d1v-proto" }
+d1v-core = { version = "=0.1.50", path = "d1v-core" }
+d1v-store = { version = "=0.1.50", path = "d1v-store" }
+d1v-tasks = { version = "=0.1.50", path = "d1v-tasks" }
+d1v-tools = { version = "=0.1.50", path = "d1v-tools" }
+d1v-agent = { version = "=0.1.50", path = "d1v-agent" }
+d1v-daemon = { version = "=0.1.50", path = "d1v-daemon" }
+d1v-chrome = { version = "=0.1.50", path = "d1v-chrome" }
+
 # Release builds trade build time for a smaller, faster daemon. Panics keep unwinding:
 # tokio turns a panic in one task into an error for that task instead of ending every
 # session the daemon serves. Symbols are stripped, so a release backtrace shows

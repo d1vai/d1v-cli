@@ -1,9 +1,9 @@
 [package]
 name = "d1v-proto"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.95"
-description = "Wire protocol shared by the d1v local daemon and its clients."
+description = "Wire protocol shared by the d1v local daemon and its clients. Internal crate of d1v-cli, no stability guarantees."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
