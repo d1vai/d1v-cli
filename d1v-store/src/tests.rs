@@ -168,6 +168,7 @@ fn events_round_trip_and_paging() {
             decision: Decision::AllowOnce,
             by: Some(MessageSource::Session {
                 session_id: "ses_x".into(),
+                title: None,
             }),
             feedback: Some("use make test instead".into()),
         },
@@ -266,6 +267,7 @@ fn inbox_steer_and_queue() {
             &a.id,
             MessageSource::Session {
                 session_id: b.id.clone(),
+                title: None,
             },
             "steer 2",
             Delivery::Steer,
@@ -647,6 +649,7 @@ fn stored_text_matches_wire_format() {
             &s.id,
             MessageSource::Session {
                 session_id: "ses_x".into(),
+                title: None,
             },
             "hi",
             Delivery::Steer,

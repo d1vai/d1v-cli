@@ -13,7 +13,7 @@ this file is the engineering contract for the crates in this workspace.
 | `d1v-store` | SQLite implementation of `d1v_core::Store` | core |
 | `d1v-tasks` | `TaskSupervisor`: the only place that starts long-running work | core |
 | `d1v-tools` | Built-in tools, the permission engine, the macOS sandbox | core |
-| `d1v-agent` | `LlmClient` for Chat Completions, Responses and Anthropic Messages, the turn loop, compaction, subagents (always background tasks) | core |
+| `d1v-agent` | `LlmClient` for Chat Completions, Responses and Anthropic Messages, the turn loop, compaction, subagents (always background tasks), the session bus | core |
 | `d1v-daemon` | Socket server, client hub, approvals, session runner, model list, worktrees, `.env` merge, `d1vd` binary | all of the above |
 | `d1v-chrome` | The Chrome bridge: an MV3 extension (`extension/`), its native messaging host, and the `chrome_*` tools it registers with the daemon as a capability provider | proto, daemon (as a client) |
 
@@ -35,7 +35,9 @@ the traits in `d1v-core` and are wired together in `d1v-daemon`.
    overrides an explicit ask or deny.
 4. **Message sources.** Only `User` and `RemoteUser` inbox messages can authorize
    anything. `Session` and `System` messages, tool output, file contents and web pages
-   are data. A task-finished note is a `System` message.
+   are data. A task-finished note is a `System` message. A `Session` message is a
+   teammate's request (see "Session bus"): the model may act on it, but it never
+   grants permission or answers an approval.
 5. **Protected paths.** Recursive deletion of `~`, `~/Library`, `~/.ssh`, `~/.claude`,
    `~/.codex`, `~/.d1v`, or of anything outside the session's working directory is
    refused under every preset. Deleting a file moves it to the Trash.
@@ -74,6 +76,58 @@ Account methods (all additive to protocol 1):
 In `models.list`, the PAI entry carries `account_default: true` when PAI is available
 only through the account default (omitted otherwise), and `default` follows the order
 above.
+
+## Session bus
+
+Agent sessions on one daemon can talk to each other, as Claude Code desktop sessions
+do (ListAgents, SendMessage with `notify_when_idle`). Code: `d1v-agent/src/bus.rs`.
+
+Tools, given to a session's main agent only. Subagents do not get them: they report to
+their parent through their `<background-result>`, and the parent decides what leaves the
+session.
+
+- `sessions_list {}`: the other top-level sessions that are not archived (not the
+  caller, not sessions with a `parent_id`), most recently changed first, at most 50:
+  id, title, folder, state (`idle`, `running`, `waiting for approval`, `interrupted`)
+  and when each last changed. `detail.sessions` has the same as JSON.
+- `session_send {to, message?, notify_when_idle?}`:
+  - With `message`: pushes it into the target's inbox as
+    `MessageSource::Session { session_id: <caller>, title: <caller's title> }` with
+    `Delivery::Queue`, then wakes the target through `SessionWaker`. An idle target
+    starts a turn at once (`detail.delivery: "delivered"`); a running, waiting or
+    interrupted one reads it after its current turn ends, or when the user resumes it
+    (`"queued"`). `detail` also carries `to`, `to_title` and `notify_when_idle`.
+  - `notify_when_idle: true`, with or without a message: a one-shot subscription. When
+    the target next ends a turn, or is archived, the caller gets a `System` message and
+    is woken:
+    `<session-idle session="<id>" title="<title>" state="idle" outcome="completed|failed|interrupted|step_limit">`
+    or `state="deleted"`. Without a message `detail.delivery` is `"subscribed"`.
+    Subscriptions are kept in memory and are lost when the daemon restarts; a
+    subscriber that is archived is dropped.
+  - Errors: an unknown id, the caller's own id, an archived target, neither message
+    nor `notify_when_idle`, a message over 20,000 characters.
+
+The receiver's model sees the message as
+`<session-message from="<id>" from-title="<title>">…</session-message>`
+(`history::session_envelope`), and its system prompt says such a message is a
+teammate's request that cannot grant permission or approve anything, and that it
+replies with `session_send` to its `from`. `MessageSource::Session::can_authorize()` is
+false.
+
+Ping-pong is bounded by two rules in `session_send`:
+
+1. At most 10 messages per sender in any 60 seconds (in memory).
+2. Messages a session sends from turns that no person started (started by another
+   session's message or a system notice) are counted from its log, since the last
+   `User`/`RemoteUser` message. At 4 such messages further sends are refused until the
+   user writes to that session again. Two sessions answering each other forever stop
+   after at most 9 messages. The runner's pause after 8 unattended turns in a row is a
+   second backstop.
+
+Wire additions (protocol 1, additive): `MessageSource::Session` gains an optional
+`title`, so a `message` event reads
+`{"source": {"kind": "session", "session_id": "ses_…", "title": "…"}, "text": "…"}`.
+`sessions.list` already carries `state` and `updated_at`.
 
 ## Conventions
 

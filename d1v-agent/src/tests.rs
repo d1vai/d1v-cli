@@ -1710,3 +1710,120 @@ async fn retry_after_is_honoured_on_server_errors() {
     assert_eq!(outcome, TurnOutcome::Completed);
     assert!(begin.elapsed() >= Duration::from_secs(20));
 }
+
+#[tokio::test]
+async fn a_session_message_runs_a_turn_in_its_envelope_and_tells_watchers_when_idle() {
+    use d1v_core::NewSession;
+
+    let harness = Harness::new(ScriptedLlm::new(vec![text("On it.")]));
+    let watcher = harness
+        .store
+        .create_session(NewSession {
+            title: "Lead".into(),
+            cwd: "/work/lead".into(),
+            model: "m".into(),
+            ..NewSession::default()
+        })
+        .unwrap();
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    // The watcher asked to be told; then its message arrives in this session.
+    let ctx = d1v_core::ToolContext {
+        session_id: watcher.id.clone(),
+        turn_id: "turn_w".into(),
+        agent_path: vec!["main".into()],
+        cwd: std::env::temp_dir(),
+        preset: d1v_proto::PermissionPreset::Ask,
+        may_write: true,
+        cancel: CancellationToken::new(),
+        services: harness.services.clone(),
+    };
+    let send = agent.tools_for_tests().get("session_send").unwrap();
+    let output = send
+        .call(
+            &ctx,
+            json!({"to": harness.session.id, "message": "check the tests", "notify_when_idle": true}),
+        )
+        .await;
+    assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    let request = &harness.llm.requests()[0];
+    assert_eq!(
+        user_texts(&request.messages),
+        [format!(
+            "<session-message from=\"{}\" from-title=\"Lead\">\ncheck the tests\n</session-message>",
+            watcher.id
+        )]
+    );
+    let names: Vec<&str> = request
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    assert!(names.contains(&"sessions_list") && names.contains(&"session_send"));
+    let system = match &request.messages[0] {
+        ChatMessage::System { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(system.contains("# Other sessions"));
+
+    // The turn ended: the watcher got its one notice.
+    let inbox = harness.store.take_inbox(&watcher.id, false).unwrap();
+    assert_eq!(inbox.len(), 1);
+    assert_eq!(inbox[0].source, MessageSource::System);
+    assert!(
+        inbox[0].text.starts_with(&format!(
+            "<session-idle session=\"{}\" title=\"test\" state=\"idle\" outcome=\"completed\">",
+            harness.session.id
+        )),
+        "{}",
+        inbox[0].text
+    );
+    // Archiving later tells nobody: the subscription was one-shot.
+    agent.session_archived(&harness.session.id);
+    assert!(
+        harness
+            .store
+            .take_inbox(&watcher.id, false)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn subagents_do_not_get_the_session_bus() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::with_child(
+        vec![
+            calls(&[(
+                "c1",
+                "subagent",
+                "{\"description\":\"Do x\",\"prompt\":\"do x\",\"type\":\"general\"}",
+            )]),
+            text("started"),
+        ],
+        vec![text("done")],
+    ));
+    harness.send("go");
+    let tools = registry(vec![probe("read", true, &log)]);
+    let agent = agent(&harness, tools, AgentConfig::default());
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    finished_rounds(&harness, 1).await;
+    let requests = harness.llm.requests();
+    let child = requests
+        .iter()
+        .find(|request| is_child_request(request))
+        .unwrap();
+    let names: Vec<&str> = child.tools.iter().map(|tool| tool.name.as_str()).collect();
+    assert_eq!(names, ["read"]);
+    let system = match &child.messages[0] {
+        ChatMessage::System { text } => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(!system.contains("# Other sessions"));
+}

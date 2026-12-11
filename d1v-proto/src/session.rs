@@ -119,7 +119,15 @@ pub enum Engine {
 pub enum MessageSource {
     User,
     RemoteUser,
-    Session { session_id: SessionId },
+    /// Another agent session of the same user, through the `session_send` tool. A
+    /// teammate's request: it never authorizes anything.
+    Session {
+        session_id: SessionId,
+        /// The sender's title when it sent the message, for display. Absent from older
+        /// daemons.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
     System,
 }
 
@@ -227,6 +235,32 @@ mod tests {
         assert!(value.get("effort").is_none());
         assert_eq!(value["worktree"], false);
         assert_eq!(value["title_source"], "placeholder");
+    }
+
+    #[test]
+    fn a_session_source_carries_the_senders_title() {
+        let source = MessageSource::Session {
+            session_id: "ses_a".into(),
+            title: Some("Fix login".into()),
+        };
+        let value = serde_json::to_value(&source).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"kind": "session", "session_id": "ses_a", "title": "Fix login"})
+        );
+        assert!(!source.can_authorize());
+        let old: MessageSource =
+            serde_json::from_value(serde_json::json!({"kind": "session", "session_id": "ses_a"}))
+                .unwrap();
+        assert_eq!(
+            old,
+            MessageSource::Session {
+                session_id: "ses_a".into(),
+                title: None
+            }
+        );
+        let bare = serde_json::to_value(&old).unwrap();
+        assert!(bare.get("title").is_none());
     }
 
     #[test]

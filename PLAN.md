@@ -70,11 +70,30 @@
       Chrome for Testing). Not yet tried in a branded Chrome with a user's own
       profile, nor in Edge, Brave or Arc; the site-permission prompt and the
       toolbar click need a person.
+  - [x] Session bus: `sessions_list` and `session_send {to, message?,
+    notify_when_idle?}` for main agents (not subagents), `<session-message from=…>`
+    envelopes that never authorize, one-shot `<session-idle>` notices on turn end or
+    archive, and a ping-pong bound (10 sends a minute; 4 sends from turns no person
+    started until the user writes again). See "Session bus" in
+    `docs/local-daemon/ARCHITECTURE.md`.
+    - Evidence: `cargo test --workspace` (726 passed, 0 failed). New: 14 unit tests in
+      `d1v-agent/src/bus.rs` (list filtering, delivered vs queued, refusals, one-shot
+      notify, archive, rate window, ping-pong budget);
+      `a_session_message_runs_a_turn_in_its_envelope_and_tells_watchers_when_idle` and
+      `subagents_do_not_get_the_session_bus` in `d1v-agent/src/tests.rs`; the wire
+      test `a_session_source_carries_the_senders_title`; five end-to-end tests in
+      `d1v-daemon/tests/e2e.rs` over the real socket with a content-routed fake model:
+      `a_session_messages_an_idle_session_and_hears_back_with_an_idle_notice`,
+      `a_message_to_a_busy_session_waits_for_its_turn_to_end`,
+      `session_send_refuses_unknown_and_self_targets`,
+      `archiving_a_watched_session_sends_a_deleted_notice`,
+      `two_sessions_replying_to_each_other_stop_after_the_unattended_budget`; the
+      e2e suite ran 10 times in a row without a failure.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
     run yet.
-  - [ ] Not built yet: session bus tools, undo over RPC, MCP client,
+  - [ ] Not built yet: undo over RPC, MCP client,
     Codex / Claude Code engines, simulator tools, keychain storage for provider
     keys wired to the daemon, `d1vd` packaged inside the app bundle.
 

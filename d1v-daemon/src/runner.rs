@@ -20,6 +20,8 @@ pub const MAX_UNATTENDED_TURNS: u32 = 8;
 pub trait TurnEngine: Send + Sync {
     async fn run_turn(&self, session_id: &str, cancel: CancellationToken) -> TurnOutcome;
     fn live_text(&self, session_id: &str) -> String;
+    /// The session was archived (sessions waiting for it to go idle are told).
+    fn session_archived(&self, _session_id: &str) {}
 }
 
 /// Work the runner triggers around turns (titles, git metadata). Must not block.
@@ -186,6 +188,10 @@ impl SessionControl for Runner {
 
     fn live_text(&self, session_id: &str) -> String {
         self.engine.live_text(session_id)
+    }
+
+    fn archived(&self, session_id: &str) {
+        self.engine.session_archived(session_id);
     }
 }
 

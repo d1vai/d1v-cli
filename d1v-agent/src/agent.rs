@@ -23,6 +23,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::{
+    bus::{SESSION_SEND_TOOL, SESSIONS_LIST_TOOL, SessionBus, SessionSendTool, SessionsListTool},
     catalog, compaction,
     history::{self, History, NOT_DISPATCHED, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
@@ -194,6 +195,8 @@ pub struct Agent {
     /// Subagents by session and name, for follow-ups and per-session limits.
     pub(crate) children: Mutex<HashMap<(String, String), crate::subagent::Child>>,
     subagent_counters: Mutex<HashMap<String, u32>>,
+    /// Cross-session messages and idle subscriptions (main agents only).
+    pub(crate) bus: Arc<SessionBus>,
 }
 
 enum Action {
@@ -245,13 +248,22 @@ impl Agent {
             prune_tool_output(dir, Duration::from_secs(7 * 24 * 3600));
         }
         Arc::new_cyclic(|weak| {
+            // Subagents get neither `subagent` nor the session bus: they report to their
+            // parent, which decides what leaves the session.
             let base_tools = tools.filtered(|tool| {
-                tool.name != WRAP_UP_TOOL && tool.name != crate::subagent::SUBAGENT_TOOL
+                tool.name != WRAP_UP_TOOL
+                    && tool.name != crate::subagent::SUBAGENT_TOOL
+                    && tool.name != SESSIONS_LIST_TOOL
+                    && tool.name != SESSION_SEND_TOOL
             });
+            let bus = Arc::new(SessionBus::new(services.clone()));
             let mut main_tools = base_tools.clone();
             main_tools.register(Arc::new(SubagentTool::new(weak.clone())));
             main_tools.register(Arc::new(WrapUpTool));
+            main_tools.register(Arc::new(SessionsListTool::new(bus.clone())));
+            main_tools.register(Arc::new(SessionSendTool::new(bus.clone())));
             Self {
+                bus,
                 services,
                 base_tools,
                 tools: main_tools,
@@ -330,7 +342,19 @@ impl Agent {
             },
         );
         self.set_state(session_id, SessionState::Idle);
+        self.bus.turn_ended(session_id, result.outcome);
         result.outcome
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tools_for_tests(&self) -> &ToolRegistry {
+        &self.tools
+    }
+
+    /// The session was archived: sessions waiting for it to go idle are told it will
+    /// not reply, and its own idle subscriptions end.
+    pub fn session_archived(&self, session_id: &str) {
+        self.bus.session_archived(session_id);
     }
 
     /// Assistant text of the step in progress (for `sessions.get`).

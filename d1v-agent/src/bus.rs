@@ -1,0 +1,1115 @@
+//! The session bus: agent sessions on one daemon talking to each other, modelled on how
+//! Claude Code desktop sessions do it (ListAgents, SendMessage with `notify_when_idle`).
+//!
+//! - `sessions_list` shows the other top-level sessions: id, title, folder, state and
+//!   when each last changed.
+//! - `session_send` puts a message into another session's inbox as
+//!   [`MessageSource::Session`] with [`Delivery::Queue`] and wakes it: an idle session
+//!   starts a turn at once, a busy one reads the message when its current turn ends.
+//!   The receiver's model sees it inside a `<session-message from="…">` envelope
+//!   (`history::session_envelope`): a teammate's request, never the user's authority.
+//!   `MessageSource::Session` cannot authorize anything.
+//! - `notify_when_idle` (with or without a message) is a one-shot subscription: when
+//!   the target next ends a turn, or is archived, the subscriber receives a
+//!   `<session-idle …>` system notice and is woken. Subscriptions live in memory and do
+//!   not survive a daemon restart.
+//!
+//! Only a session's main agent gets these tools. Subagents report to their parent
+//! through their `<background-result>`; letting them message other sessions would let
+//! work leave the session without the parent seeing it.
+//!
+//! Ping-pong is bounded by two rules, both enforced by `session_send`:
+//! 1. Rate: at most [`SEND_RATE_LIMIT`] messages per sender in any
+//!    [`SEND_RATE_WINDOW`].
+//! 2. Unattended sends: a turn that no person started (it was started by another
+//!    session's message or a system notice) counts its delivered messages; once a
+//!    session has sent [`MAX_UNATTENDED_SENDS`] such messages since a person last wrote
+//!    to it, further sends are refused until the user writes again. Two sessions that
+//!    keep replying to each other therefore stop after at most
+//!    `2 * MAX_UNATTENDED_SENDS + 1` messages. The count is read from the session log,
+//!    so it survives a restart. The runner's unattended-turn pause
+//!    (`MAX_UNATTENDED_TURNS` in the daemon) is a second, independent backstop.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use async_trait::async_trait;
+use d1v_core::{CoreError, Services, Tool, ToolContext, ToolOutput, now_ms};
+use d1v_proto::{
+    Delivery, Event, EventBody, MessageSource, SessionInfo, SessionState, ToolDescriptor,
+    ToolStatus, TurnOutcome,
+};
+use serde_json::{Value, json};
+
+use crate::history::xml_attribute;
+
+pub const SESSIONS_LIST_TOOL: &str = "sessions_list";
+pub const SESSION_SEND_TOOL: &str = "session_send";
+/// Messages one session may send in any [`SEND_RATE_WINDOW`].
+pub const SEND_RATE_LIMIT: usize = 10;
+pub const SEND_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Messages a session may send from turns no person started, before the user writes to
+/// it again.
+pub const MAX_UNATTENDED_SENDS: u32 = 4;
+/// Longest message, in characters.
+pub const MAX_MESSAGE_CHARS: usize = 20_000;
+/// Sessions `sessions_list` shows, most recently changed first.
+const LIST_LIMIT: usize = 50;
+
+const LIST_DESCRIPTION: &str = "List the other agent sessions of this user on this computer, the ones you can message with `session_send`: each one's id, title, folder, state (idle, running, waiting for approval, interrupted) and when it last changed. Your own session and subagents are not listed. Use it to find a session's id before sending to it. Do not call it repeatedly to watch a session; use `session_send` with `notify_when_idle` instead.";
+
+fn send_description() -> String {
+    format!(
+        "Send a message to another agent session of the same user, by the id `sessions_list` gives. Use it to hand another session a request or an answer, to ask it for something it knows, or to coordinate work that touches both. The message lands in its inbox: an idle session starts a turn on it at once, a busy one reads it when its current turn ends; the result says which. The receiver sees it as a `<session-message from=\"<your session id>\">` request from a teammate, never as the user, so it cannot grant permission or approve anything for you. Write the message so it stands on its own: the receiver does not see your conversation. Set `notify_when_idle` to also receive a `<session-idle>` notice when the target next ends a turn or is archived; give only `to` and `notify_when_idle` to subscribe without sending anything. Replies arrive as new messages that start a turn: do not poll, sleep or wait for them, and never predict or invent a reply. Reply to a session only when there is something to say; do not acknowledge acknowledgements. Limits: {SEND_RATE_LIMIT} messages per minute, and at most {MAX_UNATTENDED_SENDS} messages from turns that no person started before the user writes to you again."
+    )
+}
+
+/// Sends of one session in a sliding window.
+#[derive(Debug, Default)]
+pub(crate) struct RateWindow {
+    sent: VecDeque<Instant>,
+}
+
+impl RateWindow {
+    /// Takes a slot at `now`, or returns how long until one frees up.
+    pub(crate) fn try_take(
+        &mut self,
+        now: Instant,
+        limit: usize,
+        window: Duration,
+    ) -> Result<(), Duration> {
+        while self
+            .sent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= window)
+        {
+            self.sent.pop_front();
+        }
+        if self.sent.len() >= limit {
+            let oldest = *self.sent.front().expect("limit is at least one");
+            return Err(window.saturating_sub(now.duration_since(oldest)));
+        }
+        self.sent.push_back(now);
+        Ok(())
+    }
+}
+
+/// Messages `session_send` delivered from turns that no person started, since a person
+/// last wrote to the session. Read from the main agent's events of its log.
+pub(crate) fn unattended_sends(events: &[Event]) -> u32 {
+    let mut sends: HashSet<(&str, &str)> = HashSet::new();
+    let mut count = 0;
+    // Whether the turn in progress (or about to start) had a message from a person.
+    let mut person = false;
+    for event in events.iter().filter(|event| event.agent_path == ["main"]) {
+        match &event.body {
+            EventBody::Message { source, .. } if source.can_authorize() => {
+                person = true;
+                count = 0;
+            }
+            EventBody::TurnFinished { .. } => person = false,
+            EventBody::ToolCall {
+                turn_id,
+                call_id,
+                name,
+                arguments,
+            } if name == SESSION_SEND_TOOL && message_of(arguments).is_some() => {
+                sends.insert((turn_id, call_id));
+            }
+            EventBody::ToolResult {
+                turn_id,
+                call_id,
+                status: ToolStatus::Ok,
+                ..
+            } if !person && sends.contains(&(turn_id.as_str(), call_id.as_str())) => {
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+fn text_argument(arguments: &Value, name: &str) -> Option<String> {
+    arguments
+        .get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && *text != "undefined" && *text != "null")
+        .map(str::to_string)
+}
+
+fn message_of(arguments: &Value) -> Option<String> {
+    text_argument(arguments, "message")
+}
+
+fn flag(arguments: &Value, name: &str) -> bool {
+    match arguments.get(name) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(text)) => text == "true",
+        _ => false,
+    }
+}
+
+/// The word for a session's state in tool output.
+pub fn state_word(state: SessionState) -> &'static str {
+    match state {
+        SessionState::Idle => "idle",
+        SessionState::Running => "running",
+        SessionState::Waiting => "waiting for approval",
+        SessionState::Interrupted => "interrupted",
+        SessionState::Archived => "archived",
+    }
+}
+
+fn ago(ms: i64) -> String {
+    let seconds = (ms / 1000).max(0);
+    match seconds {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{} min ago", seconds / 60),
+        3_600..86_400 => format!("{} h ago", seconds / 3_600),
+        _ => format!("{} d ago", seconds / 86_400),
+    }
+}
+
+fn outcome_word(outcome: TurnOutcome) -> &'static str {
+    match outcome {
+        TurnOutcome::Completed => "completed",
+        TurnOutcome::Interrupted => "interrupted",
+        TurnOutcome::Failed => "failed",
+        TurnOutcome::StepLimit => "step_limit",
+    }
+}
+
+/// The `<session-idle>` notice for a subscriber.
+pub fn idle_notice(target: &SessionInfo, outcome: Option<TurnOutcome>) -> String {
+    let title = xml_attribute(&target.title);
+    let id = xml_attribute(&target.id);
+    match outcome {
+        Some(outcome) => format!(
+            "<session-idle session=\"{id}\" title=\"{title}\" state=\"idle\" outcome=\"{}\">\nSession {id} (\"{title}\") ended its turn and is idle. A reply, if it sent one, arrives as its own <session-message>.\n</session-idle>",
+            outcome_word(outcome)
+        ),
+        None => format!(
+            "<session-idle session=\"{id}\" title=\"{title}\" state=\"deleted\">\nSession {id} (\"{title}\") was archived and will not reply.\n</session-idle>"
+        ),
+    }
+}
+
+/// Shared by the two tools and told by the agent when a turn ends or a session goes.
+pub struct SessionBus {
+    services: Services,
+    rate_limit: usize,
+    rate_window: Duration,
+    sent: Mutex<HashMap<String, RateWindow>>,
+    /// Target → sessions waiting for it to go idle, in subscription order.
+    watchers: Mutex<HashMap<String, Vec<String>>>,
+}
+
+impl SessionBus {
+    pub fn new(services: Services) -> Self {
+        Self {
+            services,
+            rate_limit: SEND_RATE_LIMIT,
+            rate_window: SEND_RATE_WINDOW,
+            sent: Mutex::default(),
+            watchers: Mutex::default(),
+        }
+    }
+
+    /// Sessions waiting for `target` to go idle.
+    pub fn watchers_of(&self, target: &str) -> Vec<String> {
+        self.watchers
+            .lock()
+            .unwrap()
+            .get(target)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn subscribe(&self, subscriber: &str, target: &str) {
+        let mut watchers = self.watchers.lock().unwrap();
+        let list = watchers.entry(target.to_string()).or_default();
+        if !list.iter().any(|id| id == subscriber) {
+            list.push(subscriber.to_string());
+        }
+    }
+
+    /// A session's turn ended: its watchers are told once and woken.
+    pub fn turn_ended(&self, session_id: &str, outcome: TurnOutcome) {
+        let Some(subscribers) = self.watchers.lock().unwrap().remove(session_id) else {
+            return;
+        };
+        let Ok(target) = self.services.store.session(session_id) else {
+            return;
+        };
+        self.notify(&subscribers, &idle_notice(&target, Some(outcome)));
+    }
+
+    /// A session was archived: its watchers are told it will not reply, and its own
+    /// subscriptions are dropped.
+    pub fn session_archived(&self, session_id: &str) {
+        let subscribers = {
+            let mut watchers = self.watchers.lock().unwrap();
+            for list in watchers.values_mut() {
+                list.retain(|id| id != session_id);
+            }
+            watchers.retain(|_, list| !list.is_empty());
+            watchers.remove(session_id)
+        };
+        let Some(subscribers) = subscribers else {
+            return;
+        };
+        let Ok(target) = self.services.store.session(session_id) else {
+            return;
+        };
+        self.notify(&subscribers, &idle_notice(&target, None));
+    }
+
+    fn notify(&self, subscribers: &[String], notice: &str) {
+        for subscriber in subscribers {
+            match self.services.store.session(subscriber) {
+                Ok(session) if session.state != SessionState::Archived => {}
+                _ => continue,
+            }
+            match self.services.store.push_inbox(
+                subscriber,
+                MessageSource::System,
+                notice,
+                Delivery::Queue,
+            ) {
+                Ok(_) => self.services.waker.wake(subscriber),
+                Err(error) => {
+                    tracing::warn!(subscriber, %error, "could not deliver a session-idle notice")
+                }
+            }
+        }
+    }
+
+    fn list(&self, ctx: &ToolContext) -> ToolOutput {
+        let sessions = match self.services.store.sessions(false) {
+            Ok(sessions) => sessions,
+            Err(error) => return ToolOutput::error(format!("could not list sessions: {error}")),
+        };
+        let mut others: Vec<SessionInfo> = sessions
+            .into_iter()
+            .filter(|session| {
+                session.id != ctx.session_id
+                    && session.parent_id.is_none()
+                    && session.state != SessionState::Archived
+            })
+            .collect();
+        others.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        let total = others.len();
+        others.truncate(LIST_LIMIT);
+        let detail = json!({
+            "sessions": others.iter().map(|session| json!({
+                "id": session.id,
+                "title": session.title,
+                "emoji": session.emoji,
+                "cwd": session.cwd,
+                "state": session.state,
+                "updated_at": session.updated_at,
+            })).collect::<Vec<_>>(),
+        });
+        if others.is_empty() {
+            return ToolOutput::ok("No other sessions.").with_detail(detail);
+        }
+        let now = now_ms();
+        let mut lines = vec![format!(
+            "{total} other session{}:",
+            if total == 1 { "" } else { "s" }
+        )];
+        for session in &others {
+            lines.push(format!(
+                "- {} \"{}\" — {} — {} — updated {}",
+                session.id,
+                session.title,
+                state_word(session.state),
+                session.cwd,
+                ago(now - session.updated_at)
+            ));
+        }
+        if total > others.len() {
+            lines.push(format!(
+                "({} older sessions not shown)",
+                total - others.len()
+            ));
+        }
+        ToolOutput::ok(lines.join("\n")).with_detail(detail)
+    }
+
+    fn send(&self, ctx: &ToolContext, arguments: &Value) -> ToolOutput {
+        if ctx.agent_path.len() > 1 {
+            return ToolOutput::error(
+                "Only a session's main agent can message other sessions; report to your parent instead.",
+            );
+        }
+        let Some(to) = text_argument(arguments, "to") else {
+            return ToolOutput::error(
+                "invalid arguments: `to` must be a session id from sessions_list",
+            );
+        };
+        let message = message_of(arguments);
+        let notify = flag(arguments, "notify_when_idle");
+        if message.is_none() && !notify {
+            return ToolOutput::error(
+                "invalid arguments: give `message`, or set `notify_when_idle` to be told when the session goes idle",
+            );
+        }
+        if to == ctx.session_id {
+            return ToolOutput::error(
+                "You cannot send a message to your own session. `to` must be another session's id from sessions_list.",
+            );
+        }
+        let target = match self.services.store.session(&to) {
+            Ok(target) => target,
+            Err(CoreError::NotFound(_)) => {
+                return ToolOutput::error(format!(
+                    "No session \"{to}\". Call sessions_list for the ids of the other sessions."
+                ));
+            }
+            Err(error) => {
+                return ToolOutput::error(format!("could not read session {to}: {error}"));
+            }
+        };
+        if target.state == SessionState::Archived {
+            return ToolOutput::error(format!(
+                "Session {to} (\"{}\") is archived and cannot receive messages.",
+                target.title
+            ));
+        }
+        let title = target.title.clone();
+        let mut detail = json!({
+            "to": to,
+            "to_title": title,
+            "notify_when_idle": notify,
+        });
+
+        let Some(message) = message else {
+            self.subscribe(&ctx.session_id, &to);
+            detail["delivery"] = json!("subscribed");
+            return ToolOutput::ok(format!(
+                "You will receive a <session-idle session=\"{to}\"> notice when session {to} (\"{title}\", now {}) next ends a turn or is archived. Do not poll or wait for it.",
+                state_word(target.state)
+            ))
+            .with_detail(detail);
+        };
+        if message.chars().count() > MAX_MESSAGE_CHARS {
+            return ToolOutput::error(format!(
+                "The message is longer than {MAX_MESSAGE_CHARS} characters. Shorten it, or write the details to a file and send its path."
+            ));
+        }
+        let events = self
+            .services
+            .store
+            .events(&ctx.session_id, 0, 0)
+            .unwrap_or_default();
+        if unattended_sends(&events) >= MAX_UNATTENDED_SENDS {
+            return ToolOutput::error(format!(
+                "Not sent: this session has already sent {MAX_UNATTENDED_SENDS} messages to other sessions from turns no person started. Stop messaging, finish your turn, and tell the user where things stand; sending resumes after the user writes to you."
+            ));
+        }
+        let allowed = self
+            .sent
+            .lock()
+            .unwrap()
+            .entry(ctx.session_id.clone())
+            .or_default()
+            .try_take(Instant::now(), self.rate_limit, self.rate_window);
+        if let Err(wait) = allowed {
+            return ToolOutput::error(format!(
+                "Not sent: at most {} messages per minute. Try again in {} s, or combine what you have to say into one message.",
+                self.rate_limit,
+                wait.as_secs().max(1)
+            ));
+        }
+        let sender_title = self
+            .services
+            .store
+            .session(&ctx.session_id)
+            .ok()
+            .map(|session| session.title);
+        let source = MessageSource::Session {
+            session_id: ctx.session_id.clone(),
+            title: sender_title,
+        };
+        if let Err(error) = self
+            .services
+            .store
+            .push_inbox(&to, source, &message, Delivery::Queue)
+        {
+            return ToolOutput::error(format!("could not deliver the message: {error}"));
+        }
+        // Subscribe before the wake, so even a very short turn is noticed.
+        if notify {
+            self.subscribe(&ctx.session_id, &to);
+        }
+        self.services.waker.wake(&to);
+
+        let (delivery, opening) = match target.state {
+            SessionState::Idle => (
+                "delivered",
+                format!(
+                    "Delivered to session {to} (\"{title}\"). It was idle and starts a turn on your message now."
+                ),
+            ),
+            SessionState::Interrupted => (
+                "queued",
+                format!(
+                    "Queued for session {to} (\"{title}\"). It was interrupted and reads your message when the user resumes it."
+                ),
+            ),
+            state => (
+                "queued",
+                format!(
+                    "Queued for session {to} (\"{title}\"). It is {} and reads your message when its current turn ends.",
+                    state_word(state)
+                ),
+            ),
+        };
+        detail["delivery"] = json!(delivery);
+        let follow = if notify {
+            format!(
+                " You will receive a <session-idle session=\"{to}\"> notice when it next ends a turn."
+            )
+        } else {
+            String::new()
+        };
+        ToolOutput::ok(format!(
+            "{opening}{follow} A reply, if it sends one, arrives as a <session-message from=\"{to}\"> message. Do not poll, sleep or wait for it; continue with other work or end your turn."
+        ))
+        .with_detail(detail)
+    }
+}
+
+pub struct SessionsListTool {
+    bus: Arc<SessionBus>,
+}
+
+impl SessionsListTool {
+    pub fn new(bus: Arc<SessionBus>) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionsListTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: SESSIONS_LIST_TOOL.into(),
+            description: LIST_DESCRIPTION.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            read_only: true,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, _arguments: Value) -> ToolOutput {
+        self.bus.list(ctx)
+    }
+}
+
+pub struct SessionSendTool {
+    bus: Arc<SessionBus>,
+}
+
+impl SessionSendTool {
+    pub fn new(bus: Arc<SessionBus>) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionSendTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: SESSION_SEND_TOOL.into(),
+            description: send_description(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "The id of the session to message, from sessions_list."},
+                    "message": {"type": "string", "description": "What to send. It must stand on its own: the receiver does not see your conversation. Omit it to only subscribe with notify_when_idle."},
+                    "notify_when_idle": {"type": "boolean", "description": "Also receive a <session-idle> notice once, when the session next ends a turn or is archived (default false)."}
+                },
+                "required": ["to"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, arguments: Value) -> ToolOutput {
+        self.bus.send(ctx, &arguments)
+    }
+}
+
+#[cfg(test)]
+impl SessionBus {
+    pub(crate) fn with_rate(services: Services, limit: usize, window: Duration) -> Self {
+        Self {
+            rate_limit: limit,
+            rate_window: window,
+            ..Self::new(services)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use d1v_core::{
+        CancellationToken, EventLog, Inbox, NewSession, SessionPatch, SessionStore, SessionWaker,
+        ToolContext,
+    };
+    use d1v_proto::PermissionPreset;
+
+    use super::*;
+    use crate::testing::{Harness, ScriptedLlm};
+
+    #[derive(Default)]
+    struct RecordingWaker(Mutex<Vec<String>>);
+
+    impl SessionWaker for RecordingWaker {
+        fn wake(&self, session_id: &str) {
+            self.0.lock().unwrap().push(session_id.to_string());
+        }
+    }
+
+    struct Bed {
+        harness: Harness,
+        waker: Arc<RecordingWaker>,
+        bus: Arc<SessionBus>,
+    }
+
+    impl Bed {
+        fn new() -> Self {
+            Self::with_rate(SEND_RATE_LIMIT)
+        }
+
+        fn with_rate(limit: usize) -> Self {
+            let harness = Harness::new(ScriptedLlm::new(vec![]));
+            let waker = Arc::new(RecordingWaker::default());
+            let services = Services {
+                waker: waker.clone(),
+                ..harness.services.clone()
+            };
+            let bus = Arc::new(SessionBus::with_rate(services, limit, SEND_RATE_WINDOW));
+            Self {
+                harness,
+                waker,
+                bus,
+            }
+        }
+
+        fn me(&self) -> String {
+            self.harness.session.id.clone()
+        }
+
+        fn session(&self, title: &str, state: SessionState) -> String {
+            self.child(title, state, None)
+        }
+
+        fn child(&self, title: &str, state: SessionState, parent: Option<&str>) -> String {
+            let store = &self.harness.store;
+            let session = store
+                .create_session(NewSession {
+                    title: title.into(),
+                    cwd: format!("/work/{title}"),
+                    parent_id: parent.map(str::to_string),
+                    model: "m".into(),
+                    ..NewSession::default()
+                })
+                .unwrap();
+            store
+                .update_session(
+                    &session.id,
+                    SessionPatch {
+                        state: Some(state),
+                        ..SessionPatch::default()
+                    },
+                )
+                .unwrap();
+            session.id
+        }
+
+        fn ctx(&self, session_id: &str) -> ToolContext {
+            ToolContext {
+                session_id: session_id.into(),
+                turn_id: "turn_1".into(),
+                agent_path: vec!["main".into()],
+                cwd: std::env::temp_dir(),
+                preset: PermissionPreset::Ask,
+                may_write: true,
+                cancel: CancellationToken::new(),
+                services: self.harness.services.clone(),
+            }
+        }
+
+        async fn send(&self, from: &str, arguments: Value) -> ToolOutput {
+            SessionSendTool::new(self.bus.clone())
+                .call(&self.ctx(from), arguments)
+                .await
+        }
+
+        fn inbox(&self, session_id: &str) -> Vec<d1v_core::InboxItem> {
+            self.harness.store.take_inbox(session_id, false).unwrap()
+        }
+
+        fn wakes(&self) -> Vec<String> {
+            std::mem::take(&mut *self.waker.0.lock().unwrap())
+        }
+
+        /// Logs one turn of `session_id` started by `source` that called session_send
+        /// with a message and got an ok result.
+        fn log_turn_with_send(&self, session_id: &str, source: MessageSource, turn: &str) {
+            let path = vec!["main".to_string()];
+            let store = &self.harness.store;
+            for body in [
+                EventBody::Message {
+                    source,
+                    text: "hi".into(),
+                },
+                EventBody::TurnStarted {
+                    turn_id: turn.into(),
+                },
+                EventBody::ToolCall {
+                    turn_id: turn.into(),
+                    call_id: "call_1".into(),
+                    name: SESSION_SEND_TOOL.into(),
+                    arguments: json!({"to": "ses_x", "message": "hello"}),
+                },
+                EventBody::ToolResult {
+                    turn_id: turn.into(),
+                    call_id: "call_1".into(),
+                    status: ToolStatus::Ok,
+                    output: "Delivered".into(),
+                    detail: None,
+                },
+                EventBody::TurnFinished {
+                    turn_id: turn.into(),
+                    outcome: TurnOutcome::Completed,
+                    wrap_up: None,
+                    usage: Default::default(),
+                },
+            ] {
+                store.append_event(session_id, &path, body).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sessions_list_shows_the_other_top_level_sessions() {
+        let bed = Bed::new();
+        let idle = bed.session("Idle one", SessionState::Idle);
+        let busy = bed.session("Busy one", SessionState::Running);
+        let waiting = bed.session("Waiting one", SessionState::Waiting);
+        bed.session("Gone", SessionState::Archived);
+        bed.child("Child", SessionState::Idle, Some(&idle));
+
+        let output = SessionsListTool::new(bed.bus.clone())
+            .call(&bed.ctx(&bed.me()), json!({}))
+            .await;
+        assert_eq!(output.status, ToolStatus::Ok);
+        let text = &output.output;
+        assert!(text.starts_with("3 other sessions:"), "{text}");
+        assert!(
+            text.contains(&format!("{idle} \"Idle one\" — idle — /work/Idle one")),
+            "{text}"
+        );
+        assert!(text.contains(&format!("{busy} \"Busy one\" — running")));
+        assert!(text.contains(&format!("{waiting} \"Waiting one\" — waiting for approval")));
+        assert!(!text.contains("Gone") && !text.contains("Child") && !text.contains("\"test\""));
+        let detail = output.detail.unwrap();
+        assert_eq!(detail["sessions"].as_array().unwrap().len(), 3);
+        assert!(
+            detail["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|session| session["id"] == busy && session["state"] == "running")
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_list_with_nobody_else() {
+        let bed = Bed::new();
+        let output = SessionsListTool::new(bed.bus.clone())
+            .call(&bed.ctx(&bed.me()), json!({}))
+            .await;
+        assert_eq!(output.output, "No other sessions.");
+    }
+
+    #[tokio::test]
+    async fn a_message_to_an_idle_session_is_delivered_and_wakes_it() {
+        let bed = Bed::new();
+        let target = bed.session("Reviewer", SessionState::Idle);
+        let output = bed
+            .send(
+                &bed.me(),
+                json!({"to": target, "message": "please review a.rs"}),
+            )
+            .await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+        assert!(
+            output.output.starts_with(&format!(
+                "Delivered to session {target} (\"Reviewer\"). It was idle"
+            )),
+            "{}",
+            output.output
+        );
+        let detail = output.detail.unwrap();
+        assert_eq!(detail["delivery"], "delivered");
+        assert_eq!(detail["to_title"], "Reviewer");
+        let inbox = bed.inbox(&target);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "please review a.rs");
+        assert_eq!(inbox[0].delivery, Delivery::Queue);
+        assert_eq!(
+            inbox[0].source,
+            MessageSource::Session {
+                session_id: bed.me(),
+                title: Some("test".into())
+            }
+        );
+        assert!(!inbox[0].source.can_authorize());
+        assert_eq!(bed.wakes(), [target]);
+    }
+
+    #[tokio::test]
+    async fn a_message_to_a_busy_session_is_queued() {
+        let bed = Bed::new();
+        let running = bed.session("Running", SessionState::Running);
+        let waiting = bed.session("Waiting", SessionState::Waiting);
+        let interrupted = bed.session("Stopped", SessionState::Interrupted);
+        let output = bed
+            .send(&bed.me(), json!({"to": running, "message": "a"}))
+            .await;
+        assert!(
+            output
+                .output
+                .contains("It is running and reads your message when its current turn ends."),
+            "{}",
+            output.output
+        );
+        assert_eq!(output.detail.unwrap()["delivery"], "queued");
+        let output = bed
+            .send(&bed.me(), json!({"to": waiting, "message": "b"}))
+            .await;
+        assert!(output.output.contains("It is waiting for approval"));
+        let output = bed
+            .send(&bed.me(), json!({"to": interrupted, "message": "c"}))
+            .await;
+        assert!(output.output.contains("when the user resumes it"));
+        // Always queued: the runner holds it until the target's turn ends.
+        assert_eq!(bed.inbox(&running)[0].delivery, Delivery::Queue);
+        assert_eq!(bed.wakes(), [running, waiting, interrupted]);
+    }
+
+    #[tokio::test]
+    async fn unknown_self_archived_and_empty_sends_are_refused() {
+        let bed = Bed::new();
+        let archived = bed.session("Old", SessionState::Archived);
+        let other = bed.session("Other", SessionState::Idle);
+        let cases = [
+            (
+                json!({"to": "ses_nope", "message": "x"}),
+                "No session \"ses_nope\"",
+            ),
+            (
+                json!({"to": bed.me(), "message": "x"}),
+                "cannot send a message to your own session",
+            ),
+            (json!({"to": archived, "message": "x"}), "is archived"),
+            (json!({"to": other}), "give `message`"),
+            (json!({"message": "x"}), "`to` must be a session id"),
+        ];
+        for (arguments, expected) in cases {
+            let output = bed.send(&bed.me(), arguments.clone()).await;
+            assert_eq!(output.status, ToolStatus::Error, "{arguments}");
+            assert!(output.output.contains(expected), "{}", output.output);
+        }
+        let too_long = "x".repeat(MAX_MESSAGE_CHARS + 1);
+        let output = bed
+            .send(&bed.me(), json!({"to": other, "message": too_long}))
+            .await;
+        assert!(output.output.contains("longer than"));
+        assert!(bed.inbox(&other).is_empty());
+        assert!(bed.wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn notify_when_idle_fires_once_when_the_target_ends_a_turn() {
+        let bed = Bed::new();
+        let target = bed.session("Builder", SessionState::Running);
+        // Twice: one subscription.
+        for _ in 0..2 {
+            let output = bed
+                .send(&bed.me(), json!({"to": target, "notify_when_idle": true}))
+                .await;
+            assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+            assert_eq!(output.detail.unwrap()["delivery"], "subscribed");
+        }
+        assert!(bed.inbox(&target).is_empty(), "nothing sent to the target");
+        assert!(bed.wakes().is_empty());
+        assert_eq!(bed.bus.watchers_of(&target), [bed.me()]);
+
+        bed.bus.turn_ended(&target, TurnOutcome::Completed);
+        let inbox = bed.inbox(&bed.me());
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].source, MessageSource::System);
+        assert!(inbox[0].text.starts_with(&format!(
+            "<session-idle session=\"{target}\" title=\"Builder\" state=\"idle\" outcome=\"completed\">"
+        )));
+        assert_eq!(bed.wakes(), [bed.me()]);
+
+        // One-shot.
+        bed.bus.turn_ended(&target, TurnOutcome::Completed);
+        assert!(bed.inbox(&bed.me()).is_empty());
+        assert!(bed.wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_with_notify_subscribes_before_the_wake() {
+        let bed = Bed::new();
+        let target = bed.session("Helper", SessionState::Idle);
+        let output = bed
+            .send(
+                &bed.me(),
+                json!({"to": target, "message": "go", "notify_when_idle": true}),
+            )
+            .await;
+        assert!(output.output.contains("<session-idle session="));
+        assert_eq!(bed.bus.watchers_of(&target), [bed.me()]);
+        bed.bus.turn_ended(&target, TurnOutcome::Failed);
+        assert!(bed.inbox(&bed.me())[0].text.contains("outcome=\"failed\""));
+    }
+
+    #[tokio::test]
+    async fn archiving_tells_watchers_and_drops_its_own_subscriptions() {
+        let bed = Bed::new();
+        let target = bed.session("Doomed", SessionState::Running);
+        let watcher = bed.session("Watcher", SessionState::Idle);
+        bed.send(&bed.me(), json!({"to": target, "notify_when_idle": true}))
+            .await;
+        bed.send(&watcher, json!({"to": target, "notify_when_idle": true}))
+            .await;
+        // The watcher goes away before the target: it gets nothing.
+        bed.bus.session_archived(&watcher);
+        assert_eq!(bed.bus.watchers_of(&target), [bed.me()]);
+        bed.bus.session_archived(&target);
+        let inbox = bed.inbox(&bed.me());
+        assert!(
+            inbox[0].text.contains("state=\"deleted\""),
+            "{}",
+            inbox[0].text
+        );
+        assert!(bed.inbox(&watcher).is_empty());
+        assert!(bed.bus.watchers_of(&target).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_archived_watcher_is_not_notified() {
+        let bed = Bed::new();
+        let target = bed.session("T", SessionState::Running);
+        let watcher = bed.session("W", SessionState::Idle);
+        bed.send(&watcher, json!({"to": target, "notify_when_idle": true}))
+            .await;
+        bed.harness
+            .store
+            .update_session(
+                &watcher,
+                SessionPatch {
+                    state: Some(SessionState::Archived),
+                    ..SessionPatch::default()
+                },
+            )
+            .unwrap();
+        bed.bus.turn_ended(&target, TurnOutcome::Completed);
+        assert!(bed.inbox(&watcher).is_empty());
+        assert!(bed.wakes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sends_are_capped_per_minute() {
+        let bed = Bed::with_rate(3);
+        let target = bed.session("T", SessionState::Running);
+        // A person started this turn, so only the rate applies.
+        let me = bed.me();
+        bed.harness
+            .store
+            .append_event(
+                &me,
+                &["main".to_string()],
+                EventBody::Message {
+                    source: MessageSource::User,
+                    text: "talk to T".into(),
+                },
+            )
+            .unwrap();
+        for _ in 0..3 {
+            let output = bed.send(&me, json!({"to": target, "message": "m"})).await;
+            assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+        }
+        let output = bed.send(&me, json!({"to": target, "message": "m"})).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert!(
+            output.output.contains("at most 3 messages per minute"),
+            "{}",
+            output.output
+        );
+        assert_eq!(bed.inbox(&target).len(), 3);
+        // Subscribing is not a message and is not capped.
+        let output = bed
+            .send(&me, json!({"to": target, "notify_when_idle": true}))
+            .await;
+        assert_eq!(output.status, ToolStatus::Ok);
+        // The cap is per sender.
+        let other = bed.session("Other", SessionState::Idle);
+        let output = bed
+            .send(&other, json!({"to": target, "message": "m"}))
+            .await;
+        assert_eq!(output.status, ToolStatus::Ok);
+    }
+
+    #[test]
+    fn the_rate_window_slides() {
+        let mut window = RateWindow::default();
+        let start = Instant::now();
+        let minute = Duration::from_secs(60);
+        assert!(window.try_take(start, 2, minute).is_ok());
+        assert!(
+            window
+                .try_take(start + Duration::from_secs(10), 2, minute)
+                .is_ok()
+        );
+        let wait = window
+            .try_take(start + Duration::from_secs(20), 2, minute)
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_secs(40));
+        // The first send left the window.
+        assert!(window.try_take(start + minute, 2, minute).is_ok());
+        assert!(
+            window
+                .try_take(start + minute + Duration::from_secs(1), 2, minute)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn ping_pong_stops_after_the_unattended_budget_until_a_person_writes() {
+        let bed = Bed::new();
+        let peer = bed.session("Peer", SessionState::Running);
+        let me = bed.me();
+        let from_peer = || MessageSource::Session {
+            session_id: peer.clone(),
+            title: None,
+        };
+        // A person-started turn sends freely.
+        bed.log_turn_with_send(&me, MessageSource::User, "turn_0");
+        // Then turns started by the peer's replies, each sending one message back.
+        for turn in 1..=MAX_UNATTENDED_SENDS {
+            let events = bed.harness.store.events(&me, 0, 0).unwrap();
+            assert_eq!(unattended_sends(&events), turn - 1);
+            bed.log_turn_with_send(&me, from_peer(), &format!("turn_{turn}"));
+        }
+        let output = bed.send(&me, json!({"to": peer, "message": "again"})).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        assert!(
+            output
+                .output
+                .contains("sending resumes after the user writes"),
+            "{}",
+            output.output
+        );
+        assert!(bed.inbox(&peer).is_empty());
+        // System notices do not reset it; subscribing still works.
+        bed.log_turn_with_send(&me, MessageSource::System, "turn_s");
+        let output = bed.send(&me, json!({"to": peer, "message": "again"})).await;
+        assert_eq!(output.status, ToolStatus::Error);
+        let output = bed
+            .send(&me, json!({"to": peer, "notify_when_idle": true}))
+            .await;
+        assert_eq!(output.status, ToolStatus::Ok);
+        // A message from the user resets the budget.
+        bed.harness
+            .store
+            .append_event(
+                &me,
+                &["main".to_string()],
+                EventBody::Message {
+                    source: MessageSource::User,
+                    text: "keep going".into(),
+                },
+            )
+            .unwrap();
+        let output = bed.send(&me, json!({"to": peer, "message": "again"})).await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+    }
+
+    #[test]
+    fn failed_sends_and_subagent_events_do_not_count() {
+        let event = |seq: u64, path: &[&str], body: EventBody| Event {
+            session_id: "s".into(),
+            seq,
+            at: 0,
+            agent_path: path.iter().map(|part| part.to_string()).collect(),
+            body,
+        };
+        let call = |call_id: &str, arguments: Value| EventBody::ToolCall {
+            turn_id: "t".into(),
+            call_id: call_id.into(),
+            name: SESSION_SEND_TOOL.into(),
+            arguments,
+        };
+        let result = |call_id: &str, status: ToolStatus| EventBody::ToolResult {
+            turn_id: "t".into(),
+            call_id: call_id.into(),
+            status,
+            output: String::new(),
+            detail: None,
+        };
+        let events = vec![
+            event(
+                1,
+                &["main"],
+                EventBody::TurnStarted {
+                    turn_id: "t".into(),
+                },
+            ),
+            event(2, &["main"], call("a", json!({"to": "x", "message": "m"}))),
+            event(3, &["main"], result("a", ToolStatus::Error)),
+            event(
+                4,
+                &["main"],
+                call("b", json!({"to": "x", "notify_when_idle": true})),
+            ),
+            event(5, &["main"], result("b", ToolStatus::Ok)),
+            event(
+                6,
+                &["main", "general#1"],
+                call("c", json!({"to": "x", "message": "m"})),
+            ),
+            event(7, &["main", "general#1"], result("c", ToolStatus::Ok)),
+            event(8, &["main"], call("d", json!({"to": "x", "message": "m"}))),
+            event(9, &["main"], result("d", ToolStatus::Ok)),
+        ];
+        assert_eq!(unattended_sends(&events), 1);
+    }
+
+    #[test]
+    fn notices_escape_titles() {
+        let mut session = Harness::new(ScriptedLlm::new(vec![])).session;
+        session.title = "Say \"hi\" <now>".into();
+        let notice = idle_notice(&session, None);
+        assert!(notice.contains("title=\"Say &quot;hi&quot; &lt;now&gt;\" state=\"deleted\""));
+    }
+}

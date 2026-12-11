@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod bus;
 pub mod catalog;
 pub mod compaction;
 pub mod effort;

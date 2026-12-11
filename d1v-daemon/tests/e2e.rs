@@ -71,7 +71,22 @@ fn tool_reply(name: &str, arguments: Value) -> String {
     ])
 }
 
+/// Answers a turn request from its body, for sessions that race for the model.
+type Responder = Arc<dyn Fn(&Value) -> String + Send + Sync>;
+
 async fn fake_model(replies: Vec<String>, titler: TitleReply) -> FakeModel {
+    let replies = Mutex::new(replies.into_iter());
+    let responder: Responder = Arc::new(move |_| {
+        replies
+            .lock()
+            .unwrap()
+            .next()
+            .unwrap_or_else(|| text_reply("(script exhausted)"))
+    });
+    fake_model_with(responder, titler).await
+}
+
+async fn fake_model_with(responder: Responder, titler: TitleReply) -> FakeModel {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -79,7 +94,6 @@ async fn fake_model(replies: Vec<String>, titler: TitleReply) -> FakeModel {
     let seen = requests.clone();
     let seen_titles = title_requests.clone();
     tokio::spawn(async move {
-        let mut replies = replies.into_iter();
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
@@ -111,10 +125,9 @@ async fn fake_model(replies: Vec<String>, titler: TitleReply) -> FakeModel {
                 seen_titles.lock().unwrap().push(body);
                 reply
             } else {
+                let reply = responder(&body);
                 seen.lock().unwrap().push(body);
-                replies
-                    .next()
-                    .unwrap_or_else(|| text_reply("(script exhausted)"))
+                reply
             };
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
@@ -242,9 +255,13 @@ async fn fixture(replies: Vec<String>) -> Fixture {
 }
 
 async fn fixture_with(replies: Vec<String>, titler: TitleReply) -> Fixture {
+    let model = fake_model(replies, titler).await;
+    fixture_on(model).await
+}
+
+async fn fixture_on(model: FakeModel) -> Fixture {
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
-    let model = fake_model(replies, titler).await;
     std::fs::write(
         home.path().join("providers.json"),
         json!({"default":"fake","profiles":[{"id":"fake","name":"Fake",
@@ -1081,4 +1098,517 @@ async fn the_account_default_project_runs_folders_without_a_key() {
         .unwrap();
     assert!(!events.to_string().contains(KEY));
     daemon.shutdown(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// Session bus: sessions_list, session_send, notify_when_idle
+
+/// The content of the last message of a turn request with the given role.
+fn last_of_role(body: &Value, role: &str) -> String {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rev()
+        .find(|message| message["role"] == role)
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn last_role(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["role"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A tool call with a fresh id, so a turn with several calls has distinct ids.
+fn unique_tool_reply(name: &str, arguments: Value) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+    let id = format!(
+        "call_bus_{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    sse(&[
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+            "index":0,"id":id,"type":"function",
+            "function":{"name":name,"arguments":arguments.to_string()}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+               "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+    ])
+}
+
+/// Session ids the responder needs, filled in once the sessions exist.
+#[derive(Default)]
+struct Ids {
+    a: String,
+    b: String,
+}
+
+async fn bus_fixture(
+    respond: impl Fn(&Ids, &Value) -> String + Send + Sync + 'static,
+) -> (Fixture, Arc<Mutex<Ids>>) {
+    let ids = Arc::new(Mutex::new(Ids::default()));
+    let shared = ids.clone();
+    let responder: Responder = Arc::new(move |body| respond(&shared.lock().unwrap(), body));
+    let model = fake_model_with(responder, no_title()).await;
+    (fixture_on(model).await, ids)
+}
+
+async fn create_session(client: &mut Client, cwd: &Path, title: &str, preset: &str) -> String {
+    let session = client
+        .call(
+            "sessions.create",
+            json!({"cwd": cwd, "title": title, "preset": preset}),
+        )
+        .await
+        .unwrap();
+    session["id"].as_str().unwrap().to_string()
+}
+
+async fn all_events(client: &mut Client, session_id: &str) -> Vec<Value> {
+    client
+        .call("events.list", json!({"session_id": session_id}))
+        .await
+        .unwrap()["events"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+/// Polls a session's log until `done` holds, then returns it.
+async fn events_until(
+    client: &mut Client,
+    session_id: &str,
+    what: &str,
+    done: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    for _ in 0..200 {
+        let events = all_events(client, session_id).await;
+        if done(&events) {
+            return events;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let events = all_events(client, session_id).await;
+    panic!("{what}: not seen in time; log {events:#?}");
+}
+
+/// Polls until the session is idle with nothing left in its inbox to start a turn.
+async fn settled(client: &mut Client, session_id: &str) -> Vec<Value> {
+    let mut quiet = 0;
+    for _ in 0..200 {
+        let session = client
+            .call("sessions.get", json!({"session_id": session_id}))
+            .await
+            .unwrap();
+        if session["session"]["state"] == "idle" {
+            quiet += 1;
+            if quiet == 4 {
+                return all_events(client, session_id).await;
+            }
+        } else {
+            quiet = 0;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{session_id} never settled");
+}
+
+fn messages_from<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "message" && event["source"]["kind"] == kind)
+        .collect()
+}
+
+fn tool_results(events: &[Value]) -> Vec<&Value> {
+    events
+        .iter()
+        .filter(|event| event["type"] == "tool_result")
+        .collect()
+}
+
+/// A asks idle B with `notify_when_idle`; B starts a turn at once and replies; A gets
+/// B's reply as a session message and the idle notice, each waking it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_messages_an_idle_session_and_hears_back_with_an_idle_notice() {
+    let (mut fx, ids) = bus_fixture(|ids, body| {
+        if last_role(body) == "tool" {
+            return text_reply("Done.");
+        }
+        let user = last_of_role(body, "user");
+        if user.contains("ask the helper") {
+            unique_tool_reply(
+                "session_send",
+                json!({"to": ids.b, "message": "What is 2+2?", "notify_when_idle": true}),
+            )
+        } else if user.contains(&format!("<session-message from=\"{}\"", ids.a)) {
+            unique_tool_reply("session_send", json!({"to": ids.a, "message": "It is 4."}))
+        } else {
+            text_reply("Thanks.")
+        }
+    })
+    .await;
+    let a = create_session(&mut fx.client, &fx.project, "Lead", "ask").await;
+    let b = create_session(&mut fx.client, &fx.project, "Helper", "ask").await;
+    *ids.lock().unwrap() = Ids {
+        a: a.clone(),
+        b: b.clone(),
+    };
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": a, "text": "ask the helper what 2+2 is"}),
+        )
+        .await
+        .unwrap();
+
+    events_until(
+        &mut fx.client,
+        &a,
+        "B's reply and the idle notice",
+        |events| {
+            let replied = messages_from(events, "session")
+                .iter()
+                .any(|message| message["source"]["session_id"] == b.as_str());
+            let notified = messages_from(events, "system").iter().any(|message| {
+                message["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with(&format!("<session-idle session=\"{b}\""))
+            });
+            replied && notified
+        },
+    )
+    .await;
+    let a_events = settled(&mut fx.client, &a).await;
+    let b_events = settled(&mut fx.client, &b).await;
+
+    // A's call: delivered at once, since B was idle.
+    let sent = tool_results(&a_events)[0];
+    assert_eq!(sent["status"], "ok", "{sent}");
+    assert_eq!(sent["detail"]["delivery"], "delivered", "{sent}");
+    assert_eq!(sent["detail"]["to_title"], "Helper");
+    assert!(
+        sent["output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Delivered to session")
+    );
+
+    // B's transcript shows who sent it, with the sender's title.
+    let incoming = messages_from(&b_events, "session");
+    assert_eq!(incoming.len(), 1, "{b_events:#?}");
+    assert_eq!(incoming[0]["source"]["session_id"], a.as_str());
+    assert_eq!(incoming[0]["source"]["title"], "Lead");
+    assert_eq!(incoming[0]["text"], "What is 2+2?");
+    assert_eq!(tool_results(&b_events)[0]["status"], "ok");
+
+    // A got B's reply and one idle notice.
+    let reply = messages_from(&a_events, "session");
+    assert_eq!(reply.len(), 1, "{a_events:#?}");
+    assert_eq!(reply[0]["source"]["title"], "Helper");
+    assert_eq!(reply[0]["text"], "It is 4.");
+    let notices: Vec<_> = messages_from(&a_events, "system")
+        .into_iter()
+        .filter(|message| message["text"].as_str().unwrap().contains("<session-idle"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{a_events:#?}");
+    assert!(
+        notices[0]["text"].as_str().unwrap().starts_with(&format!(
+            "<session-idle session=\"{b}\" title=\"Helper\" state=\"idle\" outcome=\"completed\">"
+        )),
+        "{}",
+        notices[0]
+    );
+
+    // The models saw the envelope, never a plain user message.
+    let requests = fx.model.requests.lock().unwrap().clone();
+    assert!(requests.iter().any(|body| last_of_role(body, "user")
+        == format!(
+            "<session-message from=\"{a}\" from-title=\"Lead\">\nWhat is 2+2?\n</session-message>"
+        )));
+    assert!(requests.iter().any(|body| {
+        body["messages"].as_array().unwrap().iter().any(|message| {
+            message["content"].as_str().is_some_and(|text| {
+                text.starts_with(&format!(
+                    "<session-message from=\"{b}\" from-title=\"Helper\">"
+                ))
+            })
+        })
+    }));
+    fx.daemon.shutdown(true).await;
+}
+
+/// A message to a session that is waiting on an approval is queued and read only after
+/// that turn ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_a_busy_session_waits_for_its_turn_to_end() {
+    let (mut fx, ids) = bus_fixture(|ids, body| {
+        if last_role(body) == "tool" {
+            return text_reply("Done.");
+        }
+        let user = last_of_role(body, "user");
+        if user.contains("run the build") {
+            unique_tool_reply("shell", json!({"command": "echo built"}))
+        } else if user.contains("message the builder") {
+            unique_tool_reply("session_send", json!({"to": ids.b, "message": "Status?"}))
+        } else {
+            text_reply("All good now.")
+        }
+    })
+    .await;
+    let a = create_session(&mut fx.client, &fx.project, "Lead", "ask").await;
+    let b = create_session(&mut fx.client, &fx.project, "Builder", "ask").await;
+    *ids.lock().unwrap() = Ids {
+        a: a.clone(),
+        b: b.clone(),
+    };
+    fx.client
+        .call("events.subscribe", json!({"session_id": b}))
+        .await
+        .unwrap();
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": b, "text": "run the build"}),
+        )
+        .await
+        .unwrap();
+    let asked = fx.client.event("approval_requested").await;
+
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": a, "text": "message the builder"}),
+        )
+        .await
+        .unwrap();
+    let a_events = events_until(&mut fx.client, &a, "A's send", |events| {
+        !tool_results(events).is_empty()
+    })
+    .await;
+    let sent = tool_results(&a_events)[0];
+    assert_eq!(sent["status"], "ok", "{sent}");
+    assert_eq!(sent["detail"]["delivery"], "queued", "{sent}");
+    assert!(
+        sent["output"].as_str().unwrap().contains(
+            "It is waiting for approval and reads your message when its current turn ends."
+        ),
+        "{sent}"
+    );
+    // Still in the inbox: B's running turn has not seen it.
+    assert!(messages_from(&all_events(&mut fx.client, &b).await, "session").is_empty());
+
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": b, "approval_id": asked["approval"]["id"], "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+    let b_events = events_until(&mut fx.client, &b, "the queued message's turn", |events| {
+        events
+            .iter()
+            .filter(|event| event["type"] == "turn_finished")
+            .count()
+            == 2
+    })
+    .await;
+    let first_end = b_events
+        .iter()
+        .find(|event| event["type"] == "turn_finished")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let incoming = messages_from(&b_events, "session");
+    assert_eq!(incoming.len(), 1, "{b_events:#?}");
+    assert_eq!(incoming[0]["text"], "Status?");
+    assert!(
+        incoming[0]["seq"].as_u64().unwrap() > first_end,
+        "{b_events:#?}"
+    );
+    fx.daemon.shutdown(true).await;
+}
+
+/// `sessions_list` shows the others but not the caller; unknown and self targets fail.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_send_refuses_unknown_and_self_targets() {
+    let (mut fx, ids) = bus_fixture(|ids, body| {
+        if last_role(body) == "tool" {
+            let result = last_of_role(body, "tool");
+            return if result.contains("own session") {
+                text_reply("Both refused.")
+            } else if result.contains("No session") {
+                unique_tool_reply("session_send", json!({"to": ids.a, "message": "me?"}))
+            } else {
+                unique_tool_reply("session_send", json!({"to": "ses_nope", "message": "hi"}))
+            };
+        }
+        unique_tool_reply("sessions_list", json!({}))
+    })
+    .await;
+    let a = create_session(&mut fx.client, &fx.project, "Lead", "ask").await;
+    let b = create_session(&mut fx.client, &fx.project, "Other", "ask").await;
+    *ids.lock().unwrap() = Ids {
+        a: a.clone(),
+        b: b.clone(),
+    };
+    fx.client
+        .call("sessions.send", json!({"session_id": a, "text": "try it"}))
+        .await
+        .unwrap();
+    let events = events_until(&mut fx.client, &a, "the turn", |events| {
+        events.iter().any(|event| event["type"] == "turn_finished")
+    })
+    .await;
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 3, "{events:#?}");
+    let listed = results[0]["output"].as_str().unwrap();
+    assert_eq!(results[0]["status"], "ok");
+    assert!(listed.starts_with("1 other session:"), "{listed}");
+    assert!(
+        listed.contains(&format!("{b} \"Other\" — idle")),
+        "{listed}"
+    );
+    assert!(!listed.contains(&a), "{listed}");
+    assert_eq!(results[1]["status"], "error");
+    assert!(
+        results[1]["output"]
+            .as_str()
+            .unwrap()
+            .contains("No session \"ses_nope\"")
+    );
+    assert_eq!(results[2]["status"], "error");
+    assert!(
+        results[2]["output"]
+            .as_str()
+            .unwrap()
+            .contains("cannot send a message to your own session")
+    );
+    // Nothing reached B, and nothing was queued for A itself.
+    assert!(messages_from(&all_events(&mut fx.client, &b).await, "session").is_empty());
+    let a_events = settled(&mut fx.client, &a).await;
+    assert!(messages_from(&a_events, "session").is_empty());
+    fx.daemon.shutdown(true).await;
+}
+
+/// Archiving a watched session tells the watcher it will not reply.
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_a_watched_session_sends_a_deleted_notice() {
+    let (mut fx, ids) = bus_fixture(|ids, body| {
+        if last_role(body) == "tool" {
+            return text_reply("Watching.");
+        }
+        if last_of_role(body, "user").contains("watch the other") {
+            unique_tool_reply(
+                "session_send",
+                json!({"to": ids.b, "notify_when_idle": true}),
+            )
+        } else {
+            text_reply("Noted.")
+        }
+    })
+    .await;
+    let a = create_session(&mut fx.client, &fx.project, "Lead", "ask").await;
+    let b = create_session(&mut fx.client, &fx.project, "Short-lived", "ask").await;
+    *ids.lock().unwrap() = Ids {
+        a: a.clone(),
+        b: b.clone(),
+    };
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": a, "text": "watch the other session"}),
+        )
+        .await
+        .unwrap();
+    let events = events_until(&mut fx.client, &a, "the subscription", |events| {
+        events.iter().any(|event| event["type"] == "turn_finished")
+    })
+    .await;
+    assert_eq!(tool_results(&events)[0]["detail"]["delivery"], "subscribed");
+    fx.client
+        .call("sessions.archive", json!({"session_id": b}))
+        .await
+        .unwrap();
+    let events = events_until(&mut fx.client, &a, "the deleted notice", |events| {
+        messages_from(events, "system").iter().any(|message| {
+            message["text"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with(&format!(
+                    "<session-idle session=\"{b}\" title=\"Short-lived\" state=\"deleted\">"
+                ))
+        })
+    })
+    .await;
+    assert!(messages_from(&events, "session").is_empty());
+    fx.daemon.shutdown(true).await;
+}
+
+/// Two sessions that answer every message with another one stop on their own: each may
+/// send `MAX_UNATTENDED_SENDS` messages from turns no person started.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_sessions_replying_to_each_other_stop_after_the_unattended_budget() {
+    let (mut fx, ids) = bus_fixture(|ids, body| {
+        if last_role(body) == "tool" {
+            return text_reply("Sent.");
+        }
+        let user = last_of_role(body, "user");
+        if user.contains("start chatting") {
+            return unique_tool_reply("session_send", json!({"to": ids.b, "message": "ping"}));
+        }
+        match user
+            .strip_prefix("<session-message from=\"")
+            .and_then(|rest| rest.split_once('"'))
+        {
+            Some((from, _)) => {
+                unique_tool_reply("session_send", json!({"to": from, "message": "pong"}))
+            }
+            None => text_reply("Nothing to do."),
+        }
+    })
+    .await;
+    let a = create_session(&mut fx.client, &fx.project, "Left", "ask").await;
+    let b = create_session(&mut fx.client, &fx.project, "Right", "ask").await;
+    *ids.lock().unwrap() = Ids {
+        a: a.clone(),
+        b: b.clone(),
+    };
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": a, "text": "start chatting"}),
+        )
+        .await
+        .unwrap();
+    let budget = d1v_agent::bus::MAX_UNATTENDED_SENDS as usize;
+    let b_events = events_until(&mut fx.client, &b, "the refusal", |events| {
+        tool_results(events)
+            .iter()
+            .any(|result| result["status"] == "error")
+    })
+    .await;
+    let refused = tool_results(&b_events)
+        .into_iter()
+        .find(|result| result["status"] == "error")
+        .unwrap();
+    assert!(
+        refused["output"]
+            .as_str()
+            .unwrap()
+            .contains("sending resumes after the user writes to you"),
+        "{refused}"
+    );
+    let a_events = settled(&mut fx.client, &a).await;
+    let b_events = settled(&mut fx.client, &b).await;
+    // A's first message came from a person's turn; then each side sent its budget.
+    assert_eq!(messages_from(&b_events, "session").len(), budget + 1);
+    assert_eq!(messages_from(&a_events, "session").len(), budget);
+    fx.daemon.shutdown(true).await;
 }

@@ -299,10 +299,32 @@ pub fn render_message(source: &MessageSource, text: &str, from_parent: bool) -> 
     match source {
         MessageSource::User | MessageSource::RemoteUser => text.to_string(),
         MessageSource::System => format!("{SYSTEM_PREFIX}\n{text}"),
-        MessageSource::Session { session_id } => {
-            format!("[message from session {session_id}]\n{text}")
+        MessageSource::Session { session_id, title } => {
+            session_envelope(session_id, title.as_deref(), text)
         }
     }
+}
+
+/// `<session-message from="…" from-title="…">` around a message from another session
+/// (see `crate::bus`). The body cannot close the envelope early.
+pub fn session_envelope(from: &str, title: Option<&str>, text: &str) -> String {
+    let title = title
+        .map(|title| format!(" from-title=\"{}\"", xml_attribute(title)))
+        .unwrap_or_default();
+    format!(
+        "<session-message from=\"{}\"{title}>\n{}\n</session-message>",
+        xml_attribute(from),
+        text.replace("</session-message", "&lt;/session-message")
+    )
+}
+
+/// `&` `"` `<` `>` escaped and line breaks flattened, for an XML-style attribute.
+pub fn xml_attribute(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', " ")
 }
 
 /// DSH checkpoint wrapper around a compaction summary.
@@ -423,6 +445,7 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::Session {
                         session_id: "ses_x".into(),
+                        title: Some("Fix \"login\"".into()),
                     },
                     text: "hello".into(),
                 },
@@ -471,7 +494,7 @@ mod tests {
         assert_eq!(
             messages[5],
             ChatMessage::User {
-                text: "[message from session ses_x]\nhello".into()
+                text: "<session-message from=\"ses_x\" from-title=\"Fix &quot;login&quot;\">\nhello\n</session-message>".into()
             }
         );
     }

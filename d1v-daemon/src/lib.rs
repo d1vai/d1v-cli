@@ -70,6 +70,10 @@ impl TurnEngine for AgentEngine {
     fn live_text(&self, session_id: &str) -> String {
         self.0.live_text(session_id)
     }
+
+    fn session_archived(&self, session_id: &str) {
+        self.0.session_archived(session_id);
+    }
 }
 
 /// The supervisor is built before the runner it wakes, so the link is filled in later.

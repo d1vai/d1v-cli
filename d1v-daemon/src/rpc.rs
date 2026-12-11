@@ -34,6 +34,8 @@ pub trait SessionControl: Send + Sync {
     fn interrupt(&self, session_id: &str) -> bool;
     /// Assistant text of the step in progress.
     fn live_text(&self, session_id: &str) -> String;
+    /// The session was just archived.
+    fn archived(&self, _session_id: &str) {}
 }
 
 const EVENTS_PAGE_LIMIT: u32 = 500;
@@ -238,6 +240,7 @@ impl Rpc {
                 };
                 let session = store.update_session(&params.session_id, patch)?;
                 self.services.sink.session_changed(&session);
+                self.control.archived(&params.session_id);
                 let mut result = reply(&session)?;
                 if session.worktree {
                     let removal = self.remove_worktree(&session).await;
