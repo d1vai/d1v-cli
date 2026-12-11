@@ -1,0 +1,160 @@
+//! Durable state. Calls are synchronous and short; implementations serialize access
+//! themselves, so every trait here is `Send + Sync` and takes `&self`.
+
+use d1v_proto::{
+    Delivery, Engine, Event, EventBody, Grant, MessageSource, Millis, PermissionPreset, SessionId,
+    SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TurnId,
+};
+
+use crate::Result;
+
+pub trait Store:
+    SessionStore + EventLog + Inbox + TaskStore + GrantStore + Journal + Leases + Send + Sync
+{
+}
+
+impl<T> Store for T where
+    T: SessionStore + EventLog + Inbox + TaskStore + GrantStore + Journal + Leases + Send + Sync
+{
+}
+
+#[derive(Debug, Clone)]
+pub struct NewSession {
+    pub title: String,
+    pub cwd: String,
+    pub parent_id: Option<SessionId>,
+    pub preset: PermissionPreset,
+    pub engine: Engine,
+    pub provider: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionPatch {
+    pub title: Option<String>,
+    pub cwd: Option<String>,
+    pub state: Option<SessionState>,
+    pub preset: Option<PermissionPreset>,
+    /// `Some(None)` switches back to the project's PAI key.
+    pub provider: Option<Option<String>>,
+    pub model: Option<String>,
+}
+
+pub trait SessionStore {
+    /// Assigns the id, the colour and the timestamps.
+    fn create_session(&self, new: NewSession) -> Result<SessionInfo>;
+    fn session(&self, id: &str) -> Result<SessionInfo>;
+    fn sessions(&self, include_archived: bool) -> Result<Vec<SessionInfo>>;
+    fn update_session(&self, id: &str, patch: SessionPatch) -> Result<SessionInfo>;
+    /// Sessions directly started by `id`.
+    fn child_sessions(&self, id: &str) -> Result<Vec<SessionInfo>>;
+}
+
+pub trait EventLog {
+    /// Appends with the next sequence number of the session, atomically.
+    fn append_event(
+        &self,
+        session_id: &str,
+        agent_path: &[String],
+        body: EventBody,
+    ) -> Result<Event>;
+    /// Events with `seq > after_seq`, oldest first. `limit` 0 means no limit.
+    fn events(&self, session_id: &str, after_seq: u64, limit: u32) -> Result<Vec<Event>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InboxItem {
+    pub id: String,
+    pub session_id: SessionId,
+    pub source: MessageSource,
+    pub text: String,
+    pub delivery: Delivery,
+    pub created_at: Millis,
+}
+
+pub trait Inbox {
+    fn push_inbox(
+        &self,
+        session_id: &str,
+        source: MessageSource,
+        text: &str,
+        delivery: Delivery,
+    ) -> Result<InboxItem>;
+    /// Removes and returns pending items, oldest first. With `steer_only`, queued
+    /// items stay for the next turn.
+    fn take_inbox(&self, session_id: &str, steer_only: bool) -> Result<Vec<InboxItem>>;
+    /// Sessions that have pending items.
+    fn sessions_with_inbox(&self) -> Result<Vec<SessionId>>;
+}
+
+/// A task as stored: what clients see plus what the supervisor needs to find the
+/// process again after a daemon restart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRecord {
+    pub info: TaskInfo,
+    pub pgid: Option<i32>,
+    /// Start time of `pid` as the OS reports it; a reused pid has a different one.
+    pub start_token: Option<String>,
+    pub output_path: Option<String>,
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TaskFilter {
+    pub session_id: Option<SessionId>,
+    pub turn_id: Option<TurnId>,
+    pub kind: Option<TaskKind>,
+    pub state: Option<TaskState>,
+    pub include_finished: bool,
+}
+
+pub trait TaskStore {
+    fn put_task(&self, record: &TaskRecord) -> Result<()>;
+    fn task(&self, id: &str) -> Result<TaskRecord>;
+    fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskRecord>>;
+    /// Deletes finished tasks that ended before `before`. Returns their ids.
+    fn prune_tasks(&self, before: Millis) -> Result<Vec<TaskId>>;
+}
+
+pub trait GrantStore {
+    fn add_grant(&self, grant: &Grant) -> Result<()>;
+    fn grants(&self) -> Result<Vec<Grant>>;
+    fn revoke_grant(&self, id: &str) -> Result<()>;
+}
+
+/// One file as it was before a turn first changed it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalEntry {
+    pub session_id: SessionId,
+    pub turn_id: TurnId,
+    pub path: String,
+    /// `None` when the file did not exist.
+    pub before_hash: Option<String>,
+    /// Hash of what the tool wrote; `None` when the tool deleted the file.
+    pub after_hash: Option<String>,
+    pub at: Millis,
+}
+
+pub trait Journal {
+    /// Records the first change of `path` in a turn. Later changes of the same path in
+    /// the same turn only update `after_hash`.
+    fn record_change(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+    ) -> Result<()>;
+    fn journal(&self, session_id: &str, turn_id: Option<&str>) -> Result<Vec<JournalEntry>>;
+    fn blob(&self, hash: &str) -> Result<Vec<u8>>;
+    /// Stores bytes by content hash and returns the hash.
+    fn put_blob(&self, bytes: &[u8]) -> Result<String>;
+}
+
+pub trait Leases {
+    /// Takes or renews the write lease on `path`. Fails with the holder's session id
+    /// when another live session has it.
+    fn acquire_lease(&self, path: &str, session_id: &str) -> std::result::Result<(), SessionId>;
+    fn release_leases(&self, session_id: &str) -> Result<()>;
+}

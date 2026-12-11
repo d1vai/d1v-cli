@@ -1,0 +1,252 @@
+//! Method names and their parameter and result types.
+//!
+//! Client → daemon requests are listed in [`methods`]; daemon → client notifications in
+//! [`notifications`]; daemon → client requests (capability providers) in [`provider`].
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    Decision, Delivery, Engine, Event, Grant, PermissionPreset, SessionId, SessionInfo, TaskId,
+    TaskInfo, TaskKind, TaskState,
+};
+
+pub mod methods {
+    pub const HELLO: &str = "hello";
+    pub const SESSIONS_LIST: &str = "sessions.list";
+    pub const SESSIONS_CREATE: &str = "sessions.create";
+    pub const SESSIONS_GET: &str = "sessions.get";
+    pub const SESSIONS_SEND: &str = "sessions.send";
+    pub const SESSIONS_INTERRUPT: &str = "sessions.interrupt";
+    pub const SESSIONS_ARCHIVE: &str = "sessions.archive";
+    pub const SESSIONS_UPDATE: &str = "sessions.update";
+    pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
+    pub const EVENTS_LIST: &str = "events.list";
+    pub const APPROVALS_RESPOND: &str = "approvals.respond";
+    pub const TASKS_LIST: &str = "tasks.list";
+    pub const TASKS_GET: &str = "tasks.get";
+    pub const TASKS_STOP: &str = "tasks.stop";
+    pub const TASKS_STOP_SESSION: &str = "tasks.stop_session";
+    pub const TASKS_RESTART: &str = "tasks.restart";
+    pub const TASKS_TAIL: &str = "tasks.tail";
+    pub const TASKS_PIN: &str = "tasks.pin";
+    pub const GRANTS_LIST: &str = "grants.list";
+    pub const GRANTS_REVOKE: &str = "grants.revoke";
+    pub const PROVIDERS_REGISTER: &str = "providers.register";
+}
+
+pub mod notifications {
+    /// Params: [`crate::Event`].
+    pub const EVENT: &str = "event";
+    /// Params: [`crate::StreamDelta`].
+    pub const STREAM_DELTA: &str = "stream.delta";
+    /// Params: [`crate::SessionInfo`].
+    pub const SESSION_CHANGED: &str = "session.changed";
+    /// Params: [`crate::TaskInfo`].
+    pub const TASK_CHANGED: &str = "task.changed";
+}
+
+pub mod provider {
+    /// Daemon → client request. Params: [`super::ProviderCall`]; result: [`super::ProviderResult`].
+    pub const CALL: &str = "provider.call";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HelloParams {
+    pub protocol: u32,
+    /// `app`, `cli`, `helper`, `chrome` ...
+    pub client: String,
+    pub client_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HelloResult {
+    pub protocol: u32,
+    pub daemon_version: String,
+    pub pid: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SessionsListParams {
+    #[serde(default)]
+    pub include_archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsCreateParams {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub preset: PermissionPreset,
+    #[serde(default)]
+    pub engine: Engine,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionRef {
+    pub session_id: SessionId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsGetResult {
+    pub session: SessionInfo,
+    /// Assistant text of the step in progress, if a turn is running.
+    #[serde(default)]
+    pub live_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsSendParams {
+    pub session_id: SessionId,
+    pub text: String,
+    #[serde(default)]
+    pub delivery: Delivery,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsUpdateParams {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<PermissionPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Subscribes this connection. Durable events after `after_seq` are replayed first,
+/// then live ones follow. Without `session_id` the connection gets every session's
+/// events from now on, with no replay.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EventsSubscribeParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub after_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventsListParams {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub after_seq: u64,
+    /// Capped by the daemon at 500.
+    #[serde(default)]
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventsListResult {
+    pub events: Vec<Event>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApprovalsRespondParams {
+    pub session_id: SessionId,
+    pub approval_id: String,
+    pub decision: Decision,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TasksListParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TaskKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<TaskState>,
+    /// Finished tasks are included only when set.
+    #[serde(default)]
+    pub include_finished: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TaskRef {
+    pub task_id: TaskId,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TasksTailParams {
+    pub task_id: TaskId,
+    /// Read from this byte offset; `None` reads the last `max_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u64>,
+    #[serde(default)]
+    pub max_bytes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TasksTailResult {
+    pub text: String,
+    /// Pass back as `offset` to read what was written since.
+    pub next_offset: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TasksPinParams {
+    pub task_id: TaskId,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrantsListResult {
+    pub grants: Vec<Grant>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GrantsRevokeParams {
+    pub grant_id: String,
+}
+
+/// A client offering tools the daemon cannot run itself (Chrome, simulator, desktop).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersRegisterParams {
+    /// `chrome`, `simulator`, `desktop`, `terminal`.
+    pub provider: String,
+    pub tools: Vec<ToolDescriptor>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the arguments.
+    pub parameters: Value,
+    /// True when the tool only reads and never needs approval.
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderCall {
+    pub session_id: SessionId,
+    pub tool: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderResult {
+    pub ok: bool,
+    pub output: String,
+    /// Base64 PNG, for tools that return a picture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsListResult {
+    pub sessions: Vec<SessionInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TasksListResult {
+    pub tasks: Vec<TaskInfo>,
+}

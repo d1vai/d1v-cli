@@ -853,6 +853,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "d1v-agent"
+version = "0.1.0"
+dependencies = [
+ "d1v-core",
+ "d1v-proto",
+ "tempfile",
+]
+
+[[package]]
 name = "d1v-api"
 version = "0.1.15"
 dependencies = [
@@ -934,6 +943,64 @@ dependencies = [
  "url",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
+]
+
+[[package]]
+name = "d1v-core"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "d1v-proto",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
+name = "d1v-daemon"
+version = "0.1.0"
+dependencies = [
+ "d1v-core",
+ "d1v-proto",
+ "tempfile",
+]
+
+[[package]]
+name = "d1v-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "d1v-store"
+version = "0.1.0"
+dependencies = [
+ "d1v-core",
+ "d1v-proto",
+ "tempfile",
+]
+
+[[package]]
+name = "d1v-tasks"
+version = "0.1.0"
+dependencies = [
+ "d1v-core",
+ "d1v-proto",
+ "tempfile",
+]
+
+[[package]]
+name = "d1v-tools"
+version = "0.1.0"
+dependencies = [
+ "d1v-core",
+ "d1v-proto",
+ "tempfile",
 ]
 
 [[package]]

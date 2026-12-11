@@ -1,4 +1,4 @@
 [workspace]
 resolver = "3"
-members = ["d1v-api", "d1v-cli"]
+members = ["d1v-api", "d1v-cli", "d1v-proto", "d1v-core", "d1v-store", "d1v-tasks", "d1v-tools", "d1v-agent", "d1v-daemon"]
 default-members = ["d1v-cli"]

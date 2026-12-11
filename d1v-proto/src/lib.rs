@@ -1,0 +1,23 @@
+//! Wire protocol between the d1v local daemon (`d1vd`) and its clients.
+//!
+//! Transport: newline-delimited JSON-RPC 2.0 over a Unix socket, in both directions.
+//! Every type here is plain data. Clients in other languages mirror these types; a
+//! change to a serialized shape is a protocol change and must bump [`PROTOCOL_VERSION`].
+
+pub mod event;
+pub mod method;
+pub mod rpc;
+pub mod session;
+pub mod task;
+
+pub use event::*;
+pub use method::*;
+pub use rpc::*;
+pub use session::*;
+pub use task::*;
+
+/// Bumped on any incompatible change. Exchanged in `hello`.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Milliseconds since the Unix epoch.
+pub type Millis = i64;

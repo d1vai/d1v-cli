@@ -1,3 +1,23 @@
+# Goal: Local daemon (`d1vd`) for the native macOS workbench
+
+## Current Execution
+
+- Goal: run coding-agent sessions on the user's Mac behind a Unix-socket protocol,
+  with one task model so every background task is visible, tagged with its origin.
+- Background: product plan in `d1v_sever/docs/architecture/d1v-mac-local-workbench-plan.md`;
+  engineering contract in `docs/local-daemon/ARCHITECTURE.md`.
+- Selected validators: `@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`.
+- Todo:
+  - [x] Protocol (`d1v-proto`) and interfaces (`d1v-core`).
+    - Evidence: `cargo build --workspace` passes.
+  - [ ] `d1v-store`: SQLite implementation of `Store`.
+  - [ ] `d1v-tasks`: process-group supervisor, wake notes, reclaim after restart.
+  - [ ] `d1v-tools`: read/write/edit/patch/glob/grep/shell/todo, permissions, sandbox.
+  - [ ] `d1v-agent`: OpenAI-compatible client, turn loop, compaction, subagents.
+  - [ ] `d1v-daemon`: socket server, hub, approvals, session runner, `d1v daemon`.
+
+---
+
 # Goal: Make `d1v init` environment-first, resumable, and deployment-explicit
 
 ## Current Execution
