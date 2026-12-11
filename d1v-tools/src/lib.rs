@@ -25,6 +25,8 @@ mod question;
 mod read;
 pub mod sandbox;
 mod search;
+#[doc(hidden)]
+pub use search::bench as search_bench;
 mod shell;
 pub mod shell_parse;
 mod task_tools;

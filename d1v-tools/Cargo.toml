@@ -12,7 +12,10 @@ d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
 async-trait = "0.1"
 globset = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
 ignore = "0.4"
+memchr = "2"
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -20,5 +23,10 @@ similar = "2.7"
 tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
 tokio = { version = "1.52", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[[bench]]
+name = "search"
+harness = false
