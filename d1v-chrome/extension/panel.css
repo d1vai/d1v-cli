@@ -60,3 +60,7 @@ dt { color: var(--muted); }
 dd { margin: 0; }
 .bullets { padding-inline-start: 18px; margin: 6px 0; }
 .bullets li { margin: 4px 0; }
+/* A tab the agent is working in (⌛), or waiting on you in (✋): the same signal as the
+   orange tab group. */
+.badge.working, .badge.waiting { border-color: #f59e0b; color: inherit; }
+.badge.waiting { background: color-mix(in srgb, #f59e0b 18%, transparent); }

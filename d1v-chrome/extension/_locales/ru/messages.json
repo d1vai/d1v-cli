@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Вкладки в группе D1V",
+    "message": "Общие вкладки",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "Общих вкладок пока нет. Здесь появятся вкладки, которые откроет агент, и вкладки, которые вы перетащите в группу «D1V».",
+    "message": "Общих вкладок пока нет. Здесь появятся вкладки, открытые агентом, и вкладки, которыми вы поделились здесь или перетащили в группу «D1V».",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "Агент работает только в группе вкладок «D1V» и только на разрешённых вами сайтах.",
+    "message": "Агент работает только в общих вкладках и на разрешённых сайтах. Пока он работает, его вкладки находятся в оранжевой группе «⌛».",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -200,7 +200,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "Агент может читать и выполнять действия только на этих сайтах и только во вкладках группы D1V.",
+    "message": "Агент может читать и действовать только на этих сайтах и только в общих вкладках.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -248,7 +248,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Добавлять в группу D1V вкладки, открытые из общих вкладок",
+    "message": "Делиться вкладками, открытыми из общих вкладок",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -332,7 +332,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Только вкладки из группы «D1V»: открытые агентом или добавленные туда вами. Остальные ваши вкладки ему не видны.",
+    "message": "Только общие вкладки: открытые агентом или те, которыми вы поделились. Другие вкладки он не видит. Пока он работает, они находятся в оранжевой группе «⌛ задача» («✋», пока он ждёт вас), которая распускается по завершении; вкладки из ваших собственных групп никогда не перемещаются.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -362,5 +362,14 @@
   "aboutNotCovered": {
     "message": "Не защищает от другого вредоносного расширения с доступом к отладчику, взломанной учётной записи на компьютере или одобренного вами действия, результат которого оказался неожиданным.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Перестать делиться этой вкладкой"
+  },
+  "agentWorking": {
+    "message": "Агент работает в этой вкладке"
+  },
+  "agentWaiting": {
+    "message": "Агент ждёт вас"
   }
 }

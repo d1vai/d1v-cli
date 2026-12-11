@@ -169,7 +169,12 @@ function viewMain() {
           class: 'link grow', title: tab.url,
           onclick: () => ask({ type: 'activate', tabId: tab.id }),
         }, tab.title || tab.url), // page title: as is
-        tab.active ? h('span', { class: 'badge', text: t('activeTab') }) : null)))
+        workingBadge(tab.working),
+        tab.active ? h('span', { class: 'badge', text: t('activeTab') }) : null,
+        h('button', {
+          class: 'icon', 'data-unshare': tab.id, title: t('stopSharing'), 'aria-label': t('stopSharing'),
+          onclick: () => ask({ type: 'unshare', tabId: tab.id }),
+        }, '×'))))
       : h('p', { class: 'muted', id: 'tabs', text: t('noSharedTabs') }),
     shareCurrentButton(),
   ));
@@ -197,6 +202,13 @@ function viewMain() {
         : t('controlStopped')),
   ));
   return nodes;
+}
+
+/** ⌛ while the agent works in a tab, ✋ while it waits for the user. */
+function workingBadge(working) {
+  if (!working) return null;
+  const label = working === 'waiting' ? t('agentWaiting') : t('agentWorking');
+  return h('span', { class: `badge ${working}`, title: label, 'aria-label': label }, working === 'waiting' ? '✋' : '⌛');
 }
 
 function shareCurrentButton() {

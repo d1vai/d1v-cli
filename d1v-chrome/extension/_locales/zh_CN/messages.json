@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "D1V 分组中的标签页",
+    "message": "已共享的标签页",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "还没有共享任何标签页。智能体打开的标签页，以及你拖入“D1V”分组的标签页，都会显示在这里。",
+    "message": "还没有共享标签页。agent 打开的标签页，以及你在这里共享或拖进“D1V”分组的标签页，会显示在这里。",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "智能体仅在“D1V”标签页分组中、你允许的网站上工作。",
+    "message": "agent 只在已共享的标签页、你允许的网站上工作。工作时，它的标签页会放进橙色“⌛”分组。",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_other": {
@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "智能体只能读取这些网站并在上面操作，且仅限 D1V 分组中的标签页。",
+    "message": "agent 只能在这些网站上、已共享的标签页里读取和操作。",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -236,7 +236,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "将从共享标签页打开的标签页加入 D1V 分组",
+    "message": "共享从已共享标签页打开的新标签页",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -320,7 +320,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "仅限“D1V”标签页分组中的标签页：即智能体打开的或你放进去的标签页。它看不到你的其他标签页。",
+    "message": "只限已共享的标签页：agent 打开的，或你共享的。它看不到你的其他标签页。工作时这些标签页会放进橙色“⌛ 任务名”分组（等你确认时变成“✋”），结束后分组解散；你自己的分组里的标签页不会被移动。",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -350,5 +350,14 @@
   "aboutNotCovered": {
     "message": "不在防护范围内：另一个拥有调试器权限的恶意扩展程序、已被入侵的电脑账户，或你批准了但效果出乎意料的操作。",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "停止共享这个标签页"
+  },
+  "agentWorking": {
+    "message": "agent 正在这个标签页工作"
+  },
+  "agentWaiting": {
+    "message": "agent 在等你"
   }
 }

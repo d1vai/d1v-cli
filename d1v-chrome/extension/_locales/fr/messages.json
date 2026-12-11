@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Onglets du groupe D1V",
+    "message": "Onglets partagés",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "Aucun onglet partagé pour l’instant. Les onglets ouverts par l’agent et ceux que vous faites glisser dans le groupe « D1V » apparaissent ici.",
+    "message": "Aucun onglet partagé pour l’instant. Les onglets ouverts par l’agent, et ceux que vous partagez ici ou glissez dans un groupe « D1V », apparaissent ici.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "L’agent travaille uniquement dans le groupe d’onglets « D1V », sur les sites que vous avez autorisés.",
+    "message": "L’agent ne travaille que dans les onglets partagés, sur les sites autorisés. Pendant qu’il travaille, ses onglets sont dans un groupe orange « ⌛ ».",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -196,7 +196,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "L’agent ne peut lire et agir que sur ces sites, et seulement dans les onglets du groupe D1V.",
+    "message": "L’agent ne peut lire et agir que sur ces sites, et seulement dans les onglets partagés.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -244,7 +244,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Ajouter au groupe D1V les onglets ouverts depuis des onglets partagés",
+    "message": "Partager les onglets ouverts depuis des onglets partagés",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -328,7 +328,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Uniquement les onglets du groupe « D1V » : ceux que l’agent a ouverts ou que vous y avez placés. Il ne voit pas vos autres onglets.",
+    "message": "Uniquement les onglets partagés : ceux que l’agent a ouverts ou que vous avez partagés. Il ne voit pas vos autres onglets. Pendant le travail ils sont dans un groupe orange « ⌛ tâche » (« ✋ » quand il vous attend), dissous à la fin ; les onglets de vos propres groupes ne sont jamais déplacés.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -358,5 +358,14 @@
   "aboutNotCovered": {
     "message": "Non couvert : une autre extension malveillante ayant accès au débogueur, un compte d’ordinateur compromis, ou une action que vous avez approuvée et dont l’effet vous a surpris.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Ne plus partager cet onglet"
+  },
+  "agentWorking": {
+    "message": "L’agent travaille dans cet onglet"
+  },
+  "agentWaiting": {
+    "message": "L’agent vous attend"
   }
 }

@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Tabs in der D1V-Gruppe",
+    "message": "Geteilte Tabs",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "Noch kein Tab geteilt. Tabs, die der Agent öffnet, und Tabs, die du in die Gruppe „D1V“ ziehst, erscheinen hier.",
+    "message": "Noch keine geteilten Tabs. Hier erscheinen Tabs, die der Agent öffnet, und Tabs, die du hier teilst oder in eine „D1V“-Gruppe ziehst.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "Der Agent arbeitet nur in der Tabgruppe „D1V“ und nur auf Websites, die du erlaubt hast.",
+    "message": "Der Agent arbeitet nur in geteilten Tabs, auf erlaubten Websites. Während er arbeitet, liegen seine Tabs in einer orangen „⌛“-Gruppe.",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -192,7 +192,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "Der Agent kann nur diese Websites lesen und dort handeln, und nur in Tabs der D1V-Gruppe.",
+    "message": "Der Agent kann nur auf diesen Websites lesen und handeln, und nur in geteilten Tabs.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -240,7 +240,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Aus geteilten Tabs geöffnete Tabs zur D1V-Gruppe hinzufügen",
+    "message": "Aus geteilten Tabs geöffnete Tabs ebenfalls teilen",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -324,7 +324,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Nur Tabs in der Tabgruppe „D1V“: Tabs, die der Agent geöffnet hat, oder Tabs, die du dort abgelegt hast. Deine anderen Tabs sieht er nicht.",
+    "message": "Nur geteilte Tabs: die der Agent geöffnet oder du geteilt hast. Deine anderen Tabs sieht er nicht. Während er arbeitet, liegen sie in einer orangen „⌛ Aufgabe“-Gruppe („✋“, während er auf dich wartet), die am Ende aufgelöst wird; Tabs in deinen eigenen Gruppen werden nie verschoben.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -354,5 +354,14 @@
   "aboutNotCovered": {
     "message": "Nicht abgedeckt: eine andere bösartige Erweiterung mit Debugger-Zugriff, ein kompromittiertes Benutzerkonto auf dem Computer oder eine Aktion, die du freigegeben hast und deren Wirkung du nicht erwartet hast.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Diesen Tab nicht mehr teilen"
+  },
+  "agentWorking": {
+    "message": "Der Agent arbeitet in diesem Tab"
+  },
+  "agentWaiting": {
+    "message": "Der Agent wartet auf dich"
   }
 }

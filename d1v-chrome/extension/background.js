@@ -5,7 +5,8 @@
 // and so does an attached debugger (Chrome 118+). When the bridge is not installed
 // the port closes at once; a one-minute alarm wakes the worker to try again.
 
-import { runTool, ToolError, detachAll, sharedTabs, addToGroup, attachedCount, sitePattern, isShared } from './tools.js';
+import { runTool, ToolError, detachAll, sharedTabs, attachedCount, sitePattern, isShared } from './tools.js';
+import * as Groups from './taskgroups.js';
 import * as Settings from './settings.js';
 
 const HOST = 'ai.d1v.chrome_bridge';
@@ -112,6 +113,7 @@ function connect() {
     state.bridgeError = error || 'the bridge exited';
     state.daemon = 'unknown';
     abortAll('the bridge disconnected');
+    Groups.endAll().then(changed);
     changed();
     scheduleReconnect();
   });
@@ -138,6 +140,8 @@ function onHostMessage(message) {
     case 'status':
       state.daemon = message.daemon;
       state.daemonDetail = message.detail || '';
+      // Without the daemon no turn is running: nothing is being worked on.
+      if (message.daemon !== 'connected') Groups.endAll().then(changed);
       break;
     case 'session':
       if (!state.session || state.session.id !== message.session_id) {
@@ -146,6 +150,17 @@ function onHostMessage(message) {
         if (message.title) state.session.title = message.title;
         if (message.emoji) state.session.emoji = message.emoji;
       }
+      Groups.setSession(message.session_id, { title: message.title, emoji: message.emoji }).then(changed);
+      break;
+    case 'session_state':
+      if (state.session && state.session.id === message.session_id) {
+        if (message.title) state.session.title = message.title;
+        if (message.emoji) state.session.emoji = message.emoji;
+        state.session.state = message.state;
+      }
+      Groups.setSession(message.session_id, {
+        state: message.state, title: message.title, emoji: message.emoji,
+      }).then(changed);
       break;
     case 'call':
       handleCall(message);
@@ -177,6 +192,7 @@ async function handleCall(message) {
     }
     const result = await runTool(message.tool, message.arguments || {}, {
       signal: controller.signal,
+      sessionId: message.session_id || null,
       onNeedSite: addPendingSite,
       isDenied: (origin) => state.deniedSites.includes(origin),
       settings,
@@ -252,6 +268,7 @@ async function setControl(enabled) {
   if (!enabled) {
     abortAll('the user stopped agent control');
     await detachAll();
+    await Groups.endAll();
   }
   post({ type: 'control', enabled });
   changed();
@@ -279,6 +296,9 @@ function updateBadge() {
 async function snapshot() {
   const granted = await chrome.permissions.getAll();
   const shared = await sharedTabs().catch(() => []);
+  const working = await Groups.workingGroups().catch(() => []);
+  const workingTab = new Map();
+  for (const group of working) for (const id of group.tabIds) workingTab.set(id, group.waiting ? 'waiting' : 'working');
   return {
     bridge: state.bridge,
     bridgeError: state.bridgeError,
@@ -289,7 +309,10 @@ async function snapshot() {
     pendingSites: state.pendingSites,
     deniedSites: state.deniedSites,
     allowedSites: (granted.origins || []).filter((origin) => /^https?:\/\//.test(origin)),
-    sharedTabs: shared.map((tab) => ({ id: tab.id, title: tab.title || '', url: tab.url || tab.pendingUrl || '', active: tab.active })),
+    sharedTabs: shared.map((tab) => ({
+      id: tab.id, title: tab.title || '', url: tab.url || tab.pendingUrl || '', active: tab.active,
+      working: workingTab.get(tab.id) || null,
+    })),
     attached: attachedCount(),
     activeCalls: state.activeCalls.size,
     activity: state.activity,
@@ -348,9 +371,12 @@ async function onPanel(message) {
       break;
     case 'share': {
       const tab = await chrome.tabs.get(Number(message.tabId));
-      await addToGroup(tab);
+      await Groups.share(tab, null);
       break;
     }
+    case 'unshare':
+      await Groups.unshare(Number(message.tabId));
+      break;
     case 'activate': {
       const tabId = Number(message.tabId);
       if (await isShared(tabId)) {
@@ -405,14 +431,26 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
   if (panels.size && (info.title || info.url || info.groupId !== undefined || info.status === 'complete')) changed();
 });
 chrome.tabs.onActivated.addListener(() => panels.size && changed());
-chrome.tabs.onRemoved.addListener(() => panels.size && changed());
+chrome.tabs.onRemoved.addListener((tabId) => {
+  Groups.onTabRemoved(tabId);
+  if (panels.size) changed();
+});
+chrome.tabGroups.onUpdated.addListener((group) => {
+  Groups.onGroupUpdated(group);
+  if (panels.size) changed();
+});
+chrome.tabGroups.onRemoved.addListener((group) => {
+  Groups.onGroupRemoved(group);
+  if (panels.size) changed();
+});
 
-// Tabs a shared tab opens (links with target=_blank, window.open) join the group.
+// Tabs a shared tab opens (links with target=_blank, window.open) are shared too, and
+// join the working group while the session that brought the opener in is working.
 chrome.tabs.onCreated.addListener(async (tab) => {
   if (!settings.autoGroup || tab.openerTabId === undefined) return;
   await ready;
   if (await isShared(tab.openerTabId)) {
-    await addToGroup(tab).catch(() => {});
+    await Groups.share(tab, Groups.sessionOfTab(tab.openerTabId)).catch(() => {});
     changed();
   }
 });
@@ -443,6 +481,7 @@ async function init() {
   if (Array.isArray(saved.deniedSites)) state.deniedSites = saved.deniedSites;
   if (Array.isArray(saved.activity)) state.activity = saved.activity;
   if (saved.session && saved.session.id) state.session = saved.session;
+  await Groups.load().catch(() => {});
   chrome.alarms.create('d1v-reconnect', { periodInMinutes: 1 });
   connect();
   changed();

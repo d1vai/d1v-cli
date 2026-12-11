@@ -67,15 +67,15 @@ test('locales: keys, plural categories, placeholders, language matching', async 
   assert(!problems.length, 'locale problems', problems.join('\n'));
 });
 
-test('tab_open puts the tab in a cyan "D1V" group', async () => {
+test('tab_open puts the tab in an orange "⌛ <session title>" working group', async () => {
   await agent.newSession('full_access', 'Browser harness');
   const empty = await ok('chrome_tabs_list');
   assert(/No tab is shared/.test(body(empty)), 'empty list first', empty.output);
   const open = await ok('chrome_tab_open', { url: site.url('/small') });
   assert(/<<<browser-data origin="http:\/\/127\.0\.0\.1:\d+">>>/.test(open.output), 'wrapped with the page origin', open.output);
   tabId = Number(open.output.match(/\[tab (\d+)\]/)[1]);
-  const group = await worker(`chrome.tabs.get(${tabId}).then((t) => chrome.tabGroups.get(t.groupId)).then((g) => ({ title: g.title, color: g.color }))`);
-  assert(group.title === 'D1V' && group.color === 'cyan', 'group', group);
+  const group = await L.until('the working group', () => worker(`chrome.tabs.get(${tabId}).then((t) => t.groupId === -1 ? null : chrome.tabGroups.get(t.groupId)).then((g) => g && g.title ? ({ title: g.title, color: g.color }) : null)`));
+  assert(group.title === '⌛ Browser harness' && group.color === 'orange', 'group', group);
 });
 
 test('tabs_list shows only shared tabs and counts the others', async () => {
@@ -229,7 +229,7 @@ test('navigate: url, back, forward, reload; refuses non-http and the Web Store',
   await ok('chrome_navigate', { url: site.url('/small') });
 });
 
-test('tabs outside the D1V group are refused', async () => {
+test('tabs that are not shared are refused', async () => {
   const { targetId } = await env.cdp.send('Target.createTarget', { url: site.url('/other?user') });
   const userTab = await L.until('the user tab', () => worker(`chrome.tabs.query({}).then((ts) => ts.find((t) => t.url.endsWith('/other?user')))`));
   assert(userTab.groupId === -1, 'not grouped');
@@ -240,8 +240,8 @@ test('tabs outside the D1V group are refused', async () => {
     await refused(tool, { ...args, tab_id: userTab.id }, /is not shared with the agent/);
   }
   assert(!body(await ok('chrome_tabs_list')).includes('?user'), 'not listed');
-  // The user shares it (the panel's "Share" does the same): now it works.
-  await worker(`(async () => { const t = await chrome.tabs.get(${userTab.id}); const [g] = await chrome.tabGroups.query({ title: 'D1V' }); await chrome.tabs.group({ groupId: g.id, tabIds: [t.id] }); })()`);
+  // The user shares it by putting it in a group titled "D1V": now it works.
+  await worker(`(async () => { const id = await chrome.tabs.group({ tabIds: [${userTab.id}] }); await chrome.tabGroups.update(id, { title: 'D1V' }); })()`);
   assert(/Other fixture/.test(body(await ok('chrome_read_page', { tab_id: userTab.id }))), 'usable once shared');
   // A shared tab the user moves to a browser page is refused.
   await worker(`chrome.tabs.update(${userTab.id}, { url: 'chrome://version' })`);
@@ -270,6 +270,112 @@ test('auto-group: a tab opened by a shared page joins the group', async () => {
   const id = Number(body(await ok('chrome_tabs_list')).match(/\[tab (\d+)\][^\n]*\?popup/)[1]);
   await ok('chrome_tab_close', { tab_id: id });
   await ok('chrome_tab_activate', { tab_id: tabId });
+});
+
+test('working group: ✋ while waiting for the user, dissolved when the turn ends, user groups and names kept', async () => {
+  const groupOf = (id) => worker(`chrome.tabs.get(${id}).then((t) => t.groupId === -1 ? null : chrome.tabGroups.get(t.groupId).then((g) => ({ id: g.id, title: g.title, color: g.color })))`);
+  await agent.newSession('ask', 'Waiting test');
+  const allow = async () => 'allow_once';
+  // A read in the new session brings the tab into this session's group.
+  await ok('chrome_read_page', { tab_id: tabId });
+  await L.until('⌛ group', async () => (await groupOf(tabId))?.title === '⌛ Waiting test');
+  let seenWhileWaiting = null;
+  agent.onApproval = async () => {
+    seenWhileWaiting = await L.until('✋ title', async () => {
+      const group = await groupOf(tabId);
+      return group?.title?.startsWith('✋') ? group : null;
+    });
+    return 'allow_once';
+  };
+  try {
+    const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+    const clicked = await call('chrome_click', { ref });
+    assert(clicked.approval && clicked.status === 'ok', 'asked, then clicked', clicked.output);
+  } finally {
+    agent.onApproval = allow;
+  }
+  assert(seenWhileWaiting.title === '✋ Waiting test' && seenWhileWaiting.color === 'orange', '✋ while waiting', seenWhileWaiting);
+  await L.until('⌛ again', async () => (await groupOf(tabId))?.title === '⌛ Waiting test');
+
+  // A tab the user keeps in a group of their own is used where it is, never moved.
+  const own = await ok('chrome_tab_open', { url: site.url('/other?own'), background: true });
+  const ownId = Number(own.output.match(/\[tab (\d+)\]/)[1]);
+  const mine = await worker(`(async () => { await chrome.tabs.ungroup(${ownId}); const id = await chrome.tabs.group({ tabIds: [${ownId}] }); await chrome.tabGroups.update(id, { title: 'Mine', color: 'blue' }); return id; })()`);
+  await ok('chrome_read_page', { tab_id: ownId });
+  const ownGroup = await groupOf(ownId);
+  assert(ownGroup.id === mine && ownGroup.title === 'Mine' && ownGroup.color === 'blue', 'own group untouched', ownGroup);
+
+  // The turn ends: the working group is dissolved, the user's group stays, the tabs stay shared.
+  await agent.endTurn();
+  await L.until('dissolved', async () => (await groupOf(tabId)) === null);
+  const after = await groupOf(ownId);
+  assert(after && after.title === 'Mine', 'own group kept', after);
+  const listed = body(await ok('chrome_tabs_list'));
+  assert(listed.includes(`[tab ${tabId}]`) && listed.includes(`[tab ${ownId}]`), 'still shared in the next turn', listed);
+  await ok('chrome_tab_close', { tab_id: ownId });
+
+  // The next turn groups it again.
+  await ok('chrome_read_page', { tab_id: tabId });
+  await L.until('regrouped', async () => (await groupOf(tabId))?.title === '⌛ Waiting test');
+  agent.onApproval = null;
+  await agent.newSession('full_access', 'Browser harness');
+  await ok('chrome_read_page', { tab_id: tabId });
+});
+
+test('working group: tabs that joined go back to where they were', async () => {
+  const where = () => worker(`chrome.tabs.query({ currentWindow: true }).then((ts) => ts.map((t) => ({ id: t.id, groupId: t.groupId })))`);
+  // The user's own tab sits between the agent's two tabs.
+  const second = await ok('chrome_tab_open', { url: site.url('/other?second'), background: true });
+  const secondId = Number(second.output.match(/\[tab (\d+)\]/)[1]);
+  await agent.endTurn();
+  await L.until('ungrouped', async () => (await where()).every((t) => t.groupId === -1));
+  const { targetId } = await env.cdp.send('Target.createTarget', { url: site.url('/other?between') });
+  const between = await L.until('the user tab', () => worker(`chrome.tabs.query({}).then((ts) => ts.find((t) => t.url.endsWith('?between')))`));
+  await worker(`chrome.tabs.move(${secondId}, { index: -1 })`);
+  const before = (await where()).map((t) => t.id);
+  // A new turn uses the first tab, then the last: the last joins the first's group.
+  await ok('chrome_read_page', { tab_id: tabId });
+  await ok('chrome_read_page', { tab_id: secondId });
+  const grouped = await where();
+  assert(grouped.find((t) => t.id === secondId).groupId === grouped.find((t) => t.id === tabId).groupId, 'same group', grouped);
+  await agent.endTurn();
+  await L.until('back in place', async () => JSON.stringify((await where()).map((t) => t.id)) === JSON.stringify(before));
+  assert((await where()).every((t) => t.groupId === -1), 'no group left');
+  await worker(`chrome.tabs.remove(${between.id})`);
+  await ok('chrome_tab_close', { tab_id: secondId });
+  void targetId;
+});
+
+test('working group: a name the user gave the group is kept', async () => {
+  const groupOf = (id) => worker(`chrome.tabs.get(${id}).then((t) => t.groupId === -1 ? null : chrome.tabGroups.get(t.groupId).then((g) => ({ id: g.id, title: g.title })))`);
+  await agent.newSession('ask', 'Rename test');
+  await ok('chrome_read_page', { tab_id: tabId });
+  const { id } = await L.until('⌛ group', async () => {
+    const group = await groupOf(tabId);
+    return group?.title === '⌛ Rename test' ? group : null;
+  });
+  await worker(`chrome.tabGroups.update(${id}, { title: 'kept by the user' })`);
+  await L.sleep(200);
+  // Waiting would retitle the group to ✋; the user's name wins.
+  let whileWaiting = null;
+  agent.onApproval = async () => {
+    await L.sleep(300);
+    whileWaiting = await groupOf(tabId);
+    return 'allow_once';
+  };
+  try {
+    const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+    await ok('chrome_click', { ref });
+  } finally {
+    agent.onApproval = null;
+  }
+  assert(whileWaiting && whileWaiting.title === 'kept by the user', 'name kept while waiting', whileWaiting);
+  assert((await groupOf(tabId)).title === 'kept by the user', 'name kept after');
+  await agent.newSession('full_access', 'Browser harness');
+  await L.until('dissolved', async () => (await groupOf(tabId)) === null);
+  await ok('chrome_read_page', { tab_id: tabId });
+  const group = await L.until('a new group', () => groupOf(tabId));
+  assert(group.title === '⌛ Browser harness', 'the next session gets its own group', group);
 });
 
 test('sites: an unallowed site is refused, listed in the panel, Deny is remembered', async () => {

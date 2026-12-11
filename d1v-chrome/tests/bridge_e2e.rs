@@ -627,3 +627,65 @@ async fn the_bridge_waits_for_a_daemon_that_is_not_running_yet() {
     daemon.shutdown(true).await;
     drop(model);
 }
+
+/// The working tab group follows the session: the extension hears "waiting" while an
+/// approval is open, "running" again after it, and the end of the turn; sessions that
+/// never used the browser are not reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_states_reach_the_extension_while_the_session_uses_the_browser() {
+    let mut fx = fixture(vec![
+        tool_reply("chrome_tabs_list", json!({})),
+        tool_reply("chrome_click", json!({"ref": "e1"})),
+        text_reply("Clicked."),
+        text_reply("No browser needed."),
+    ])
+    .await;
+    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    ext.daemon_state("connected").await;
+    let project = fx.project.path().canonicalize().unwrap();
+    let id = fx.client.start_session(&project, "click it").await;
+
+    let approval = fx.client.event("approval_requested").await;
+    let waiting = ext
+        .expect("waiting", |m| {
+            m["type"] == "session_state" && m["state"] == "waiting"
+        })
+        .await;
+    assert_eq!(waiting["session_id"], id);
+    assert_eq!(waiting["title"], "Browser test");
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": approval["approval"]["id"], "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+    ext.expect("running again", |m| {
+        m["type"] == "session_state" && m["state"] == "running" && m["session_id"] == id
+    })
+    .await;
+    assert_eq!(
+        fx.client.event("turn_finished").await["outcome"],
+        "completed"
+    );
+    ext.expect("the end of the turn", |m| {
+        m["type"] == "session_state" && m["state"] == "idle" && m["session_id"] == id
+    })
+    .await;
+
+    // A session that does not touch the browser is never reported.
+    let other = fx.client.start_session(&project, "just answer").await;
+    assert_eq!(
+        fx.client.event("turn_finished").await["outcome"],
+        "completed"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(message) = ext.seen.try_recv() {
+        assert!(
+            !(message["type"] == "session_state" && message["session_id"] == other),
+            "{message}"
+        );
+    }
+    ext.close().await;
+    fx.daemon.shutdown(true).await;
+}

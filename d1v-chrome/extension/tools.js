@@ -2,14 +2,16 @@
 // { output, image?, origin? } or throws a ToolError whose message goes back to the model.
 //
 // Rules enforced here, whatever the daemon decided:
-// - only tabs in a "D1V" tab group (opened by the agent, or handed over by the user);
+// - only shared tabs (opened by the agent, or handed over by the user; see taskgroups.js);
 // - only http(s) pages, never browser, extension or Web Store pages;
 // - only sites the user allowed in the popup (runtime host permissions);
 // - never typing into password fields.
 
 import { d1vPage } from './page.js';
+import { sharedTabs, share, touch } from './taskgroups.js';
 
-export const GROUP_TITLE = 'D1V';
+export { sharedTabs, isShared } from './taskgroups.js';
+
 const BLOCKED_HOSTS = ['chromewebstore.google.com', 'chrome.google.com'];
 const CONSOLE_CAP = 500;
 const NETWORK_CAP = 300;
@@ -28,53 +30,28 @@ export class ToolError extends Error {
 
 let lastTabId = null;
 
-export async function sharedGroupIds() {
-  const groups = await chrome.tabGroups.query({ title: GROUP_TITLE });
-  return groups.map((group) => group.id);
-}
-
-export async function sharedTabs() {
-  const ids = await sharedGroupIds();
-  if (!ids.length) return [];
-  const tabs = await chrome.tabs.query({});
-  return tabs.filter((tab) => ids.includes(tab.groupId));
-}
-
-export async function addToGroup(tab) {
-  const groups = await chrome.tabGroups.query({ title: GROUP_TITLE, windowId: tab.windowId });
-  if (groups.length) {
-    await chrome.tabs.group({ groupId: groups[0].id, tabIds: [tab.id] });
-  } else {
-    const groupId = await chrome.tabs.group({ tabIds: [tab.id], createProperties: { windowId: tab.windowId } });
-    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'cyan' });
-  }
-}
-
-export async function isShared(tabId) {
-  const shared = await sharedTabs();
-  return shared.some((tab) => tab.id === Number(tabId));
-}
-
 /** The tab a call works on; refuses tabs the user did not share. */
-async function controlledTab(tabId) {
+async function controlledTab(tabId, sessionId) {
   const shared = await sharedTabs();
   if (tabId === undefined || tabId === null) {
     if (!shared.length) {
       throw new ToolError(
-        'No tab is shared with the agent. Open one with chrome_tab_open, or ask the user to drag a tab into the "D1V" tab group.',
+        'No tab is shared with the agent. Open one with chrome_tab_open, or ask the user to share a tab from the D1V side panel.',
       );
     }
     const tab = shared.find((t) => t.id === lastTabId) || shared.find((t) => t.active) || shared[0];
     lastTabId = tab.id;
+    await touch(tab, sessionId);
     return tab;
   }
   const tab = shared.find((t) => t.id === Number(tabId));
   if (!tab) {
     throw new ToolError(
-      `Tab ${tabId} is not shared with the agent (or no longer exists). Use chrome_tabs_list; the user can share a tab by dragging it into the "D1V" tab group.`,
+      `Tab ${tabId} is not shared with the agent (or no longer exists). Use chrome_tabs_list; the user can share a tab from the D1V side panel.`,
     );
   }
   lastTabId = tab.id;
+  await touch(tab, sessionId);
   return tab;
 }
 
@@ -513,7 +490,7 @@ export async function runTool(name, args, ctx) {
         : ['No tab is shared with the agent yet. Open one with chrome_tab_open.'];
       const others = total - shared.length;
       if (others > 0) {
-        lines.push(`${others} other tab(s) are not shared and cannot be seen. The user can share one by dragging it into the "D1V" tab group.`);
+        lines.push(`${others} other tab(s) are not shared and cannot be seen. The user can share one from the D1V side panel.`);
       }
       return { output: lines.join('\n'), origin: 'browser tab list' };
     }
@@ -522,7 +499,8 @@ export async function runTool(name, args, ctx) {
       const url = checkTarget(a.url);
       const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
       const created = await chrome.tabs.create({ url, active: !a.background, ...(win ? { windowId: win.id } : {}) });
-      await addToGroup(created);
+      await share(created, ctx.sessionId);
+      await touch(created, ctx.sessionId);
       lastTabId = created.id;
       const note = await waitForTab(created.id, { needLoading: false, timeoutMs: 30000, signal: ctx.signal });
       const tab = await chrome.tabs.get(created.id);
@@ -530,20 +508,20 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_tab_close': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       await chrome.tabs.remove(tab.id);
       return { output: `Closed tab ${tab.id}.` };
     }
 
     case 'chrome_tab_activate': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       await chrome.tabs.update(tab.id, { active: true });
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
       return { output: `Activated ${describeTab({ ...tab, active: true })}` };
     }
 
     case 'chrome_navigate': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       if ((a.url ? 1 : 0) + (a.action ? 1 : 0) !== 1) throw new ToolError('Give exactly one of url or action.');
       let trigger;
       if (a.url) {
@@ -571,28 +549,28 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_read_page': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const result = await page(tab.id, 'snapshot', { max_chars: a.max_chars, interactive_only: !!a.interactive_only });
       return { output: `[tab ${tab.id}]\n${result.output}`, origin };
     }
 
     case 'chrome_get_text': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const result = await page(tab.id, 'text', { max_chars: a.max_chars });
       return { output: `[tab ${tab.id}]\n${result.output}`, origin };
     }
 
     case 'chrome_find': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const result = await page(tab.id, 'find', { query: a.query, limit: a.limit });
       return { output: result.output, origin };
     }
 
     case 'chrome_click': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const button = ['left', 'right', 'middle'].includes(a.button) ? a.button : 'left';
       const count = a.double ? 2 : 1;
@@ -610,7 +588,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_type': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const clear = a.clear !== false;
       if (a.ref) {
@@ -636,7 +614,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_press_key': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const key = String(a.key || '');
       const lastPart = key.split('+').pop() || '';
@@ -647,14 +625,14 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_scroll': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const result = await page(tab.id, 'scroll', { ref: a.ref, dx: a.dx, dy: a.dy, to: a.to });
       return { output: result.output, origin };
     }
 
     case 'chrome_screenshot': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       await attach(tab.id);
       const shot = await screenshot(tab.id, a, ctx.settings);
@@ -671,7 +649,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_console_messages': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const fresh = !attached.has(tab.id);
       const record = await attach(tab.id);
@@ -687,7 +665,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_network_requests': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const fresh = !attached.has(tab.id);
       const record = await attach(tab.id);
@@ -708,7 +686,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_evaluate': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const expression = String(a.expression || '');
       if (!expression.trim()) throw new ToolError('expression is empty');
@@ -730,7 +708,7 @@ export async function runTool(name, args, ctx) {
     }
 
     case 'chrome_wait_for': {
-      const tab = await controlledTab(a.tab_id);
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const timeout = int(a.timeout_ms, 10000, 100, 60000);
       const started = Date.now();

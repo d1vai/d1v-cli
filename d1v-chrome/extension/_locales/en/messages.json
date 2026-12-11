@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Tabs in the D1V group",
+    "message": "Shared tabs",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "No tab is shared yet. Tabs the agent opens, and tabs you drag into the “D1V” group, appear here.",
+    "message": "No tab is shared yet. Tabs the agent opens, and tabs you share here or drag into a “D1V” group, appear here.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "The agent works only in the “D1V” tab group, on sites you allowed.",
+    "message": "The agent works only in shared tabs, on sites you allowed. While it works, its tabs sit in an orange “⌛” group.",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -192,7 +192,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "The agent can read and act only on these sites, and only in tabs of the D1V group.",
+    "message": "The agent can read and act only on these sites, and only in shared tabs.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -240,7 +240,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Add tabs opened from shared tabs to the D1V group",
+    "message": "Share tabs opened from shared tabs",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -324,7 +324,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Only tabs in the “D1V” tab group: tabs the agent opened, or tabs you put there. It cannot see your other tabs.",
+    "message": "Only shared tabs: tabs the agent opened, or tabs you shared. It cannot see your other tabs. While it works they sit in an orange “⌛ task” group (“✋” while it waits for you), dissolved when it finishes; tabs in your own groups are never moved.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -354,5 +354,17 @@
   "aboutNotCovered": {
     "message": "Not covered: another malicious extension with debugger access, a compromised computer account, or an action you approved whose effect you did not expect.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Stop sharing this tab",
+    "description": "Button (×) on a shared tab: take it out of the agent's reach."
+  },
+  "agentWorking": {
+    "message": "The agent is working in this tab",
+    "description": "Tooltip on the ⌛ badge of a tab."
+  },
+  "agentWaiting": {
+    "message": "The agent is waiting for you",
+    "description": "Tooltip on the ✋ badge of a tab."
   }
 }

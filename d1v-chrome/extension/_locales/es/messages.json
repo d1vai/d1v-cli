@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Pestañas del grupo D1V",
+    "message": "Pestañas compartidas",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "Todavía no hay pestañas compartidas. Aquí aparecen las pestañas que abre el agente y las que arrastras al grupo «D1V».",
+    "message": "Aún no hay pestañas compartidas. Aquí aparecen las que abre el agente y las que compartes aquí o arrastras a un grupo “D1V”.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "El agente solo trabaja en el grupo de pestañas «D1V», en los sitios que hayas permitido.",
+    "message": "El agente solo trabaja en pestañas compartidas y en sitios que permitiste. Mientras trabaja, sus pestañas están en un grupo naranja “⌛”.",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -196,7 +196,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "El agente solo puede leer estos sitios y actuar en ellos, y solo en pestañas del grupo D1V.",
+    "message": "El agente solo puede leer y actuar en estos sitios, y solo en pestañas compartidas.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -244,7 +244,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Añadir al grupo D1V las pestañas abiertas desde pestañas compartidas",
+    "message": "Compartir las pestañas abiertas desde pestañas compartidas",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -328,7 +328,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Solo pestañas del grupo «D1V»: las que abrió el agente o las que pusiste tú. No puede ver el resto de tus pestañas.",
+    "message": "Solo pestañas compartidas: las que abrió el agente o las que compartiste. No ve tus otras pestañas. Mientras trabaja están en un grupo naranja “⌛ tarea” (“✋” mientras te espera), que se deshace al terminar; las pestañas de tus propios grupos nunca se mueven.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -358,5 +358,14 @@
   "aboutNotCovered": {
     "message": "Fuera de la protección: otra extensión maliciosa con acceso al depurador, una cuenta del ordenador comprometida o una acción que aprobaste y cuyo efecto no esperabas.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Dejar de compartir esta pestaña"
+  },
+  "agentWorking": {
+    "message": "El agente está trabajando en esta pestaña"
+  },
+  "agentWaiting": {
+    "message": "El agente te está esperando"
   }
 }

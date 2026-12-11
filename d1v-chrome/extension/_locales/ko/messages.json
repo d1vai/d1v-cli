@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "D1V 그룹의 탭",
+    "message": "공유된 탭",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "아직 공유된 탭이 없습니다. 에이전트가 연 탭과 ‘D1V’ 그룹으로 끌어 놓은 탭이 여기에 표시됩니다.",
+    "message": "아직 공유된 탭이 없습니다. 에이전트가 연 탭과 여기서 공유하거나 “D1V” 그룹에 넣은 탭이 여기에 표시됩니다.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "에이전트는 ‘D1V’ 탭 그룹 안에서, 허용한 사이트에서만 작업합니다.",
+    "message": "에이전트는 공유된 탭, 허용한 사이트에서만 작업합니다. 작업 중인 탭은 주황색 “⌛” 그룹에 들어갑니다.",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_other": {
@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "에이전트는 이 사이트에서만, 그리고 D1V 그룹의 탭에서만 읽고 조작할 수 있습니다.",
+    "message": "에이전트는 이 사이트의 공유된 탭에서만 읽고 조작할 수 있습니다.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -236,7 +236,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "공유된 탭에서 열린 탭을 D1V 그룹에 추가",
+    "message": "공유된 탭에서 연 탭도 공유",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -320,7 +320,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "‘D1V’ 탭 그룹의 탭만: 에이전트가 연 탭이나 사용자가 넣은 탭입니다. 다른 탭은 볼 수 없습니다.",
+    "message": "공유된 탭만: 에이전트가 연 탭이나 사용자가 공유한 탭. 다른 탭은 볼 수 없습니다. 작업 중에는 주황색 “⌛ 작업명” 그룹에 들어가고(사용자 확인을 기다릴 때는 “✋”), 끝나면 그룹이 해제됩니다. 사용자가 만든 그룹의 탭은 옮기지 않습니다.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -350,5 +350,14 @@
   "aboutNotCovered": {
     "message": "보호 범위 밖: 디버거 권한을 가진 다른 악성 확장 프로그램, 해킹된 컴퓨터 계정, 직접 승인했지만 예상과 다른 결과를 낸 작업.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "이 탭 공유 중지"
+  },
+  "agentWorking": {
+    "message": "에이전트가 이 탭에서 작업 중"
+  },
+  "agentWaiting": {
+    "message": "에이전트가 기다리는 중"
   }
 }

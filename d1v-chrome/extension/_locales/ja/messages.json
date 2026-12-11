@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "D1V グループのタブ",
+    "message": "共有中のタブ",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "共有中のタブはまだありません。エージェントが開いたタブや、「D1V」グループにドラッグしたタブがここに表示されます。",
+    "message": "共有中のタブはまだありません。エージェントが開いたタブと、ここで共有したタブや「D1V」グループに入れたタブがここに表示されます。",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "エージェントは「D1V」タブグループ内の、許可したサイトでのみ動作します。",
+    "message": "エージェントは共有中のタブ、許可したサイトでのみ動作します。作業中のタブはオレンジの「⌛」グループに入ります。",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_other": {
@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "エージェントが読み取り・操作できるのはこれらのサイトだけで、それも D1V グループのタブ内に限られます。",
+    "message": "エージェントが読み取り・操作できるのはこれらのサイトの、共有中のタブだけです。",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -236,7 +236,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "共有タブから開いたタブを D1V グループに追加",
+    "message": "共有中のタブから開いたタブも共有する",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -320,7 +320,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "対象は「D1V」タブグループ内のタブだけです。エージェントが開いたタブか、あなたが入れたタブです。それ以外のタブは見えません。",
+    "message": "共有中のタブだけ：エージェントが開いたタブか、あなたが共有したタブ。ほかのタブは見えません。作業中はオレンジの「⌛ タスク名」グループに入り（あなたの確認待ちのときは「✋」）、終わるとグループは解除されます。あなたが作ったグループのタブは移動しません。",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -350,5 +350,14 @@
   "aboutNotCovered": {
     "message": "対象外：デバッガ権限を持つ別の悪意ある拡張機能、乗っ取られたコンピュータのアカウント、承認したものの予想外の結果になった操作。",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "このタブの共有をやめる"
+  },
+  "agentWorking": {
+    "message": "エージェントがこのタブで作業中"
+  },
+  "agentWaiting": {
+    "message": "エージェントがあなたを待っています"
   }
 }

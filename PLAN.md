@@ -75,6 +75,14 @@
       Chrome for Testing). Not yet tried in a branded Chrome with a user's own
       profile, nor in Edge, Brave or Arc; the site-permission prompt and the
       toolbar click need a person.
+  - [x] Chrome working group: tabs the agent works in sit in an orange
+    "⌛ <session title>" group, "✋" while the session waits for the user, dissolved
+    when the turn ends (tabs moved back, still shared); the user's own groups and
+    renamed groups are left alone. Scope moved from the "D1V" group to a shared-tab
+    list.
+    - Evidence: `node d1v-chrome/tests/browser/run.mjs` (30 scenarios, three new) and
+      `session_states_reach_the_extension_while_the_session_uses_the_browser` in
+      `d1v-chrome/tests/bridge_e2e.rs`.
   - [x] Session bus: `sessions_list` and `session_send {to, message?,
     notify_when_idle?}` for main agents (not subagents), `<session-message from=…>`
     envelopes that never authorize, one-shot `<session-idle>` notices on turn end or

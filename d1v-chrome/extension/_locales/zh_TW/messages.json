@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "D1V 群組中的分頁",
+    "message": "已分享的分頁",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "尚未分享任何分頁。代理程式開啟的分頁，以及你拖進「D1V」群組的分頁，都會顯示在這裡。",
+    "message": "還沒有分享分頁。agent 開啟的分頁，以及你在這裡分享或拖進「D1V」群組的分頁，會顯示在這裡。",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "代理程式只會在「D1V」分頁群組中、你允許的網站上運作。",
+    "message": "agent 只在已分享的分頁、你允許的網站上工作。工作時，它的分頁會放進橘色「⌛」群組。",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_other": {
@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "代理程式只能讀取這些網站並在上面操作，且僅限 D1V 群組中的分頁。",
+    "message": "agent 只能在這些網站上、已分享的分頁裡讀取和操作。",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -236,7 +236,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "將從分享分頁開啟的分頁加入 D1V 群組",
+    "message": "分享從已分享分頁開啟的新分頁",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -320,7 +320,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "僅限「D1V」分頁群組中的分頁：也就是代理程式開啟的，或你放進去的分頁。它看不到你的其他分頁。",
+    "message": "只限已分享的分頁：agent 開啟的，或你分享的。它看不到你的其他分頁。工作時這些分頁會放進橘色「⌛ 任務名」群組（等你確認時變成「✋」），結束後群組解散；你自己群組裡的分頁不會被移動。",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -350,5 +350,14 @@
   "aboutNotCovered": {
     "message": "不在保護範圍內：另一個擁有偵錯工具權限的惡意擴充功能、遭入侵的電腦帳戶，或你核准了但結果出乎意料的操作。",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "停止分享這個分頁"
+  },
+  "agentWorking": {
+    "message": "agent 正在這個分頁工作"
+  },
+  "agentWaiting": {
+    "message": "agent 在等你"
   }
 }

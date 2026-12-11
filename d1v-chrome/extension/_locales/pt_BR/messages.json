@@ -112,11 +112,11 @@
     "description": "Button: refuse the agent access to a site."
   },
   "sharedTabs": {
-    "message": "Guias no grupo D1V",
+    "message": "Guias compartilhadas",
     "description": "Section title: the tabs the agent may use."
   },
   "noSharedTabs": {
-    "message": "Nenhuma guia compartilhada ainda. As guias que o agente abre e as que você arrasta para o grupo “D1V” aparecem aqui.",
+    "message": "Nenhuma guia compartilhada ainda. Aqui aparecem as guias que o agente abre e as que você compartilha aqui ou arrasta para um grupo “D1V”.",
     "description": "Empty state."
   },
   "activeTab": {
@@ -152,7 +152,7 @@
     "description": "Button: allow browser calls again."
   },
   "controlNote": {
-    "message": "O agente só trabalha no grupo de guias “D1V”, nos sites que você permitiu.",
+    "message": "O agente só trabalha em guias compartilhadas, em sites que você permitiu. Enquanto trabalha, as guias dele ficam num grupo laranja “⌛”.",
     "description": "Explains the scope while control is on."
   },
   "attachedCount_one": {
@@ -196,7 +196,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "O agente só pode ler e agir nestes sites, e apenas em guias do grupo D1V.",
+    "message": "O agente só pode ler e agir nestes sites, e só em guias compartilhadas.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -244,7 +244,7 @@
     "description": "Section title."
   },
   "autoGroup": {
-    "message": "Adicionar ao grupo D1V as guias abertas a partir de guias compartilhadas",
+    "message": "Compartilhar guias abertas a partir de guias compartilhadas",
     "description": "Checkbox label."
   },
   "autoGroupHelp": {
@@ -328,7 +328,7 @@
     "description": "Introduction to the threat model."
   },
   "aboutTabs": {
-    "message": "Somente guias do grupo “D1V”: as que o agente abriu ou as que você colocou lá. Ele não vê suas outras guias.",
+    "message": "Só guias compartilhadas: as que o agente abriu ou que você compartilhou. Ele não vê suas outras guias. Enquanto trabalha, elas ficam num grupo laranja “⌛ tarefa” (“✋” enquanto espera por você), desfeito ao terminar; guias dos seus próprios grupos nunca são movidas.",
     "description": "Threat model point."
   },
   "aboutSites": {
@@ -358,5 +358,14 @@
   "aboutNotCovered": {
     "message": "Não coberto: outra extensão maliciosa com acesso ao depurador, uma conta de computador comprometida ou uma ação que você aprovou e que teve um efeito inesperado.",
     "description": "Limits of the protection."
+  },
+  "stopSharing": {
+    "message": "Parar de compartilhar esta guia"
+  },
+  "agentWorking": {
+    "message": "O agente está trabalhando nesta guia"
+  },
+  "agentWaiting": {
+    "message": "O agente está esperando por você"
   }
 }

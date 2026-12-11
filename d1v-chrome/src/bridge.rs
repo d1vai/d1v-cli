@@ -7,7 +7,7 @@
 //! may come and go: the bridge reconnects with backoff and tells the extension.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -19,7 +19,7 @@ use std::{
 use d1v_core::CancellationToken;
 use d1v_proto::{
     ErrorCode, Frame, HelloParams, JsonRpc, PROTOCOL_VERSION, ProviderCall, ProviderResult,
-    ProvidersRegisterParams, Request, Response, RpcError, methods, provider,
+    ProvidersRegisterParams, Request, Response, RpcError, methods, notifications, provider,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -89,6 +89,9 @@ struct Shared {
     shutdown: CancellationToken,
     state: Mutex<Option<(DaemonState, Option<String>)>>,
     last_session: Mutex<Option<String>>,
+    /// Sessions that used the browser during their current turn: their state changes go
+    /// to the extension until the turn ends.
+    working: Mutex<HashSet<String>>,
 }
 
 impl Shared {
@@ -122,6 +125,7 @@ where
         shutdown: CancellationToken::new(),
         state: Mutex::default(),
         last_session: Mutex::default(),
+        working: Mutex::default(),
     });
     let writer = tokio::spawn(
         ext_writer(to_chrome, ext_rx, shared.shutdown.clone()).with_current_subscriber(),
@@ -538,6 +542,11 @@ fn on_line(line: &str, conn: &Arc<DaemonConn>, shared: &Arc<Shared>, calls: &mut
                 format!("the chrome bridge does not serve {}", request.method),
             )),
         ),
+        Ok(Frame::Notification(notification))
+            if notification.method == notifications::SESSION_CHANGED =>
+        {
+            forward_session_state(shared, &notification.params);
+        }
         Ok(Frame::Notification(_)) => {}
         Err(error) => tracing::debug!(%error, "unreadable frame from the daemon"),
     }
@@ -552,8 +561,43 @@ fn failure(output: String) -> ProviderResult {
     }
 }
 
+/// Passes a `session.changed` on to the extension for a session that used the browser
+/// in its current turn, and forgets the session once the turn is over.
+fn forward_session_state(shared: &Shared, session: &Value) {
+    let Some(id) = session["id"].as_str() else {
+        return;
+    };
+    let state = session["state"].as_str().unwrap_or("idle");
+    {
+        let mut working = shared.working.lock().unwrap();
+        if !working.contains(id) {
+            return;
+        }
+        if !matches!(state, "running" | "waiting") {
+            working.remove(id);
+        }
+    }
+    let text = |name: &str| {
+        session[name]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let _ = shared.to_ext.try_send(ToExtension::SessionState {
+        session_id: id.to_string(),
+        state: state.to_string(),
+        title: text("title"),
+        emoji: text("emoji"),
+    });
+}
+
 /// Lets the extension show which session is driving the browser.
 fn announce_session(conn: &Arc<DaemonConn>, shared: &Arc<Shared>, session_id: &str) {
+    shared
+        .working
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string());
     {
         let mut last = shared.last_session.lock().unwrap();
         if last.as_deref() == Some(session_id) {

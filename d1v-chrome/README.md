@@ -49,7 +49,7 @@ Stdout carries native messaging frames only.
 | Tool | Read-only | Notes |
 |---|---|---|
 | `chrome_tabs_list` | yes | Only shared tabs; the count of the others. |
-| `chrome_tab_open` | no | http(s) only; the new tab joins the "D1V" group. |
+| `chrome_tab_open` | no | http(s) only; the new tab is shared and joins the working group. |
 | `chrome_tab_close`, `chrome_tab_activate` | no | Shared tabs only. |
 | `chrome_navigate` | no | `url`, or `action` back / forward / reload. |
 | `chrome_read_page` | yes | Accessibility-tree-like outline with stable element refs, 20,000 characters by default (see below). |
@@ -81,6 +81,33 @@ it first only controls, headings and landmarks, then a map of headings and landm
 line per stretch left out. A 5,000-element page went from 30,441 bytes cut off after
 the first 117 items to 9,099 bytes covering the whole page.
 
+## Working group: which tabs the agent is using right now
+
+Sharing and showing are separate (`extension/taskgroups.js`). While a session's turn
+runs, every tab it touches sits in an orange tab group titled `⌛ <session title>`, one
+group per session and window, so parallel sessions are told apart:
+
+- **Start:** the first tool call on a tab puts it in the group; tabs opened during the
+  task, and tabs the agent switches to, join it.
+- **Waiting for the user** (an approval or a question): the title becomes
+  `✋ <session title>`, and `⌛` again once the user answers. The bridge learns this
+  from the daemon's `session.changed` notifications, for sessions that used the
+  browser in their current turn only (`session_state` message to the extension).
+- **End** (the turn finished, was interrupted, the daemon or bridge went away, or the
+  user stopped agent control): the group is dissolved; tabs that joined it are moved
+  back to where they were. They stay shared for the next turn.
+- **The user's own groups are never touched:** a tab already in a group the user made
+  is used where it is; pinned tabs are not grouped. A working group the user renamed
+  keeps the user's name (checked before each retitle, since Chrome does not report an
+  extension's own edits).
+- **Leftovers:** Chrome restores tab groups after a restart; at the next start, groups
+  with a title the extension gave (kept in `chrome.storage.local`, last 40) are
+  dissolved.
+
+Compared with Claude in Chrome, whose groups are all called "Claude": the title names
+the task, the ✋ state shows at a glance which window needs you, and nothing is left
+behind in the tab strip when the task ends.
+
 ## Side panel and settings
 
 The toolbar icon opens Chrome's side panel (`side_panel.default_path`,
@@ -90,7 +117,8 @@ starts on the settings). No build step and no dependencies: `panel.js` renders p
 DOM, and views are picked by the URL hash.
 
 - **Main view** (`#/`): bridge and daemon state, the session using the browser (its
-  emoji and title from the daemon), the tabs in the "D1V" group (click to switch),
+  emoji and title from the daemon), the shared tabs (click to switch, ⌛/✋ while the
+  agent works in one, × to stop sharing it),
   sites the agent is asking for (Allow / Deny), a live list of recent tool calls with
   their origin and time, and Stop / Resume agent control.
 - **Settings** (`#/settings`, the gear): Language, and sub-pages **Sites** (allowed
@@ -126,10 +154,12 @@ unused key.
 
 What is at stake is the user's signed-in browser: mail, banking, admin consoles.
 
-- **Scope: tabs.** The agent only sees and touches tabs in a tab group titled "D1V":
-  tabs it opened, tabs the user dragged into the group (or shared from the side
-  panel), and, unless turned off in Settings › Behaviour, tabs a shared page opens.
-  Every tool refuses other tabs, and `chrome_tabs_list` lists only shared ones.
+- **Scope: tabs.** The agent only sees and touches shared tabs: tabs it opened, tabs
+  the user shared from the side panel or put in a group titled "D1V" (or dragged into
+  a working group), and, unless turned off in Settings › Behaviour, tabs a shared page
+  opens. The list lives in `chrome.storage.session` (`taskgroups.js`); closing a tab or
+  × in the side panel removes it. Every tool refuses other tabs, and
+  `chrome_tabs_list` lists only shared ones.
 - **Scope: sites.** The extension has no host access at install time
   (`optional_host_permissions`, nothing in `host_permissions`). Every page tool checks
   that the user allowed the tab's site (`chrome.permissions.request`, which needs a
@@ -234,8 +264,10 @@ How it is set up (`lib.mjs`):
   `elapsed_ms` the extension reports).
 - The fixture site is served from 127.0.0.1 (allowed) and localhost (not allowed).
 
-What it checks (`run.mjs`, 27 tests, headless and headed): every tool (tab_open into a
-cyan "D1V" group, tabs_list, navigate url/back/forward/reload, read_page incl. stable
+What it checks (`run.mjs`, 30 tests, headless and headed): the working group (⌛ title,
+✋ while an approval waits, dissolved at the end of the turn with tabs moved back,
+the user's own groups and names left alone); every tool (tab_open into
+an orange "⌛ <session title>" group, tabs_list, navigate url/back/forward/reload, read_page incl. stable
 refs and interactive_only, get_text, find by text/label/placeholder, click by ref and
 x,y, type with submit, refusal on `type=password` and `autocomplete=current-password`
 fields and on a page-moved focus, press_key incl. shift chords, scroll, wait_for
@@ -332,7 +364,8 @@ the user's own Chrome or other browsers:
 2. Remove the manifest (`d1v daemon chrome uninstall`) and press Retry: "Bridge not
    installed" with the install hint; reinstall, Retry: connected.
 3. In a session, ask the agent to open `https://example.com`: approval (once the
-   daemon gap is fixed), a new tab in a cyan "D1V" group.
+   daemon gap is fixed), a new tab in an orange "⌛ <session title>" group; the group
+   turns "✋" while an approval waits and is dissolved when the turn ends.
 4. Ask it to read the page: fails with "not allowed"; the badge shows `!` and the
    side panel lists the site under "The agent is asking for"; Allow, then Allow in
    Chrome's prompt; retry works and the output is wrapped.

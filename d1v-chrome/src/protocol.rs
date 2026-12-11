@@ -42,6 +42,17 @@ pub enum ToExtension {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         emoji: Option<String>,
     },
+    /// A session that used the browser changed state: `running`, `waiting` (on an
+    /// approval or a question to the user) or anything else (the turn ended). Drives the
+    /// working tab group: "⌛ title", "✋ title", dissolved.
+    SessionState {
+        session_id: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emoji: Option<String>,
+    },
     Call {
         id: u64,
         tool: String,
