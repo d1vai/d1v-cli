@@ -83,6 +83,23 @@
     - Evidence: `node d1v-chrome/tests/browser/run.mjs` (30 scenarios, three new) and
       `session_states_reach_the_extension_while_the_session_uses_the_browser` in
       `d1v-chrome/tests/bridge_e2e.rs`.
+  - [x] Computer use (macOS app, Direct build): the app registers provider
+    `computer` on its own connection ("app-computer") with `computer_list_apps`,
+    `computer_snapshot`, `computer_screenshot` (read-only) and
+    `computer_request_access`, `computer_act` (approval). Background control:
+    Accessibility actions first, window-addressed events otherwise, one-window
+    ScreenCaptureKit pictures through `ProviderResult.image`; access per app and
+    session; terminals, password managers, security prompts and D1V itself are
+    blocked, browsers read-only. The transcript card keeps the first step's
+    picture; the window gets an orange outline and a Stop pill (✋ while waiting).
+    No daemon change.
+    - Evidence: `D1VTests/ComputerUseTests.swift` and
+      `testComputerUseToolsGoThroughTheAppAndNeedAccessPerApp` in
+      `D1VTests/LocalDaemonIntegrationTests.swift` (real d1vd, scripted model);
+      the driver tried by hand against TextEdit (menu, typing incl. Chinese, ⌘A,
+      ref and coordinate clicks, scrolling) with the frontmost app and cursor
+      unchanged. Apps that only act on the first responder (⌘-shortcuts with no
+      menu item) still need the window in front.
   - [x] Session bus: `sessions_list` and `session_send {to, message?,
     notify_when_idle?}` for main agents (not subagents), `<session-message from=…>`
     envelopes that never authorize, one-shot `<session-idle>` notices on turn end or
