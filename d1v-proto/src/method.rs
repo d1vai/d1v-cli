@@ -251,9 +251,12 @@ pub struct ProviderCall {
 pub struct ProviderResult {
     pub ok: bool,
     pub output: String,
-    /// Base64 PNG, for tools that return a picture.
+    /// Base64 image, for tools that return a picture.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// MIME type of `image`; PNG when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_mime: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -159,3 +159,51 @@ mod tests {
         assert!(parse_models(&json!({"error":"nope"})).is_none());
     }
 }
+
+/// Whether a model accepts pictures in its input. A conservative guess from the name: a
+/// text-only model rejects the whole request when it is sent one, so unknown names get none.
+pub fn supports_images(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    name.starts_with("claude")
+        || name.starts_with("gemini")
+        || name.starts_with("gpt-4o")
+        || name.starts_with("gpt-4.1")
+        || name.starts_with("gpt-5")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.contains("vision")
+        || name.contains("-vl")
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::supports_images;
+
+    #[test]
+    fn only_known_multimodal_families_get_pictures() {
+        for model in [
+            "claude-sonnet-4-5",
+            "anthropic/claude-opus-4-1",
+            "gpt-5.1",
+            "o4-mini",
+            "gemini-2.5-pro",
+            "qwen-vl-max",
+        ] {
+            assert!(supports_images(model), "{model}");
+        }
+        for model in [
+            "kimi-k2.6",
+            "deepseek-chat",
+            "d1v-coder",
+            "qwen3-coder",
+            "fake-model",
+        ] {
+            assert!(!supports_images(model), "{model}");
+        }
+    }
+}

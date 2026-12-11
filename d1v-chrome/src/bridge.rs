@@ -505,6 +505,7 @@ fn on_line(line: &str, conn: &Arc<DaemonConn>, shared: &Arc<Shared>, calls: &mut
                         calls.len()
                     ),
                     image: None,
+                    image_mime: None,
                 };
                 conn.respond(request.id, Ok(json!(busy)));
                 return;
@@ -521,13 +522,11 @@ fn on_line(line: &str, conn: &Arc<DaemonConn>, shared: &Arc<Shared>, calls: &mut
                         },
                         Err(error) => (failure(format!("invalid provider.call: {error}")), None),
                     };
-                    let mut value = json!(reply);
-                    // Not in ProviderResult yet (the daemon reads `image` as PNG); an
-                    // extra field the daemon ignores until it learns about it.
-                    if let (Some(mime), true) = (mime, reply.image.is_some()) {
-                        value["image_mime"] = json!(mime);
+                    let mut reply = reply;
+                    if reply.image.is_some() {
+                        reply.image_mime = mime;
                     }
-                    conn.respond(id, Ok(value));
+                    conn.respond(id, Ok(json!(reply)));
                 }
                 .with_current_subscriber(),
             );
@@ -549,6 +548,7 @@ fn failure(output: String) -> ProviderResult {
         ok: false,
         output,
         image: None,
+        image_mime: None,
     }
 }
 
@@ -680,6 +680,7 @@ async fn call_extension(
                     ok: reply.ok,
                     output,
                     image: reply.image,
+                    image_mime: None,
                 },
                 reply.image_mime,
             )

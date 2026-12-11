@@ -307,6 +307,8 @@ impl SessionWaker for NoWaker {
 pub struct FakeExternal {
     pub tools: Vec<ToolDescriptor>,
     pub calls: Mutex<Vec<ProviderCall>>,
+    /// Base64 data and MIME type returned with every result, when set.
+    pub image: Mutex<Option<(String, String)>>,
 }
 
 #[async_trait]
@@ -317,10 +319,12 @@ impl ExternalTools for FakeExternal {
     async fn call(&self, call: ProviderCall) -> Result<ProviderResult> {
         let output = format!("external {}", call.tool);
         self.calls.lock().unwrap().push(call);
+        let image = self.image.lock().unwrap().clone();
         Ok(ProviderResult {
             ok: true,
             output,
-            image: None,
+            image: image.as_ref().map(|(data, _)| data.clone()),
+            image_mime: image.map(|(_, mime)| mime),
         })
     }
 }
@@ -735,6 +739,7 @@ impl Harness {
         let external = Arc::new(FakeExternal {
             tools: external,
             calls: Mutex::new(Vec::new()),
+            image: Mutex::new(None),
         });
         let services = Services {
             store: store.clone(),

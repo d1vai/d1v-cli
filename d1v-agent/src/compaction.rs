@@ -29,6 +29,10 @@ pub fn estimate_text(text: &str) -> u64 {
     (chars + CHARS_PER_TOKEN / 2) / CHARS_PER_TOKEN
 }
 
+/// Rough cost of one attached picture. Providers bill screenshots of this size (long edge
+/// up to about 1568 px) at roughly 1,000 to 1,600 tokens.
+pub const IMAGE_TOKENS: u64 = 1_600;
+
 pub fn estimate_message(message: &ChatMessage) -> u64 {
     match message {
         ChatMessage::System { text } | ChatMessage::User { text } => estimate_text(text),
@@ -44,7 +48,9 @@ pub fn estimate_message(message: &ChatMessage) -> u64 {
                     .map(|call| estimate_text(&call.name) + estimate_text(&call.arguments))
                     .sum::<u64>()
         }
-        ChatMessage::Tool { content, .. } => estimate_text(content),
+        ChatMessage::Tool { content, image, .. } => {
+            estimate_text(content) + image.as_ref().map_or(0, |_| IMAGE_TOKENS)
+        }
     }
 }
 

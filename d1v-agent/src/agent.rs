@@ -2,15 +2,16 @@
 //! tool scheduling, OC-style finish-reason handling, retries and compaction.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use d1v_core::{
-    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, LlmError,
-    ResolvedModel, Services, SessionPatch, Tool, ToolContext, ToolOutput, ToolRegistry, new_id,
+    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, ImagePart,
+    LlmError, ResolvedModel, Services, SessionPatch, Tool, ToolContext, ToolOutput, ToolRegistry,
+    new_id,
 };
 use d1v_proto::{
     Approval, Decision, Event, EventBody, MessageSource, PermissionPreset, ProviderCall,
@@ -22,7 +23,7 @@ use serde_json::Value;
 use tokio::sync::Semaphore;
 
 use crate::{
-    compaction,
+    catalog, compaction,
     history::{self, History, NOT_DISPATCHED, OUTCOME_UNKNOWN, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
     subagent::SubagentTool,
@@ -158,6 +159,10 @@ pub struct Agent {
     live: Mutex<HashMap<String, String>>,
     /// Tool results at or before this seq are shown pruned (per session and agent).
     prune_floor: Mutex<HashMap<(String, Vec<String>), u64>>,
+    /// The most recent pictures tools returned, per session and by call id. Kept in memory
+    /// only: the log stores the text of a result, and only recent pictures are worth their
+    /// tokens on later requests.
+    images: Mutex<HashMap<String, VecDeque<(String, ImagePart)>>>,
     pub(crate) subagent_slots: Arc<Semaphore>,
     subagent_counters: Mutex<HashMap<String, u32>>,
 }
@@ -171,6 +176,13 @@ enum Action {
         read_only: bool,
     },
 }
+
+/// How many of a session's latest pictures stay attached to their results.
+const RECENT_IMAGES: usize = 3;
+/// Ends the logged text of a result that came with a picture.
+const IMAGE_NOTE: &str =
+    "\n[A picture came with this result. It is attached while it is one of the most recent.]";
+const IMAGE_UNSEEN_NOTE: &str = "\n[The current model cannot view pictures, so this one is not attached. Use the text tools (read the page, find elements) instead.]";
 
 struct Planned {
     call_id: String,
@@ -205,6 +217,7 @@ impl Agent {
                 config,
                 live: Mutex::new(HashMap::new()),
                 prune_floor: Mutex::new(HashMap::new()),
+                images: Mutex::new(HashMap::new()),
                 subagent_counters: Mutex::new(HashMap::new()),
             }
         })
@@ -399,9 +412,12 @@ impl Agent {
         tools
     }
 
-    fn history(&self, run: &Run) -> d1v_core::Result<History> {
-        let events = self.services.store.events(&run.session_id, 0, 0)?;
-        let mut history = History::build(&events, &run.path);
+    /// The run's view of the session log. `log` carries the events read so far, so each
+    /// step only reads what was appended since the last one (the log is append-only).
+    fn history(&self, run: &Run, log: &mut Vec<Event>) -> d1v_core::Result<History> {
+        let after = log.last().map_or(0, |event| event.seq);
+        log.extend(self.services.store.events(&run.session_id, after, 0)?);
+        let mut history = History::build(log, &run.path);
         let floor = self
             .prune_floor
             .lock()
@@ -412,6 +428,42 @@ impl Agent {
             history.prune(floor);
         }
         Ok(history)
+    }
+
+    fn remember_image(&self, session_id: &str, call_id: &str, image: ImagePart) {
+        let mut images = self.images.lock().unwrap();
+        let recent = images.entry(session_id.to_string()).or_default();
+        recent.push_back((call_id.to_string(), image));
+        while recent.len() > RECENT_IMAGES {
+            recent.pop_front();
+        }
+    }
+
+    /// Puts the recent pictures back on their tool results, for a model that can see them.
+    fn attach_images(&self, session_id: &str, model: &str, messages: &mut [ChatMessage]) {
+        let images = self.images.lock().unwrap();
+        let Some(recent) = images.get(session_id).filter(|recent| !recent.is_empty()) else {
+            return;
+        };
+        let visible = catalog::supports_images(model);
+        for message in messages {
+            let ChatMessage::Tool {
+                call_id,
+                content,
+                image,
+            } = message
+            else {
+                continue;
+            };
+            let Some((_, picture)) = recent.iter().find(|(id, _)| id == call_id) else {
+                continue;
+            };
+            if visible {
+                *image = Some(picture.clone());
+            } else {
+                content.push_str(IMAGE_UNSEEN_NOTE);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------
@@ -431,6 +483,8 @@ impl Agent {
         // Provider-measured size of the last request plus reply, and the last seq it covers.
         let mut measured: Option<(u64, u64)> = None;
         let mut context_block: Option<String> = None;
+        // The session's events read so far; see `history`.
+        let mut log: Vec<Event> = Vec::new();
 
         loop {
             if run.cancel.is_cancelled() {
@@ -498,7 +552,7 @@ impl Agent {
                 all_tools.clone()
             };
 
-            let mut history = match self.history(&run) {
+            let mut history = match self.history(&run, &mut log) {
                 Ok(history) => history,
                 Err(error) => {
                     self.fail(
@@ -533,7 +587,7 @@ impl Agent {
                     .compact(&run, &model, &system, &request_tools, ceiling, false)
                     .await
                 {
-                    Ok(true) => match self.history(&run) {
+                    Ok(true) => match self.history(&run, &mut log) {
                         Ok(rebuilt) => history = rebuilt,
                         Err(error) => {
                             self.fail(
@@ -561,6 +615,7 @@ impl Agent {
             let response = loop {
                 let mut messages = system.clone();
                 messages.extend(history.messages());
+                self.attach_images(&run.session_id, &model.model, &mut messages);
                 if last_step {
                     messages.push(ChatMessage::User {
                         text: format!("{SYSTEM_PREFIX}\n{MAX_STEPS_PROMPT}"),
@@ -600,7 +655,7 @@ impl Agent {
                             .await
                         {
                             Ok(true) => {
-                                if let Ok(rebuilt) = self.history(&run)
+                                if let Ok(rebuilt) = self.history(&run, &mut log)
                                     && compaction::estimate_messages(&rebuilt.messages()) < before
                                 {
                                     history = rebuilt;
@@ -1035,9 +1090,17 @@ impl Agent {
                 match self.services.external.call(request).await {
                     Ok(reply) => {
                         let mut text = reply.output;
-                        if reply.image.is_some() {
-                            text.push_str(
-                                "\n[An image was returned; images are not shown to the model yet.]",
+                        if let Some(data) = reply.image {
+                            text.push_str(IMAGE_NOTE);
+                            self.remember_image(
+                                &ctx.session_id,
+                                &call.call_id,
+                                ImagePart {
+                                    media_type: reply
+                                        .image_mime
+                                        .unwrap_or_else(|| "image/png".to_string()),
+                                    data,
+                                },
                             );
                         }
                         if reply.ok {
@@ -1163,8 +1226,9 @@ impl Agent {
         ceiling: u64,
         force: bool,
     ) -> Result<bool, StepError> {
+        // Compaction is rare: it reads the log afresh rather than share the loop's copy.
         let mut history = self
-            .history(run)
+            .history(run, &mut Vec::new())
             .map_err(|error| StepError::Llm(LlmError::Transport(error.to_string())))?;
         let fixed = compaction::estimate_messages(system) + compaction::estimate_tools(tools);
 

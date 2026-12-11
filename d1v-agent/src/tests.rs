@@ -617,6 +617,73 @@ async fn external_tools_are_offered_and_called() {
     assert_eq!(results(&harness.events())[0].2, "external browser_open");
 }
 
+/// A picture from a client tool reaches a model that can see pictures, on the request after
+/// the call; a text-only model is told there was one instead.
+#[tokio::test]
+async fn a_tool_picture_is_attached_for_models_that_see_pictures() {
+    for (model, visible) in [("claude-sonnet-4-5", true), ("kimi-k2.6", false)] {
+        let external = vec![ToolDescriptor {
+            name: "chrome_screenshot".into(),
+            description: "takes a screenshot".into(),
+            parameters: json!({"type": "object"}),
+            read_only: true,
+        }];
+        let harness = Harness::with_window(
+            ScriptedLlm::new(vec![
+                calls(&[("c1", "chrome_screenshot", "{}")]),
+                text("seen"),
+            ]),
+            200_000,
+            8_000,
+            external,
+        );
+        harness
+            .services
+            .store
+            .update_session(
+                &harness.session.id,
+                d1v_core::SessionPatch {
+                    model: Some(model.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        *harness.external.image.lock().unwrap() = Some(("QUJD".into(), "image/jpeg".into()));
+        harness.send("look");
+        let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+        agent
+            .run_turn(&harness.session.id, CancellationToken::new())
+            .await;
+
+        let requests = harness.llm.requests();
+        let tool_result = requests[1]
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                ChatMessage::Tool { content, image, .. } => Some((content.clone(), image.clone())),
+                _ => None,
+            })
+            .expect("the second request carries the tool result");
+        if visible {
+            let image = tool_result.1.expect("picture attached");
+            assert_eq!(
+                (image.media_type.as_str(), image.data.as_str()),
+                ("image/jpeg", "QUJD")
+            );
+            assert!(!tool_result.0.contains("cannot view"));
+        } else {
+            assert!(tool_result.1.is_none());
+            assert!(tool_result.0.contains("cannot view pictures"));
+        }
+        // The log keeps the text only.
+        assert!(
+            results(&harness.events())[0]
+                .2
+                .contains("A picture came with this result")
+        );
+    }
+}
+
 #[tokio::test]
 async fn repair_closes_orphan_tool_calls() {
     let harness = Harness::new(ScriptedLlm::new(vec![]));
