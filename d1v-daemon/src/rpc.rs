@@ -1,0 +1,257 @@
+//! Client → daemon requests.
+
+use std::{path::Path, sync::Arc};
+
+use d1v_core::{CoreError, NewSession, Result, Services, SessionPatch, TaskFilter};
+use d1v_proto::{
+    ApprovalsRespondParams, Delivery, EventsListParams, EventsListResult, EventsSubscribeParams,
+    GrantsListResult, GrantsRevokeParams, HelloParams, HelloResult, MessageSource,
+    PROTOCOL_VERSION, ProvidersRegisterParams, SessionRef, SessionState, SessionsCreateParams,
+    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
+    SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
+    TasksTailParams, methods, notifications,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{approvals::Approvals, external::Externals, hub::Conn};
+
+/// What the request handlers need from the session runner.
+pub trait SessionControl: Send + Sync {
+    /// Starts a turn if the session is idle and has something in its inbox.
+    fn wake(&self, session_id: &str);
+    /// Stops the running turn. Returns false when none was running.
+    fn interrupt(&self, session_id: &str) -> bool;
+    /// Assistant text of the step in progress.
+    fn live_text(&self, session_id: &str) -> String;
+}
+
+const EVENTS_PAGE_LIMIT: u32 = 500;
+
+pub struct Rpc {
+    pub services: Services,
+    pub approvals: Arc<Approvals>,
+    pub externals: Arc<Externals>,
+    pub control: Arc<dyn SessionControl>,
+    /// Model used when a session does not name one.
+    pub default_model: String,
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> Result<T> {
+    let params = if params.is_null() { json!({}) } else { params };
+    serde_json::from_value(params).map_err(|error| CoreError::Invalid(error.to_string()))
+}
+
+fn reply(value: impl Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|error| CoreError::Other(error.to_string()))
+}
+
+impl Rpc {
+    pub async fn handle(&self, conn: &Arc<Conn>, method: &str, params: Value) -> Result<Value> {
+        if method == methods::HELLO {
+            let hello: HelloParams = parse(params)?;
+            if hello.protocol != PROTOCOL_VERSION {
+                return Err(CoreError::Conflict(format!(
+                    "protocol {} is not supported; this daemon speaks {PROTOCOL_VERSION}",
+                    hello.protocol
+                )));
+            }
+            conn.mark_hello(&hello.client);
+            return reply(HelloResult {
+                protocol: PROTOCOL_VERSION,
+                daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                pid: std::process::id(),
+            });
+        }
+        if !conn.said_hello() {
+            return Err(CoreError::Conflict("send hello first".into()));
+        }
+        let store = &self.services.store;
+        let tasks = &self.services.tasks;
+        match method {
+            methods::SESSIONS_LIST => {
+                let params: SessionsListParams = parse(params)?;
+                reply(SessionsListResult {
+                    sessions: store.sessions(params.include_archived)?,
+                })
+            }
+            methods::SESSIONS_CREATE => {
+                let params: SessionsCreateParams = parse(params)?;
+                let cwd = Path::new(&params.cwd);
+                if !cwd.is_absolute() || !cwd.is_dir() {
+                    return Err(CoreError::Invalid(format!(
+                        "{} is not a directory",
+                        params.cwd
+                    )));
+                }
+                let title = params
+                    .title
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        cwd.file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| params.cwd.clone())
+                    });
+                let session = store.create_session(NewSession {
+                    title,
+                    cwd: params.cwd,
+                    parent_id: None,
+                    preset: params.preset,
+                    engine: params.engine,
+                    provider: params.provider,
+                    model: params.model.unwrap_or_else(|| self.default_model.clone()),
+                })?;
+                self.services.sink.session_changed(&session);
+                reply(session)
+            }
+            methods::SESSIONS_GET => {
+                let params: SessionRef = parse(params)?;
+                reply(SessionsGetResult {
+                    session: store.session(&params.session_id)?,
+                    live_text: self.control.live_text(&params.session_id),
+                })
+            }
+            methods::SESSIONS_SEND => {
+                let params: SessionsSendParams = parse(params)?;
+                let session = store.session(&params.session_id)?;
+                if session.state == SessionState::Archived {
+                    return Err(CoreError::Conflict("the session is archived".into()));
+                }
+                if params.text.trim().is_empty() {
+                    return Err(CoreError::Invalid("the message is empty".into()));
+                }
+                let delivery = match session.state {
+                    SessionState::Running | SessionState::Waiting => params.delivery,
+                    _ => Delivery::Queue,
+                };
+                store.push_inbox(&params.session_id, source_of(conn), &params.text, delivery)?;
+                self.control.wake(&params.session_id);
+                reply(json!({}))
+            }
+            methods::SESSIONS_INTERRUPT => {
+                let params: SessionRef = parse(params)?;
+                self.approvals.cancel_session(&params.session_id);
+                reply(json!({ "interrupted": self.control.interrupt(&params.session_id) }))
+            }
+            methods::SESSIONS_ARCHIVE => {
+                let params: SessionRef = parse(params)?;
+                self.approvals.cancel_session(&params.session_id);
+                self.control.interrupt(&params.session_id);
+                tasks.stop_session(&params.session_id).await?;
+                store.release_leases(&params.session_id)?;
+                let patch = SessionPatch {
+                    state: Some(SessionState::Archived),
+                    ..SessionPatch::default()
+                };
+                let session = store.update_session(&params.session_id, patch)?;
+                self.services.sink.session_changed(&session);
+                reply(session)
+            }
+            methods::SESSIONS_UPDATE => {
+                let params: SessionsUpdateParams = parse(params)?;
+                let patch = SessionPatch {
+                    title: params.title,
+                    preset: params.preset,
+                    provider: params
+                        .provider
+                        .map(|name| (!name.is_empty()).then_some(name)),
+                    model: params.model,
+                    ..SessionPatch::default()
+                };
+                let session = store.update_session(&params.session_id, patch)?;
+                self.services.sink.session_changed(&session);
+                reply(session)
+            }
+            methods::EVENTS_SUBSCRIBE => {
+                let params: EventsSubscribeParams = parse(params)?;
+                // Subscribe before replaying: an event appended in between arrives twice
+                // and the client drops the duplicate by sequence number.
+                conn.subscribe(params.session_id.as_deref());
+                if let Some(session_id) = &params.session_id {
+                    store.session(session_id)?;
+                    for event in store.events(session_id, params.after_seq, 0)? {
+                        conn.notify(notifications::EVENT, &event);
+                    }
+                }
+                reply(json!({}))
+            }
+            methods::EVENTS_LIST => {
+                let params: EventsListParams = parse(params)?;
+                let limit = match params.limit {
+                    0 => EVENTS_PAGE_LIMIT,
+                    limit => limit.min(EVENTS_PAGE_LIMIT),
+                };
+                let mut events = store.events(&params.session_id, params.after_seq, limit + 1)?;
+                let has_more = events.len() as u32 > limit;
+                events.truncate(limit as usize);
+                reply(EventsListResult { events, has_more })
+            }
+            methods::APPROVALS_RESPOND => {
+                let params: ApprovalsRespondParams = parse(params)?;
+                self.approvals.respond(
+                    &params.session_id,
+                    &params.approval_id,
+                    params.decision,
+                    source_of(conn),
+                )?;
+                reply(json!({}))
+            }
+            methods::TASKS_LIST => {
+                let params: TasksListParams = parse(params)?;
+                let filter = TaskFilter {
+                    session_id: params.session_id,
+                    turn_id: None,
+                    kind: params.kind,
+                    state: params.state,
+                    include_finished: params.include_finished,
+                };
+                reply(TasksListResult {
+                    tasks: tasks.list(&filter)?,
+                })
+            }
+            methods::TASKS_GET => reply(tasks.get(&parse::<TaskRef>(params)?.task_id)?),
+            methods::TASKS_STOP => reply(tasks.stop(&parse::<TaskRef>(params)?.task_id).await?),
+            methods::TASKS_STOP_SESSION => {
+                let params: SessionRef = parse(params)?;
+                reply(TasksListResult {
+                    tasks: tasks.stop_session(&params.session_id).await?,
+                })
+            }
+            methods::TASKS_RESTART => {
+                reply(tasks.restart(&parse::<TaskRef>(params)?.task_id).await?)
+            }
+            methods::TASKS_TAIL => {
+                let params: TasksTailParams = parse(params)?;
+                reply(tasks.tail(&params.task_id, params.offset, params.max_bytes)?)
+            }
+            methods::TASKS_PIN => {
+                let params: TasksPinParams = parse(params)?;
+                reply(tasks.set_pinned(&params.task_id, params.pinned).await?)
+            }
+            methods::GRANTS_LIST => reply(GrantsListResult {
+                grants: store.grants()?,
+            }),
+            methods::GRANTS_REVOKE => {
+                store.revoke_grant(&parse::<GrantsRevokeParams>(params)?.grant_id)?;
+                reply(json!({}))
+            }
+            methods::PROVIDERS_REGISTER => {
+                let params: ProvidersRegisterParams = parse(params)?;
+                self.externals
+                    .register(conn.id, params.provider, params.tools);
+                reply(json!({}))
+            }
+            other => Err(CoreError::NotFound(format!("method {other}"))),
+        }
+    }
+}
+
+/// The relay speaks for the same user on another device; everything else on the
+/// socket is the user at this Mac.
+fn source_of(conn: &Conn) -> MessageSource {
+    if conn.client() == "relay" {
+        MessageSource::RemoteUser
+    } else {
+        MessageSource::User
+    }
+}

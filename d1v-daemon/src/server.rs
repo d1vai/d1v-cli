@@ -1,0 +1,142 @@
+//! The Unix socket: one task reading and one writing per connection.
+
+use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+
+use d1v_core::{CancellationToken, CoreError};
+use d1v_proto::{ErrorCode, Frame, JsonRpc, Response, RpcError};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::{UnixListener, UnixStream},
+};
+
+use crate::{hub::Hub, rpc::Rpc};
+
+/// Binds the socket with mode 0600, replacing a stale file from a previous run.
+pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+    }
+    if path.exists() {
+        std::fs::remove_file(path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+pub async fn serve(listener: UnixListener, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
+    loop {
+        let stream = tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "accept failed");
+                    continue;
+                }
+            },
+            _ = stop.cancelled() => return,
+        };
+        if !same_user(&stream) {
+            tracing::warn!("refused a connection from another user");
+            continue;
+        }
+        tokio::spawn(connection(stream, hub.clone(), rpc.clone(), stop.clone()));
+    }
+}
+
+/// The socket is 0600 already; this also covers a root process connecting.
+fn same_user(stream: &UnixStream) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    stream
+        .peer_cred()
+        .map(|cred| cred.uid() == me)
+        .unwrap_or(false)
+}
+
+async fn connection(stream: UnixStream, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
+    let (read, mut write) = stream.into_split();
+    let (conn, mut outgoing) = hub.open();
+    let closed = conn.closed.clone();
+
+    let writer = tokio::spawn({
+        let closed = closed.clone();
+        async move {
+            loop {
+                let line = tokio::select! {
+                    line = outgoing.recv() => line,
+                    _ = closed.cancelled() => None,
+                };
+                let Some(mut line) = line else { break };
+                line.push('\n');
+                if write.write_all(line.as_bytes()).await.is_err() {
+                    closed.cancel();
+                    break;
+                }
+            }
+            let _ = write.shutdown().await;
+        }
+    });
+
+    let mut lines = BufReader::new(read).lines();
+    loop {
+        let line = tokio::select! {
+            line = lines.next_line() => line,
+            _ = closed.cancelled() => break,
+            _ = stop.cancelled() => break,
+        };
+        let Ok(Some(line)) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Frame>(&line) {
+            Ok(Frame::Request(request)) => {
+                let (conn, rpc) = (conn.clone(), rpc.clone());
+                tokio::spawn(async move {
+                    let outcome = rpc.handle(&conn, &request.method, request.params).await;
+                    let (result, error) = match outcome {
+                        Ok(value) => (Some(value), None),
+                        Err(error) => (None, Some(to_rpc_error(&request.method, &error))),
+                    };
+                    conn.send_frame(&Frame::Response(Response {
+                        jsonrpc: JsonRpc,
+                        id: request.id,
+                        result,
+                        error,
+                    }));
+                });
+            }
+            Ok(Frame::Response(response)) => {
+                let outcome = match (response.result, response.error) {
+                    (_, Some(error)) => Err(error),
+                    (result, None) => Ok(result.unwrap_or_default()),
+                };
+                conn.resolve(response.id, outcome);
+            }
+            Ok(Frame::Notification(_)) => {}
+            Err(error) => {
+                tracing::debug!(%error, "unreadable frame");
+            }
+        }
+    }
+
+    rpc.externals.drop_connection(conn.id);
+    hub.close(conn.id);
+    let _ = writer.await;
+}
+
+fn to_rpc_error(method: &str, error: &CoreError) -> RpcError {
+    let mut rpc_error = RpcError::from(error);
+    if let CoreError::NotFound(what) = error
+        && what == &format!("method {method}")
+    {
+        rpc_error.code = ErrorCode::MethodNotFound;
+    }
+    if let CoreError::Conflict(what) = error
+        && (what.starts_with("protocol ") || what == "send hello first")
+    {
+        rpc_error.code = ErrorCode::VersionMismatch;
+    }
+    rpc_error
+}

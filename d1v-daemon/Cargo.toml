@@ -3,12 +3,29 @@ name = "d1v-daemon"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+description = "The d1v local daemon: runs coding-agent sessions behind a Unix socket."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
+
+[[bin]]
+name = "d1vd"
+path = "src/main.rs"
 
 [dependencies]
 d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+d1v-store = { version = "0.1.0", path = "../d1v-store" }
+d1v-tasks = { version = "0.1.0", path = "../d1v-tasks" }
+d1v-tools = { version = "0.1.0", path = "../d1v-tools" }
+d1v-agent = { version = "0.1.0", path = "../d1v-agent" }
+anyhow = "1.0"
+async-trait = "0.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

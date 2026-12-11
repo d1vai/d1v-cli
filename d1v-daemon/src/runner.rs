@@ -1,0 +1,189 @@
+//! Decides when a session runs a turn: one turn at a time per session, started by a
+//! message from the user or by a note in the inbox.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
+
+use async_trait::async_trait;
+use d1v_core::{CancellationToken, EventSink, SessionPatch, SessionWaker, Store};
+use d1v_proto::{EventBody, SessionState, TurnOutcome};
+
+use crate::rpc::SessionControl;
+
+/// Turns in a row that nobody at a keyboard asked for before a session is paused.
+pub const MAX_UNATTENDED_TURNS: u32 = 8;
+
+/// The part of the agent the runner needs. `d1v_agent::Agent` is the real one.
+#[async_trait]
+pub trait TurnEngine: Send + Sync {
+    async fn run_turn(&self, session_id: &str, cancel: CancellationToken) -> TurnOutcome;
+    fn live_text(&self, session_id: &str) -> String;
+}
+
+#[derive(Default)]
+struct SessionSlot {
+    running: Option<CancellationToken>,
+    unattended: u32,
+}
+
+pub struct Runner {
+    store: Arc<dyn Store>,
+    sink: Arc<dyn EventSink>,
+    engine: Arc<dyn TurnEngine>,
+    slots: Mutex<HashMap<String, SessionSlot>>,
+    me: Weak<Runner>,
+}
+
+impl Runner {
+    pub fn new(
+        store: Arc<dyn Store>,
+        sink: Arc<dyn EventSink>,
+        engine: Arc<dyn TurnEngine>,
+    ) -> Arc<Self> {
+        Arc::new_cyclic(|me| Self {
+            store,
+            sink,
+            engine,
+            slots: Mutex::default(),
+            me: me.clone(),
+        })
+    }
+
+    /// Starts a turn unless one is running. `by_user` is true when a person sent the
+    /// message; notes from tasks and other sessions pass false.
+    fn start(&self, session_id: &str, by_user: bool) {
+        let Ok(session) = self.store.session(session_id) else {
+            return;
+        };
+        match session.state {
+            SessionState::Archived => return,
+            // Only the user resumes a session the daemon died under.
+            SessionState::Interrupted if !by_user => return,
+            _ => {}
+        }
+        let cancel = {
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots.entry(session_id.to_string()).or_default();
+            if by_user {
+                slot.unattended = 0;
+            }
+            if slot.running.is_some() {
+                return;
+            }
+            if !by_user {
+                if slot.unattended >= MAX_UNATTENDED_TURNS {
+                    return;
+                }
+                slot.unattended += 1;
+                if slot.unattended == MAX_UNATTENDED_TURNS {
+                    drop(slots);
+                    self.pause(session_id);
+                    return;
+                }
+            }
+            let cancel = CancellationToken::new();
+            slot.running = Some(cancel.clone());
+            cancel
+        };
+        let Some(me) = self.me.upgrade() else { return };
+        let session_id = session_id.to_string();
+        tokio::spawn(async move {
+            me.engine.run_turn(&session_id, cancel).await;
+            if let Some(slot) = me.slots.lock().unwrap().get_mut(&session_id) {
+                slot.running = None;
+            }
+            // Messages queued during the turn start the next one.
+            let pending = me.store.sessions_with_inbox().unwrap_or_default();
+            if pending.contains(&session_id) {
+                me.start(&session_id, false);
+            }
+        });
+    }
+
+    fn pause(&self, session_id: &str) {
+        let message = format!(
+            "Paused after {MAX_UNATTENDED_TURNS} turns in a row without a message from you. \
+             Send a message to continue."
+        );
+        if let Ok(event) = self.store.append_event(
+            session_id,
+            &["main".to_string()],
+            EventBody::Error { message },
+        ) {
+            self.sink.event(&event);
+        }
+    }
+
+    /// At startup: sessions with something in their inbox that were idle continue.
+    pub fn resume_pending(&self) {
+        for session_id in self.store.sessions_with_inbox().unwrap_or_default() {
+            self.start(&session_id, false);
+        }
+    }
+
+    /// Stops every running turn, for shutdown.
+    pub fn interrupt_all(&self) {
+        for slot in self.slots.lock().unwrap().values() {
+            if let Some(cancel) = &slot.running {
+                cancel.cancel();
+            }
+        }
+    }
+
+    pub fn is_running(&self, session_id: &str) -> bool {
+        self.slots
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|slot| slot.running.is_some())
+    }
+}
+
+impl SessionControl for Runner {
+    fn wake(&self, session_id: &str) {
+        self.start(session_id, true);
+    }
+
+    fn interrupt(&self, session_id: &str) -> bool {
+        let slots = self.slots.lock().unwrap();
+        match slots.get(session_id).and_then(|slot| slot.running.as_ref()) {
+            Some(cancel) => {
+                cancel.cancel();
+                true
+            }
+            None => {
+                drop(slots);
+                // A session left `Interrupted` or `Waiting` with no turn goes back to idle.
+                if let Ok(session) = self.store.session(session_id)
+                    && matches!(session.state, SessionState::Waiting | SessionState::Running)
+                {
+                    let patch = SessionPatch {
+                        state: Some(SessionState::Idle),
+                        ..SessionPatch::default()
+                    };
+                    if let Ok(session) = self.store.update_session(session_id, patch) {
+                        self.sink.session_changed(&session);
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn live_text(&self, session_id: &str) -> String {
+        self.engine.live_text(session_id)
+    }
+}
+
+/// Wakes from tasks and other sessions: never from a person.
+pub struct SystemWaker(pub Weak<Runner>);
+
+impl SessionWaker for SystemWaker {
+    fn wake(&self, session_id: &str) {
+        if let Some(runner) = self.0.upgrade() {
+            runner.start(session_id, false);
+        }
+    }
+}
