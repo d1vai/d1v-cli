@@ -3,12 +3,18 @@ name = "d1v-store"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+description = "SQLite implementation of the d1v local daemon's durable state."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
 [dependencies]
 d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+parking_lot = "0.12"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = "1.0"
+serde_json = "1.0"
+sha2 = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
