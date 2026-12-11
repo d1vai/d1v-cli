@@ -10,11 +10,35 @@
 - Todo:
   - [x] Protocol (`d1v-proto`) and interfaces (`d1v-core`).
     - Evidence: `cargo build --workspace` passes.
-  - [ ] `d1v-store`: SQLite implementation of `Store`.
-  - [ ] `d1v-tasks`: process-group supervisor, wake notes, reclaim after restart.
-  - [ ] `d1v-tools`: read/write/edit/patch/glob/grep/shell/todo, permissions, sandbox.
-  - [ ] `d1v-agent`: OpenAI-compatible client, turn loop, compaction, subagents.
-  - [ ] `d1v-daemon`: socket server, hub, approvals, session runner, `d1v daemon`.
+  - [x] `d1v-store`: SQLite implementation of `Store`.
+    - Evidence: `cargo test -p d1v-store` (20 passed), including the query-plan
+      test that rejects full scans and the version-1 upgrade test. One writer
+      plus a read-only pool; `benches/store.rs` measured 8 readers at 5,352
+      event pages/s (720 before the split) and writer p99 1.12 ms under mixed
+      load (11.9 ms before).
+  - [x] `d1v-tasks`: process-group supervisor, wake notes, reclaim after restart.
+    - Evidence: `cargo test -p d1v-tasks` (41 passed). Resource sampling reads
+      `libproc` directly: 12 µs per process group against 62.9 ms for the
+      former `ps` + `lsof` (`benches/sampler.rs`).
+  - [x] `d1v-tools`: read/write/edit/patch/glob/grep/shell/todo, permissions, sandbox.
+    - Evidence: `cargo test -p d1v-tools` (73 passed).
+  - [x] `d1v-agent`: OpenAI-compatible client, turn loop, compaction, subagents.
+    - Evidence: `cargo test -p d1v-agent` (46 passed).
+  - [x] `d1v-daemon`: socket server, hub, approvals, session runner, `d1v daemon`.
+    - Evidence: `cargo test -p d1v-daemon` (2 unit + 5 end-to-end over the real
+      socket with a scripted model: approval before a command, rejection,
+      fail-closed with no client listening, a background task waking its
+      session, refusal before `hello`). `d1v daemon run|status|tasks` checked by
+      hand against a running daemon, text and `--format json`.
+  - [x] The Mac app's client drives a real `d1vd`.
+    - Evidence: `LocalDaemonIntegrationTests` in `d1vai_app/apple` passes with
+      `TEST_RUNNER_D1VD_BIN` set (create, send, approve, tool result, task
+      tagged with its session, tail, rename, archive).
+  - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
+    run yet.
+  - [ ] Not built yet: session bus tools, worktrees, undo over RPC, MCP client,
+    Codex / Claude Code engines, Chrome bridge, simulator tools, Responses and
+    Anthropic protocols, keychain storage for provider keys.
 
 ---
 
