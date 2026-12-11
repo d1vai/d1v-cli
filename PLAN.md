@@ -135,10 +135,24 @@
       two mentions renders its thumbnail and chips; the side session stays out of the
       sidebar and the Side Chat tab appears; typing `/` opens the menu. A rendered
       snapshot confirmed the menu sits above the field after `a8126f8`.
-    - Not yet: accepting menu rows, paste and drop, Quick Look and the Side Chat pane
-      have not been operated by hand in the running app; the New Session page does not
-      have the new menus; no real provider has received a user picture; attachment
-      folders are not removed when a session is archived.
+    - Driven through the real views (d1vai_app `88003b1`..`bf90bcf`): real key events
+      (Return, Tab, Esc, Shift+Tab, arrows, Backspace) into the NSTextView for the `/` and
+      `@` menus, mention chips, the attachment strip and its limits, drop targets, Side
+      Chat (ask, follow-up, two tabs, close), drafts, history and `/subtask`; 33 snapshots
+      looked at. The New Session page has the same composer (`2394f23`): `@` over the
+      chosen folder, custom commands, `/model` `/effort` `/mode`, attachments, all sent in
+      the first `sessions.send`. Claude-style cards (`a893776`): long pastes (over 1,000
+      characters or 20 lines) become an editable "PASTED" card, image and file cards, a
+      round delete button, an accepted `/command` shown as one blue token, accent-filled
+      menu selection. Stale `session.changed` echoes no longer undo a newer local model or
+      effort change (`bf90bcf`). Evidence: two full `xcodebuild test` runs on `bf90bcf`,
+      513 tests, 19 skipped, 0 failed each. By hand in the running app: `/` filtering,
+      `/btw` with a follow-up in the Side Chat pane, `@` file mention sent with its
+      resolved path, `/mode`, a custom `/review src/`, `/fork`.
+    - Not yet: hover (the delete button and menu rows) and a real paste or drag session
+      were only exercised in tests, not by hand; no real provider has received a user
+      picture; attachment folders are not removed when a session is archived; changing a
+      field A → B → A quickly can still show B briefly.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
