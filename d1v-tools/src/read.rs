@@ -174,9 +174,11 @@ struct Page {
 
 fn read_lines(path: &Path, offset: usize, limit: usize) -> Result<Page, ReadError> {
     let file = fs::File::open(path).map_err(ReadError::Io)?;
-    let mut reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(SCAN_BUFFER, file);
     let mut buffer = Vec::new();
-    let mut number = 0;
+    // Lines before the page are only counted, not copied.
+    let (skipped, partial) = pass_lines(&mut reader, offset - 1)?;
+    let mut number = skipped + usize::from(partial);
     let mut lines = Vec::new();
     let mut bytes = 0;
     let mut next = None;
@@ -192,15 +194,9 @@ fn read_lines(path: &Path, offset: usize, limit: usize) -> Result<Page, ReadErro
             return Err(ReadError::Binary);
         }
         number += 1;
-        if number < offset {
-            continue;
-        }
-        if next.is_some() {
-            continue; // counting the rest for the total
-        }
         if lines.len() >= limit {
             next = Some(number);
-            continue;
+            break;
         }
         let mut text = String::from_utf8_lossy(&buffer).into_owned();
         if text.ends_with('\n') {
@@ -219,16 +215,55 @@ fn read_lines(path: &Path, offset: usize, limit: usize) -> Result<Page, ReadErro
         let rendered = format!("{number}: {text}");
         if bytes + rendered.len() + 1 > MAX_READ_BYTES && !lines.is_empty() {
             next = Some(number);
-            continue;
+            break;
         }
         bytes += rendered.len() + 1;
         lines.push((number, rendered));
+    }
+    if next.is_some() {
+        // The rest of the file is only counted, for the total.
+        let (rest, partial) = pass_lines(&mut reader, usize::MAX)?;
+        number += rest + usize::from(partial);
     }
     Ok(Page {
         lines,
         next,
         total: Some(number),
     })
+}
+
+/// Read buffer for `read`: large enough that counting the lines of a big file takes few
+/// system calls.
+const SCAN_BUFFER: usize = 64 * 1024;
+
+/// Moves `reader` past up to `count` whole lines without copying them. Returns how many
+/// line feeds it passed and whether it then met the end of the file in the middle of a
+/// line (a last line with no line feed). A NUL byte makes the file binary, as it does for
+/// the lines that are shown.
+fn pass_lines(reader: &mut impl BufRead, count: usize) -> Result<(usize, bool), ReadError> {
+    let mut passed = 0;
+    let mut mid_line = false;
+    while passed < count {
+        let chunk = reader.fill_buf().map_err(ReadError::Io)?;
+        if chunk.is_empty() {
+            return Ok((passed, mid_line));
+        }
+        let mut used = chunk.len();
+        for (found, at) in memchr::memchr_iter(b'\n', chunk).enumerate() {
+            if passed + found + 1 == count {
+                used = at + 1;
+                break;
+            }
+        }
+        let taken = &chunk[..used];
+        if memchr::memchr(0, taken).is_some() {
+            return Err(ReadError::Binary);
+        }
+        passed += memchr::memchr_iter(b'\n', taken).count();
+        mid_line = taken.last() != Some(&b'\n');
+        reader.consume(used);
+    }
+    Ok((passed, false))
 }
 
 fn render(shown: &str, offset: usize, limit: usize, path: &Path, page: Page) -> String {

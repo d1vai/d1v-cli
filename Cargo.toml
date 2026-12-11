@@ -2,3 +2,10 @@
 resolver = "3"
 members = ["d1v-api", "d1v-cli", "d1v-proto", "d1v-core", "d1v-store", "d1v-tasks", "d1v-tools", "d1v-agent", "d1v-daemon", "d1v-chrome"]
 default-members = ["d1v-cli"]
+
+# Release builds trade build time for a smaller, faster daemon. Panics keep unwinding:
+# tokio turns a panic in one task into an error for that task instead of ending every
+# session the daemon serves.
+[profile.release]
+lto = "thin"
+codegen-units = 1

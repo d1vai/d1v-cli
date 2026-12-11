@@ -44,6 +44,45 @@ async fn read_numbers_lines_and_pages() {
 }
 
 #[tokio::test]
+async fn read_counts_lines_it_does_not_show() {
+    let h = Harness::new(Ask);
+    // Lines far longer than the read buffer, and a last line with no line feed.
+    let long = "y".repeat(100_000);
+    let text = format!("{long}\n{long}\n{long}\nlast");
+    let path = h.write("long.txt", &text);
+    let out = h
+        .call("read", json!({"path": "long.txt", "offset": 4, "limit": 1}))
+        .await;
+    assert_eq!(
+        out.output,
+        format!("Read file {}, lines 4-4\n4: last", shown(&path))
+    );
+    let past = h
+        .call("read", json!({"path": "long.txt", "offset": 9, "limit": 1}))
+        .await;
+    assert!(
+        past.output
+            .contains("offset 9 is past the end; the file has 4 lines"),
+        "{}",
+        past.output
+    );
+
+    // A NUL byte after the page still makes the file binary.
+    let tail_nul: String = (1..=3000).map(|n| format!("{n}\n")).collect::<String>() + "\0";
+    let binary = h.write("tail.bin", &tail_nul);
+    let out = h.call("read", json!({"path": "tail.bin"})).await;
+    assert_eq!(out.status, ToolStatus::Error);
+    assert_eq!(
+        out.output,
+        format!("Cannot read binary file: {}", shown(&binary))
+    );
+    let out = h
+        .call("read", json!({"path": "tail.bin", "offset": 2990}))
+        .await;
+    assert_eq!(out.status, ToolStatus::Error);
+}
+
+#[tokio::test]
 async fn read_caps_lines_bytes_and_long_lines() {
     let h = Harness::new(Ask);
     let many: String = (1..=2500).map(|n| format!("{n}\n")).collect();
