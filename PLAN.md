@@ -122,7 +122,23 @@
       `a_linked_subtask_is_told_to_report_and_its_parent_hears_when_it_ends`,
       `files_search_commands_and_compact_round_trip`. The e2e suite (23 tests) ran 13
       times in a row without a failure.
-    - Not yet: the app side (`d1vai_app`), and a real provider receiving a user picture.
+    - Side sessions stay read-only: `sessions.update` refuses another preset for them
+      (`1ac8fa3`, asserted in `a_side_question_answers_without_touching_or_waking_the_parent`).
+    - App side (d1vai_app `a4aad67`, `a8126f8`): native NSTextView composer (IME-safe
+      Return, prompt history, per-session drafts), `/` menu (16 built-ins plus custom
+      commands), `@` menu (sessions, then `files.search`), attachments (+ menu, paste,
+      drag and drop, off-main ImageIO downscale, Quick Look), Side Chat pane for `/btw`.
+      Evidence: `xcodebuild test` with the Direct flags ran 482 tests, 18 skipped,
+      0 failed, including 25 new unit tests in `D1VTests/ComposerTests.swift` and the
+      real-daemon `LocalDaemonComposerTests.testComposerCallsAgainstARealDaemon`. Seen in
+      the running app against a fresh `d1vd`: a message sent with a picture, a file and
+      two mentions renders its thumbnail and chips; the side session stays out of the
+      sidebar and the Side Chat tab appears; typing `/` opens the menu. A rendered
+      snapshot confirmed the menu sits above the field after `a8126f8`.
+    - Not yet: accepting menu rows, paste and drop, Quick Look and the Side Chat pane
+      have not been operated by hand in the running app; the New Session page does not
+      have the new menus; no real provider has received a user picture; attachment
+      folders are not removed when a session is archived.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
