@@ -284,6 +284,7 @@ impl Titles {
             messages: title::title_messages(user_text, assistant),
             tools: Vec::new(),
             max_output_tokens: MAX_OUTPUT_TOKENS.min(model.max_output_tokens.max(1)),
+            tool_choice: Default::default(),
         };
         // Deltas are not shown anywhere; the receiver is dropped at once.
         let (deltas, _) = tokio::sync::mpsc::unbounded_channel();

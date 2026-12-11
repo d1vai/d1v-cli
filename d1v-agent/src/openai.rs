@@ -2,27 +2,25 @@
 //!
 //! Delta assembly, finish-reason mapping and error classification follow
 //! `docs/local-daemon/agent-loop-spec.md` sections 5.5 and 6. The client sends exactly
-//! one request per call; retries belong to the turn loop.
+//! one request per call; retries belong to the turn loop. SSE framing, the request
+//! driver and error classification are shared with the other protocols
+//! ([`crate::transport`]).
 
-use std::{collections::BTreeMap, sync::LazyLock, time::Duration};
+use std::{collections::BTreeMap, time::Duration};
 
 use async_trait::async_trait;
 use d1v_core::{
-    CancellationToken, ChatMessage, ChatRequest, ChatResponse, FinishReason, LlmClient, LlmError,
-    ToolCallRequest,
+    CancellationToken, ChatMessage, ChatRequest, ChatResponse, FinishReason, ImagePart, LlmClient,
+    LlmError, ToolCallRequest, ToolChoice,
 };
 use d1v_proto::{StreamChannel, Usage};
-use futures_util::StreamExt;
-use regex::{Regex, RegexSet};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
-/// DSH `DEFAULT_STREAM_IDLE_TIMEOUT_MS`.
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Longest error body kept in an [`LlmError`].
-const ERROR_BODY_MAX: usize = 4_000;
-/// Longest non-SSE body kept for parsing as plain JSON.
-const RAW_BODY_MAX: usize = 1 << 20;
+pub use crate::transport::{STREAM_IDLE_TIMEOUT, is_context_overflow};
+use crate::transport::{
+    SseEvent, SseFramer, StreamDecoder, classify_http, classify_stream_error, stream_request,
+};
 
 /// Which request field carries the output cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,11 +87,7 @@ impl OpenAiClient {
         api_key: impl Into<String>,
         options: OpenAiOptions,
     ) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_default();
-        Self::with_http(http, base_url, api_key, options)
+        Self::with_http(default_http(), base_url, api_key, options)
     }
 
     /// Same as [`OpenAiClient::new`] with a caller-built HTTP client.
@@ -120,6 +114,14 @@ impl OpenAiClient {
     }
 }
 
+/// The HTTP client every model client builds by default.
+pub(crate) fn default_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .build()
+        .unwrap_or_default()
+}
+
 #[async_trait]
 impl LlmClient for OpenAiClient {
     async fn chat(
@@ -140,67 +142,16 @@ impl LlmClient for OpenAiClient {
         for (name, value) in &self.options.headers {
             builder = builder.header(name.as_str(), value.as_str());
         }
-
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-            sent = builder.send() => sent.map_err(|error| LlmError::Transport(error_chain(&error)))?,
-        };
-
-        let status = response.status().as_u16();
-        if !response.status().is_success() {
-            let retry_after = retry_after_ms(response.headers());
-            let text = tokio::select! {
-                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                text = tokio::time::timeout(Duration::from_secs(30), response.text()) => {
-                    text.ok().and_then(Result::ok).unwrap_or_default()
-                }
-            };
-            return Err(classify_http(status, retry_after, &text));
-        }
-
-        let mut stream = response.bytes_stream();
-        let mut parser = StreamParser::default();
-        loop {
-            let next = tokio::select! {
-                _ = cancel.cancelled() => return Err(LlmError::Cancelled),
-                next = tokio::time::timeout(self.options.idle_timeout, stream.next()) => next,
-            };
-            match next {
-                Err(_) => {
-                    return Err(LlmError::Transport(format!(
-                        "no data from the provider for {} s",
-                        self.options.idle_timeout.as_secs()
-                    )));
-                }
-                Ok(None) => break,
-                Ok(Some(Err(error))) => return Err(LlmError::Transport(error_chain(&error))),
-                Ok(Some(Ok(bytes))) => {
-                    for delta in parser.feed(&bytes)? {
-                        let _ = deltas.send(delta);
-                    }
-                    if parser.is_done() {
-                        break;
-                    }
-                }
-            }
-        }
-        let (tail, response) = parser.finish();
-        for delta in tail {
-            let _ = deltas.send(delta);
-        }
-        response
+        stream_request(
+            builder,
+            StreamParser::default(),
+            &deltas,
+            &cancel,
+            self.options.idle_timeout,
+            classify_http,
+        )
+        .await
     }
-}
-
-fn error_chain(error: &dyn std::error::Error) -> String {
-    let mut text = error.to_string();
-    let mut source = error.source();
-    while let Some(inner) = source {
-        text.push_str(": ");
-        text.push_str(&inner.to_string());
-        source = inner.source();
-    }
-    text
 }
 
 // ---------------------------------------------------------------------------------------
@@ -211,11 +162,29 @@ pub(crate) fn build_body(
     options: &OpenAiOptions,
     completion_tokens_field: bool,
 ) -> Value {
-    let messages: Vec<Value> = request
-        .messages
-        .iter()
-        .map(|message| message_json(message, options.replay_reasoning))
-        .collect();
+    let mut messages: Vec<Value> = Vec::with_capacity(request.messages.len());
+    // Images returned by a run of tool messages. Chat Completions has no image part in
+    // tool messages, and nothing may come between an assistant's tool calls and their
+    // results, so the images follow the whole run as one user message.
+    let mut images: Vec<(&str, &ImagePart)> = Vec::new();
+    for message in &request.messages {
+        if !matches!(message, ChatMessage::Tool { .. }) && !images.is_empty() {
+            messages.push(images_message(&images));
+            images.clear();
+        }
+        if let ChatMessage::Tool {
+            call_id,
+            image: Some(image),
+            ..
+        } = message
+        {
+            images.push((call_id, image));
+        }
+        messages.push(message_json(message, options.replay_reasoning));
+    }
+    if !images.is_empty() {
+        messages.push(images_message(&images));
+    }
     let mut body = json!({
         "model": request.model,
         "messages": messages,
@@ -237,17 +206,12 @@ pub(crate) fn build_body(
             .tools
             .iter()
             .map(|tool| {
-                let parameters = if tool.parameters.is_object() {
-                    tool.parameters.clone()
-                } else {
-                    json!({ "type": "object", "properties": {} })
-                };
                 json!({
                     "type": "function",
                     "function": {
                         "name": tool.name,
                         "description": tool.description,
-                        "parameters": parameters,
+                        "parameters": tool_parameters(&tool.parameters),
                     }
                 })
             })
@@ -256,8 +220,49 @@ pub(crate) fn build_body(
         if options.parallel_tool_calls {
             body["parallel_tool_calls"] = json!(true);
         }
+        match &request.tool_choice {
+            ToolChoice::Auto => {}
+            ToolChoice::None => body["tool_choice"] = json!("none"),
+            ToolChoice::Required => body["tool_choice"] = json!("required"),
+            ToolChoice::Tool(name) => {
+                body["tool_choice"] = json!({"type": "function", "function": {"name": name}});
+            }
+        }
     }
     body
+}
+
+/// A tool's JSON schema, or an empty object schema when it has none.
+pub(crate) fn tool_parameters(parameters: &Value) -> Value {
+    if parameters.is_object() {
+        parameters.clone()
+    } else {
+        json!({ "type": "object", "properties": {} })
+    }
+}
+
+/// Arguments as replayed: the model's text, `{}` when it wrote nothing.
+pub(crate) fn replay_arguments(arguments: &str) -> &str {
+    if arguments.trim().is_empty() {
+        "{}"
+    } else {
+        arguments
+    }
+}
+
+fn images_message(images: &[(&str, &ImagePart)]) -> Value {
+    let mut content = Vec::with_capacity(images.len() * 2);
+    for (call_id, image) in images {
+        content.push(json!({
+            "type": "text",
+            "text": format!("Image returned by tool call {call_id}:"),
+        }));
+        content.push(json!({
+            "type": "image_url",
+            "image_url": { "url": image.data_url() },
+        }));
+    }
+    json!({ "role": "user", "content": content })
 }
 
 fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
@@ -279,15 +284,13 @@ fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
                 let calls: Vec<Value> = tool_calls
                     .iter()
                     .map(|call| {
-                        let arguments = if call.arguments.trim().is_empty() {
-                            "{}"
-                        } else {
-                            call.arguments.as_str()
-                        };
                         json!({
                             "id": call.id,
                             "type": "function",
-                            "function": { "name": call.name, "arguments": arguments },
+                            "function": {
+                                "name": call.name,
+                                "arguments": replay_arguments(&call.arguments),
+                            },
                         })
                     })
                     .collect();
@@ -298,7 +301,9 @@ fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
             }
             value
         }
-        ChatMessage::Tool { call_id, content } => json!({
+        ChatMessage::Tool {
+            call_id, content, ..
+        } => json!({
             "role": "tool",
             "tool_call_id": call_id,
             "content": content,
@@ -309,38 +314,22 @@ fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
 // ---------------------------------------------------------------------------------------
 // Stream parsing
 
-/// SSE framing plus delta assembly. Bytes may be split anywhere, including inside a
-/// UTF-8 sequence: lines are decoded only once complete.
+/// SSE framing plus Chat Completions delta assembly.
 #[derive(Default)]
 pub(crate) struct StreamParser {
-    buffer: Vec<u8>,
-    data: Option<String>,
+    framer: SseFramer,
     done: bool,
-    /// Every `data:` payload seen, to tell a plain JSON reply from an SSE stream.
-    events: usize,
-    /// The body as received while it does not look like SSE (bounded).
-    raw: Vec<u8>,
     assembler: Assembler,
 }
 
 impl StreamParser {
     pub(crate) fn feed(&mut self, bytes: &[u8]) -> Result<Vec<(StreamChannel, String)>, LlmError> {
-        if self.events == 0 && self.data.is_none() && self.raw.len() < RAW_BODY_MAX {
-            self.raw.extend_from_slice(bytes);
-        }
-        self.buffer.extend_from_slice(bytes);
         let mut out = Vec::new();
-        while let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
-            let mut line: Vec<u8> = self.buffer.drain(..=position).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            let line = String::from_utf8_lossy(&line).into_owned();
-            self.line(&line, &mut out)?;
+        for event in self.framer.feed(bytes) {
             if self.done {
                 break;
             }
+            self.dispatch(event, &mut out)?;
         }
         Ok(out)
     }
@@ -349,35 +338,12 @@ impl StreamParser {
         self.done
     }
 
-    fn line(&mut self, line: &str, out: &mut Vec<(StreamChannel, String)>) -> Result<(), LlmError> {
-        if line.is_empty() {
-            return self.dispatch(out);
-        }
-        if line.starts_with(':') {
-            return Ok(());
-        }
-        let (field, value) = match line.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (line, ""),
-        };
-        if field == "data" {
-            match &mut self.data {
-                Some(data) => {
-                    data.push('\n');
-                    data.push_str(value);
-                }
-                None => self.data = Some(value.to_string()),
-            }
-        }
-        Ok(())
-    }
-
-    fn dispatch(&mut self, out: &mut Vec<(StreamChannel, String)>) -> Result<(), LlmError> {
-        let Some(data) = self.data.take() else {
-            return Ok(());
-        };
-        self.events += 1;
-        let data = data.trim();
+    fn dispatch(
+        &mut self,
+        event: SseEvent,
+        out: &mut Vec<(StreamChannel, String)>,
+    ) -> Result<(), LlmError> {
+        let data = event.data.trim();
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
@@ -398,15 +364,11 @@ impl StreamParser {
     ) -> (Vec<(StreamChannel, String)>, Result<ChatResponse, LlmError>) {
         let mut out = Vec::new();
         if !self.done {
-            let rest = std::mem::take(&mut self.buffer);
-            let rest = String::from_utf8_lossy(&rest).into_owned();
-            let raw = String::from_utf8_lossy(&self.raw).into_owned();
-            if self.events == 0 && self.data.is_none() && raw.trim_start().starts_with('{') {
+            if let Some(raw) = self.framer.plain_body() {
                 // A plain JSON body: an error object, or a non-streamed completion.
-                return match serde_json::from_str::<Value>(raw.trim()) {
+                return match serde_json::from_str::<Value>(&raw) {
                     Ok(value) => {
                         let result = self.assembler.chunk(&value, &mut out);
-                        self.done = true;
                         match result {
                             Ok(()) => (out, self.assembler.finish(true)),
                             Err(error) => (out, Err(error)),
@@ -420,17 +382,33 @@ impl StreamParser {
                     ),
                 };
             }
-            if !rest.is_empty()
-                && let Err(error) = self.line(&rest, &mut out)
-            {
-                return (out, Err(error));
-            }
-            if let Err(error) = self.dispatch(&mut out) {
-                return (out, Err(error));
+            for event in self.framer.finish() {
+                if self.done {
+                    break;
+                }
+                if let Err(error) = self.dispatch(event, &mut out) {
+                    return (out, Err(error));
+                }
             }
         }
         let done = self.done;
         (out, self.assembler.finish(done))
+    }
+}
+
+impl StreamDecoder for StreamParser {
+    type Output = ChatResponse;
+
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<(StreamChannel, String)>, LlmError> {
+        StreamParser::feed(self, bytes)
+    }
+
+    fn is_done(&self) -> bool {
+        StreamParser::is_done(self)
+    }
+
+    fn finish(self) -> (Vec<(StreamChannel, String)>, Result<ChatResponse, LlmError>) {
+        StreamParser::finish(self)
     }
 }
 
@@ -640,212 +618,6 @@ fn parse_usage(usage: &Value) -> Usage {
         output_tokens: number(usage.get("completion_tokens")).unwrap_or(0),
         cached_tokens: cached,
     }
-}
-
-// ---------------------------------------------------------------------------------------
-// Error classification
-
-/// OC `isContextOverflowMessage` patterns (spec 5.5).
-static OVERFLOW: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(
-        [
-            r"prompt is too long",
-            r"input is too long for (?:the )?(?:requested|selected) model",
-            r"too large for the model'?s configured input limit",
-            r"input tokens exceeds? the model'?s? context limit",
-            r"exceeded this model context window limit",
-            r"exceeds the context window",
-            r"exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))",
-            r"input token count.*exceeds the maximum",
-            r"number of input tokens exceeds maximum length",
-            r"tokens in request more than max tokens allowed",
-            r"maximum prompt length is \d+",
-            r"reduce the length of the messages",
-            r"requested input length \d+ exceeds maximum input length",
-            r"maximum context length is \d+ tokens",
-            r"exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?",
-            r"input(?: \(\d+ tokens\))? is longer than the model'?s context length",
-            r"exceeds the limit of \d+",
-            r"exceeds the available context size",
-            r"greater than the context length",
-            r"`inputs` tokens \+ `max_new_tokens` must be <= \d+",
-            r"context window exceeds limit",
-            r"context window exceeded",
-            r"exceeded model token limit",
-            r"context[_ ]length[_ ]exceeded",
-            r"context length is only \d+ tokens",
-            r"input length.*exceeds.*context length",
-            r"prompt (?:too long|exceeds max length|超长)",
-            r"too large for model with \d+ maximum context length",
-            r"prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?",
-            r"model_context_window_exceeded",
-            r"range of input length should be",
-            r"too many tokens",
-            r"token limit exceeded",
-        ]
-        .map(|pattern| format!("(?i){pattern}")),
-    )
-    .expect("overflow patterns compile")
-});
-
-/// Phrases that look like an overflow but are not (spec 5.5, bug 9).
-static NOT_OVERFLOW: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(
-        [
-            r"^(throttling error|service unavailable):",
-            r"rate limit",
-            r"too many requests",
-            r"\brequest size exceeds the limit of\b",
-            r"\brequest bodies must be at most\b",
-            r"max[_ ]tokens must be less than",
-            r"too many tokens(?: per day)?, please wait",
-        ]
-        .map(|pattern| format!("(?i){pattern}")),
-    )
-    .expect("exclusion patterns compile")
-});
-
-/// Request-body size caps, checked before overflow (bug 10).
-static PAYLOAD_TOO_LARGE: LazyLock<RegexSet> = LazyLock::new(|| {
-    RegexSet::new(
-        [
-            r"request entity too large",
-            r"payload too large",
-            r"request too large",
-            r"\brequest body(?: is)? too large\b",
-            r"request_too_large",
-        ]
-        .map(|pattern| format!("(?i){pattern}")),
-    )
-    .expect("payload patterns compile")
-});
-
-static QUOTA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)insufficient[_ ]quota|exceeded your current quota|quota (?:exceeded|exhausted)|billing|insufficient (?:balance|credit)")
-        .expect("quota pattern compiles")
-});
-
-static OVERFLOW_CODES: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"context_length_exceeded|model_context_window_exceeded")
-        .expect("code pattern compiles")
-});
-
-/// True when `text` reads as a context-window overflow.
-pub fn is_context_overflow(text: &str) -> bool {
-    let text = text.trim();
-    !NOT_OVERFLOW.is_match(text) && (OVERFLOW.is_match(text) || OVERFLOW_CODES.is_match(text))
-}
-
-fn excerpt(text: &str) -> String {
-    let text = text.trim();
-    if text.len() <= ERROR_BODY_MAX {
-        return text.to_string();
-    }
-    let mut end = ERROR_BODY_MAX;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
-/// `error.message` of a JSON error body, else the body itself.
-fn error_message(body: &str) -> String {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            let error = value.get("error")?;
-            error
-                .get("message")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .or_else(|| error.as_str().map(str::to_string))
-        })
-        .unwrap_or_else(|| excerpt(body))
-}
-
-pub(crate) fn classify_http(status: u16, retry_after_ms: Option<u64>, body: &str) -> LlmError {
-    match status {
-        401 | 403 => LlmError::Auth(excerpt(&error_message(body))),
-        429 if QUOTA.is_match(body) => LlmError::Http {
-            status,
-            body: excerpt(body),
-        },
-        429 => LlmError::RateLimited { retry_after_ms },
-        408 => LlmError::Transport(format!("request timed out (408): {}", excerpt(body))),
-        400..=499 => {
-            if body.trim().is_empty() && matches!(status, 400 | 413) {
-                LlmError::ContextOverflow(format!("{status} (no body)"))
-            } else if PAYLOAD_TOO_LARGE.is_match(body) {
-                LlmError::Http {
-                    status,
-                    body: excerpt(body),
-                }
-            } else if is_context_overflow(body) {
-                LlmError::ContextOverflow(excerpt(&error_message(body)))
-            } else {
-                LlmError::Http {
-                    status,
-                    body: excerpt(body),
-                }
-            }
-        }
-        _ => LlmError::Http {
-            status,
-            body: excerpt(body),
-        },
-    }
-}
-
-/// An `{"error": ...}` object inside an otherwise successful stream.
-pub(crate) fn classify_stream_error(error: &Value) -> LlmError {
-    let text = error.to_string();
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .unwrap_or_else(|| error.as_str().map(str::to_string).unwrap_or(text.clone()));
-    let code = error
-        .get("code")
-        .and_then(|code| code.as_u64().or_else(|| code.as_str()?.parse().ok()))
-        .filter(|code| (400..600).contains(code))
-        .map(|code| code as u16);
-    if PAYLOAD_TOO_LARGE.is_match(&text) {
-        return LlmError::Http {
-            status: code.unwrap_or(413),
-            body: excerpt(&message),
-        };
-    }
-    if code != Some(429) && is_context_overflow(&text) {
-        return LlmError::ContextOverflow(excerpt(&message));
-    }
-    if matches!(code, Some(401 | 403)) {
-        return LlmError::Auth(excerpt(&message));
-    }
-    let lower = text.to_lowercase();
-    if !QUOTA.is_match(&text)
-        && (code == Some(429) || lower.contains("rate limit") || lower.contains("rate_limit"))
-    {
-        return LlmError::RateLimited {
-            retry_after_ms: None,
-        };
-    }
-    LlmError::Http {
-        status: code.unwrap_or(500),
-        body: excerpt(&message),
-    }
-}
-
-fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    if let Some(ms) = header("retry-after-ms").and_then(|value| value.trim().parse::<f64>().ok())
-        && ms >= 0.0
-    {
-        return Some(ms as u64);
-    }
-    header("retry-after")
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|secs| *secs >= 0.0)
-        .map(|secs| (secs * 1000.0) as u64)
 }
 
 #[cfg(test)]
@@ -1095,6 +867,7 @@ mod tests {
                 ChatMessage::Tool {
                     call_id: "c1".into(),
                     content: "out".into(),
+                    image: None,
                 },
             ],
             tools: vec![ToolDescriptor {
@@ -1104,6 +877,7 @@ mod tests {
                 read_only: true,
             }],
             max_output_tokens: 1000,
+            tool_choice: ToolChoice::Auto,
         };
         let body = build_body(&request, &OpenAiOptions::default(), false);
         assert_eq!(body["stream"], json!(true));
@@ -1199,6 +973,7 @@ mod tests {
             messages: vec![ChatMessage::User { text: "hi".into() }],
             tools: vec![],
             max_output_tokens: 64,
+            tool_choice: ToolChoice::Auto,
         };
         let response = client
             .chat(request, tx, CancellationToken::new())
@@ -1259,6 +1034,7 @@ mod tests {
                     messages: vec![],
                     tools: vec![],
                     max_output_tokens: 0,
+                    tool_choice: ToolChoice::Auto,
                 },
                 tx,
                 CancellationToken::new(),
@@ -1271,5 +1047,141 @@ mod tests {
                 retry_after_ms: Some(7000)
             }
         ));
+    }
+    #[test]
+    fn tool_images_follow_the_run_of_tool_messages_and_tool_choice_is_sent() {
+        let image = |data: &str| ImagePart {
+            media_type: "image/png".into(),
+            data: data.into(),
+        };
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![
+                ChatMessage::Assistant {
+                    text: String::new(),
+                    reasoning: None,
+                    tool_calls: vec![
+                        ToolCallRequest {
+                            id: "c1".into(),
+                            name: "shot".into(),
+                            arguments: "{}".into(),
+                        },
+                        ToolCallRequest {
+                            id: "c2".into(),
+                            name: "read".into(),
+                            arguments: "{}".into(),
+                        },
+                    ],
+                },
+                ChatMessage::Tool {
+                    call_id: "c1".into(),
+                    content: "captured".into(),
+                    image: Some(image("AAA")),
+                },
+                ChatMessage::Tool {
+                    call_id: "c2".into(),
+                    content: "text".into(),
+                    image: None,
+                },
+                ChatMessage::User {
+                    text: "next".into(),
+                },
+            ],
+            tools: vec![ToolDescriptor {
+                name: "shot".into(),
+                description: "Shot".into(),
+                parameters: json!({"type":"object"}),
+                read_only: true,
+            }],
+            max_output_tokens: 0,
+            tool_choice: ToolChoice::Tool("shot".into()),
+        };
+        let body = build_body(&request, &OpenAiOptions::default(), false);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(
+            messages[1],
+            json!({"role":"tool","tool_call_id":"c1","content":"captured"})
+        );
+        assert_eq!(messages[2]["role"], json!("tool"));
+        assert_eq!(
+            messages[3],
+            json!({"role":"user","content":[
+                {"type":"text","text":"Image returned by tool call c1:"},
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AAA"}},
+            ]})
+        );
+        assert_eq!(messages[4], json!({"role":"user","content":"next"}));
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"function","function":{"name":"shot"}})
+        );
+
+        // An image at the very end, and the other choices.
+        let tail = ChatRequest {
+            messages: request.messages[..2].to_vec(),
+            tool_choice: ToolChoice::Required,
+            ..request.clone()
+        };
+        let body = build_body(&tail, &OpenAiOptions::default(), false);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(body["tool_choice"], json!("required"));
+        let none = ChatRequest {
+            tool_choice: ToolChoice::None,
+            ..request.clone()
+        };
+        assert_eq!(
+            build_body(&none, &OpenAiOptions::default(), false)["tool_choice"],
+            json!("none")
+        );
+        // Without tools no choice is sent; `Auto` never is.
+        let no_tools = ChatRequest {
+            tools: vec![],
+            ..none
+        };
+        assert!(
+            build_body(&no_tools, &OpenAiOptions::default(), false)
+                .get("tool_choice")
+                .is_none()
+        );
+        let auto = ChatRequest {
+            tool_choice: ToolChoice::Auto,
+            ..request
+        };
+        assert!(
+            build_body(&auto, &OpenAiOptions::default(), false)
+                .get("tool_choice")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_mid_stream_is_a_transport_error() {
+        use crate::transport::fake_server;
+        let stream = recorded_stream();
+        let cut = &stream[..stream.len() / 2];
+        let (base, server) = fake_server::serve(vec![fake_server::sse(cut)]).await;
+        let client = OpenAiClient::with_http(
+            fake_server::http(),
+            format!("{base}/v1"),
+            "",
+            OpenAiOptions::default(),
+        );
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let error = client
+            .chat(
+                ChatRequest {
+                    model: "m".into(),
+                    messages: vec![ChatMessage::User { text: "x".into() }],
+                    ..ChatRequest::default()
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, LlmError::Transport(_)), "{error:?}");
+        assert!(error.is_retryable());
+        server.await.unwrap();
     }
 }
