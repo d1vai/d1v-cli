@@ -7,6 +7,10 @@ description = "Task supervisor of the d1v local daemon: every long-running proce
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
+[lib]
+# Only the Criterion benches take `cargo bench` arguments.
+bench = false
+
 [dependencies]
 d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
@@ -15,5 +19,10 @@ libc = "0.2"
 tokio = { version = "1.52", features = ["fs", "process", "rt", "sync", "time", "macros"] }
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros"] }
+
+[[bench]]
+name = "sampler"
+harness = false

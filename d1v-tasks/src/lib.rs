@@ -37,6 +37,7 @@ use d1v_proto::{
 use tokio::{process::Command, sync::watch, task::JoinHandle, time::Instant};
 
 pub use output::{DEFAULT_TAIL_BYTES, MAX_TAIL_BYTES};
+pub use sample::{GroupUsage, Sampler, system_sampler};
 
 /// Runs the user's shell (`"$@"`), then records its exit status next to the output.
 /// Arguments: `$1` the task directory, then the shell, its flags and the command.
@@ -118,6 +119,8 @@ pub struct Supervisor {
     sink: Arc<dyn EventSink>,
     waker: Arc<dyn SessionWaker>,
     live: Mutex<HashMap<TaskId, Entry>>,
+    /// Shared with the blocking thread that takes each sample.
+    sampler: Arc<Mutex<Box<dyn Sampler>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
     closed: AtomicBool,
 }
@@ -175,6 +178,7 @@ impl Supervisor {
             sink,
             waker,
             live: Mutex::new(HashMap::new()),
+            sampler: Arc::new(Mutex::new(system_sampler())),
             background: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         })
@@ -225,6 +229,13 @@ impl Supervisor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    fn start_token(&self, pid: i32) -> Option<String> {
+        self.sampler
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .start_token(pid)
+    }
+
     fn track(&self, handle: JoinHandle<()>) {
         let mut background = self.background.lock().unwrap_or_else(|e| e.into_inner());
         background.retain(|handle| !handle.is_finished());
@@ -253,6 +264,7 @@ impl Supervisor {
     fn adopt(&self, record: TaskRecord) {
         let id = record.info.id.clone();
         let pid = record.info.pid;
+        let pgid = record.pgid.or(pid);
         let is_process = record.info.command.is_some();
         {
             let mut live = self.lock();
@@ -269,19 +281,24 @@ impl Supervisor {
                 },
             );
         }
-        if let (true, Some(pid)) = (is_process, pid) {
-            self.watch_by_polling(id, pid);
+        if let (true, Some(pid), Some(pgid)) = (is_process, pid, pgid) {
+            self.watch_by_polling(id, pid, pgid);
         }
     }
 
-    fn watch_by_polling(&self, id: TaskId, pid: i32) {
+    /// Watches a task we are not the parent of: it ends once its leader `pid` has
+    /// exited and no process is left in its group.
+    fn watch_by_polling(&self, id: TaskId, pid: i32, pgid: i32) {
         let weak = self.me.clone();
         let poll = self.config.reclaim_poll;
         let dir = self.paths.task_dir(&id);
         self.track(tokio::spawn(async move {
+            // Once the leader is gone its pid may be reused, so stop looking at it.
+            let mut leader_gone = false;
             loop {
                 tokio::time::sleep(poll).await;
-                if sys::pid_alive(pid) {
+                leader_gone = leader_gone || !sys::pid_alive(pid);
+                if !leader_gone || sys::group_alive(pgid) {
                     continue;
                 }
                 let Some(this) = weak.upgrade() else {
@@ -316,11 +333,19 @@ impl Supervisor {
                 self.finish(&id, End::Lost);
                 continue;
             };
-            if sys::same_process_alive(pid, record.start_token.as_deref()).await {
+            let current = self.start_token(pid);
+            if sample::same_process_alive(pid, record.start_token.as_deref(), current).await {
                 self.adopt(record);
                 continue;
             }
-            let end = output::read_exit(&self.paths.task_dir(&id)).map_or(End::Lost, End::Exited);
+            let exit = output::read_exit(&self.paths.task_dir(&id));
+            // The leader ran to its end but left processes running in its group: keep
+            // watching them. (Its pid is free, so a live pid would be someone else.)
+            if exit.is_some() && !sys::pid_alive(pid) && record.pgid.is_some_and(sys::group_alive) {
+                self.adopt(record);
+                continue;
+            }
+            let end = exit.map_or(End::Lost, End::Exited);
             // Track without a watcher: the process is already gone.
             self.insert_untracked(record);
             self.finish(&id, end);
@@ -384,7 +409,7 @@ impl Supervisor {
             .id()
             .ok_or_else(|| CoreError::Other("task exited before it was tracked".into()))?
             as i32;
-        let start_token = sys::process_start(pid).await.map(|(token, _)| token);
+        let start_token = self.start_token(pid);
 
         let now = now_ms();
         let record = TaskRecord {
@@ -433,14 +458,26 @@ impl Supervisor {
         }
 
         let weak = self.me.clone();
+        let max_poll = self.config.reclaim_poll;
         self.track(tokio::spawn(async move {
             let status = child.wait().await;
-            let Some(this) = weak.upgrade() else {
-                return;
-            };
             let end = match status.ok().and_then(|status| status.code()) {
                 Some(code) => End::Exited(code),
                 None => End::Killed,
+            };
+            // Processes the leader started in the background (`cmd &`) are still in
+            // its group: the task runs until they are gone too, and records the
+            // leader's status. A plain command has none, so this returns at once.
+            let mut poll = Duration::from_millis(10);
+            while sys::group_alive(pid) {
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                tokio::time::sleep(poll).await;
+                poll = (poll * 2).min(max_poll);
+            }
+            let Some(this) = weak.upgrade() else {
+                return;
             };
             this.finish(&id, end);
         }));
@@ -627,26 +664,29 @@ impl Supervisor {
 
     /// One sample of cpu, memory and listening ports for every running process task.
     async fn sample_once(&self) {
-        let groups: BTreeSet<i32> = self
+        let groups: Vec<i32> = self
             .lock()
             .values()
             .filter(|entry| entry.record.info.state == TaskState::Running)
             .filter_map(|entry| entry.record.pgid)
+            .collect::<BTreeSet<i32>>()
+            .into_iter()
             .collect();
         if groups.is_empty() {
             return;
         }
-        let Some((0, ps)) = sys::run_helper("ps", &["-axo", "pid=,pgid=,rss=,%cpu="]).await else {
+        // A sample is a few system calls per process; still, keep it off the runtime.
+        let sampler = self.sampler.clone();
+        let usage = tokio::task::spawn_blocking(move || {
+            sampler
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sample(&groups)
+        })
+        .await;
+        let Ok(usage) = usage else {
             return;
         };
-        let rows = sample::parse_ps(&ps);
-        // lsof exits 1 when nothing listens; anything else means "unknown, keep ports".
-        let listeners =
-            match sys::run_helper("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]).await {
-                Some((0 | 1, out)) => Some(sample::parse_lsof(&out)),
-                _ => None,
-            };
-        let usage = sample::aggregate(&rows, listeners.as_deref().unwrap_or(&[]), &groups);
 
         let mut live = self.lock();
         for entry in live.values_mut() {
@@ -657,7 +697,7 @@ impl Supervisor {
                 continue;
             }
             let info = &mut entry.record.info;
-            let ports_changed = listeners.is_some() && info.ports != group.ports;
+            let ports_changed = info.ports != group.ports;
             let changed = ports_changed || info.cpu != group.cpu || info.rss != group.rss;
             if !changed {
                 continue;

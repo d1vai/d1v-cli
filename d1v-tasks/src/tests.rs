@@ -813,3 +813,167 @@ async fn shutdown_refuses_new_tasks() {
         Err(CoreError::Unavailable(_))
     ));
 }
+
+/// Waits until the group's leader (the wrapper shell) has exited and left its exit file.
+async fn leader_exited(h: &Harness, task: &TaskInfo) {
+    let exit = h.dir.path().join("tasks").join(&task.id).join("exit");
+    let pid = task.pid.unwrap();
+    eventually("leader exited", || exit.exists() && !sys::pid_alive(pid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_children_keep_the_task_running() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let task = sup
+        .spawn(h.spec("sh -c 'sleep 30 & echo started'", Lifetime::Session, None))
+        .await
+        .unwrap();
+    let pgid = task.pid.unwrap();
+    leader_exited(&h, &task).await;
+    // Give the supervisor time to notice the exit.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(sys::group_alive(pgid));
+    let running = sup.get(&task.id).unwrap();
+    assert_eq!(running.state, TaskState::Running);
+    assert_eq!(running.title, task.title);
+    let listed = sup.list(&TaskFilter::default()).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].state, TaskState::Running);
+    assert!(
+        sup.tail(&task.id, None, 0)
+            .unwrap()
+            .text
+            .contains("started")
+    );
+    assert!(h.inbox().is_empty());
+
+    let stopped = sup.stop(&task.id).await.unwrap();
+    assert_eq!(stopped.state, TaskState::Stopped);
+    // The leader's own status is what is recorded.
+    assert_eq!(stopped.exit_code, Some(0));
+    eventually("group gone", || !sys::group_alive(pgid)).await;
+    assert!(h.inbox().is_empty());
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_children_finish_with_the_leaders_code() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let task = sup
+        .spawn(h.spec("sleep 0.5 & exit 4", Lifetime::Session, None))
+        .await
+        .unwrap();
+    leader_exited(&h, &task).await;
+    assert_eq!(sup.get(&task.id).unwrap().state, TaskState::Running);
+    let done = sup.wait(&task.id, LONG).await.unwrap();
+    assert_eq!(done.state, TaskState::Failed);
+    assert_eq!(done.exit_code, Some(4));
+    assert!(!sys::group_alive(task.pid.unwrap()));
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_commands_finish_at_once() {
+    let h = Harness::new();
+    let sup = h.supervisor(SupervisorConfig {
+        // A slow poll must not slow down a command without background children.
+        reclaim_poll: Duration::from_secs(5),
+        ..test_config()
+    });
+    sup.start().await.unwrap();
+    let started = std::time::Instant::now();
+    let task = sup
+        .spawn(h.spec("echo quick", Lifetime::Session, None))
+        .await
+        .unwrap();
+    let done = sup.wait(&task.id, LONG).await.unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaims_a_group_whose_leader_already_exited() {
+    let h = Harness::new();
+    let first = h.started().await;
+    let task = first
+        .spawn(h.spec("sleep 30 & echo started", Lifetime::Session, None))
+        .await
+        .unwrap();
+    leader_exited(&h, &task).await;
+    first.shutdown(false).await;
+    drop(first);
+
+    let second = h.started().await;
+    let pgid = task.pid.unwrap();
+    assert_eq!(second.get(&task.id).unwrap().state, TaskState::Running);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(second.get(&task.id).unwrap().state, TaskState::Running);
+    let stopped = second.stop(&task.id).await.unwrap();
+    assert_eq!(stopped.state, TaskState::Stopped);
+    eventually("group gone", || !sys::group_alive(pgid)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reclaim_accepts_tokens_in_the_old_format() {
+    let h = Harness::new();
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let mut legacy = stored_running(&h, Some("sleep 30"), Some(pid));
+    legacy.start_token = Some(crate::sample::legacy_start(pid).await.unwrap());
+    h.store.put_task(&legacy).unwrap();
+    // A token in the current format that does not match is a reused pid.
+    let mut stale = stored_running(&h, Some("sleep 30"), Some(pid));
+    stale.start_token = Some("1.000000".into());
+    h.store.put_task(&stale).unwrap();
+
+    let sup = h.started().await;
+    assert_eq!(sup.get(&legacy.info.id).unwrap().state, TaskState::Running);
+    assert_eq!(sup.get(&stale.info.id).unwrap().state, TaskState::Lost);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let done = sup.wait(&legacy.info.id, LONG).await.unwrap();
+    assert!(done.state.is_terminal(), "{:?}", done.state);
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sampler_reports_listening_ports() {
+    let h = Harness::new();
+    let sup = h.supervisor(SupervisorConfig {
+        sample_interval: Some(Duration::from_millis(100)),
+        ..test_config()
+    });
+    sup.start().await.unwrap();
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let task = sup
+        .spawn(h.spec(
+            &format!("/usr/bin/nc -l 127.0.0.1 {port}"),
+            Lifetime::Session,
+            None,
+        ))
+        .await
+        .unwrap();
+    eventually("port sampled", || {
+        sup.get(&task.id).unwrap().ports == vec![port]
+    })
+    .await;
+    // Ports are persisted when they change.
+    assert_eq!(h.store.task(&task.id).unwrap().info.ports, vec![port]);
+    let stopped = sup.stop(&task.id).await.unwrap();
+    assert!(stopped.ports.is_empty());
+    assert!(h.store.task(&task.id).unwrap().info.ports.is_empty());
+    sup.shutdown(true).await;
+}
