@@ -1,0 +1,329 @@
+//! `shell` (spec 3.7). Never starts a process itself: every command is a task of the
+//! supervisor, carrying the session, turn and agent that started it.
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use async_trait::async_trait;
+use d1v_core::{Tool, ToolContext, ToolOutput};
+use d1v_proto::{
+    Lifetime, Origin, PermissionPreset, TaskInfo, TaskKind, TaskSpec, TaskState, ToolDescriptor,
+    Wake,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::{
+    Shared, args, fsx,
+    gate::{self, Subject},
+    sandbox,
+};
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+/// The tail of the output the model sees.
+pub const MAX_OUTPUT_BYTES: u32 = 64_000;
+
+const DESCRIPTION: &str = "Execute a shell command and return its output (stdout and stderr combined). Commands run with the user's shell in the session working directory; pass `workdir` instead of using `cd`. Quote file paths containing spaces or special characters. Prefer dedicated tools (read, grep, glob, edit) over shell commands when possible. Long output is truncated to its tail. Before any delete or move, verify that the resolved absolute target path is the intended one; an unset variable expands to an empty string, so guard variables in such paths with `${VAR:?}`. Deletions of the home folder, ~/Library, ~/.ssh and anything outside the working directory are refused. Commands may run under a file sandbox that only allows writes inside the working directory and temporary folders; a blocked write is reported as `[sandbox: file access denied under <mode> mode]`, a policy denial: do not retry another way. A foreground command still running after its timeout keeps running in the background and the call returns its task id; read more output with task_output or stop it with task_stop. Use run_in_background for dev servers and watchers: the call returns at once and you are notified when the command ends. DO NOT poll for completion of background commands.";
+
+pub struct ShellTool(pub Arc<Shared>);
+
+#[derive(Deserialize)]
+struct ShellArgs {
+    command: String,
+    #[serde(default, alias = "cwd", deserialize_with = "args::opt_string")]
+    workdir: Option<String>,
+    #[serde(
+        default,
+        alias = "timeoutMs",
+        alias = "timeout_ms",
+        deserialize_with = "args::opt_u64"
+    )]
+    timeout: Option<u64>,
+    #[serde(default, alias = "background", deserialize_with = "args::opt_bool")]
+    run_in_background: Option<bool>,
+    #[serde(default, deserialize_with = "args::opt_string")]
+    description: Option<String>,
+}
+
+/// Words that mark a long-running server, for the task kind.
+pub fn looks_like_dev_server(command: &str) -> bool {
+    let words: Vec<&str> = command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '"' | '\''))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let single = [
+        "dev",
+        "serve",
+        "server",
+        "start",
+        "runserver",
+        "vite",
+        "http-server",
+        "http.server",
+        "live-server",
+        "nodemon",
+        "watch",
+    ];
+    words.iter().any(|word| {
+        single.contains(word)
+            || word.starts_with("dev:")
+            || word.starts_with("start:")
+            || word.starts_with("serve:")
+    })
+}
+
+#[async_trait]
+impl Tool for ShellTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "shell".into(),
+            description: DESCRIPTION.into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI)."},
+                    "command": {"type": "string", "description": "Shell command string to execute"},
+                    "workdir": {"type": "string", "description": "Working directory to execute the command in. Defaults to the session working directory; a relative path is resolved against it. When possible, avoid changing directories in the command and set the working directory here instead."},
+                    "timeout": {"type": "integer", "minimum": 0, "description": "Optional timeout in milliseconds (default 120000, at most 600000). When it expires, a foreground command keeps running in the background and the call returns its task id."},
+                    "run_in_background": {"type": "boolean", "description": "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion."}
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, arguments: Value) -> ToolOutput {
+        let args: ShellArgs = match args::parse("shell", &arguments) {
+            Ok(args) => args,
+            Err(error) => return error,
+        };
+        let command = args.command.trim().to_string();
+        if command.is_empty() {
+            return ToolOutput::error("command must be a non-empty string");
+        }
+        let cwd = fsx::resolve(&ctx.cwd, Path::new("/"));
+        let workdir = match args.workdir.as_deref() {
+            Some(dir) => gate::resolve_arg(&self.0, ctx, dir),
+            None => cwd.clone(),
+        };
+        if !workdir.is_dir() {
+            return ToolOutput::error(format!(
+                "Working directory does not exist: {}",
+                fsx::display(&workdir)
+            ));
+        }
+        let preset = gate::effective_preset(ctx);
+        let background = args.run_in_background.unwrap_or(false);
+        let title = args
+            .description
+            .clone()
+            .unwrap_or_else(|| first_line(&command, 80));
+        let ask = gate::Ask {
+            summary: format!(
+                "Run{}: {title}",
+                if background { " in the background" } else { "" }
+            ),
+            diff: None,
+            preset,
+            tool: "shell",
+        };
+        let subject = Subject::Shell {
+            command: command.clone(),
+            workdir: workdir.clone(),
+        };
+        if let Err(refusal) = gate::authorize(ctx, &self.0, &[subject], ask).await {
+            return refusal;
+        }
+        if ctx.cancel.is_cancelled() {
+            return gate::cancelled("shell");
+        }
+
+        let sandboxed =
+            self.0.config.sandbox && preset != PermissionPreset::FullAccess && sandbox::available();
+        let mode = if preset == PermissionPreset::ReadOnly {
+            "read-only"
+        } else {
+            "workspace-write"
+        };
+        let line = if !sandboxed {
+            command.clone()
+        } else if preset == PermissionPreset::ReadOnly {
+            sandbox::sandboxed_read_only_command(&command)
+        } else {
+            let mut extra = self.0.config.extra_writable.clone();
+            extra.extend(self.0.config.task_root.iter().cloned());
+            sandbox::sandboxed_command(&command, &cwd, &extra)
+        };
+        let kind = if background && looks_like_dev_server(&command) {
+            TaskKind::DevServer
+        } else {
+            TaskKind::Shell
+        };
+        let spec = TaskSpec {
+            kind,
+            title: title.clone(),
+            origin: Origin {
+                session_id: ctx.session_id.clone(),
+                turn_id: Some(ctx.turn_id.clone()),
+                agent_path: ctx.agent_path.clone(),
+            },
+            command: line,
+            cwd: fsx::display(&workdir),
+            env: vec![("D1V_SESSION_ID".into(), ctx.session_id.clone())],
+            wake: if background { Wake::Origin } else { Wake::None },
+            lifetime: if background {
+                Lifetime::Session
+            } else {
+                Lifetime::Turn
+            },
+        };
+        let task = match ctx.services.tasks.spawn(spec).await {
+            Ok(task) => task,
+            Err(error) => {
+                return ToolOutput::error(format!("Could not start the command: {error}"));
+            }
+        };
+        let detail = |task: &TaskInfo| {
+            json!({
+                "task_id": task.id,
+                "state": task.state,
+                "exit_code": task.exit_code,
+                "background": background,
+                "sandboxed": sandboxed,
+            })
+        };
+        if background {
+            return ToolOutput::ok(format!(
+                "Started background task {} ({}).\nYou will be notified automatically when it finishes; DO NOT poll for completion. Read its output with task_output or stop it with task_stop.",
+                task.id,
+                kind_name(kind)
+            ))
+            .with_detail(detail(&task));
+        }
+
+        let timeout_ms = args
+            .timeout
+            .filter(|ms| *ms > 0)
+            .unwrap_or(DEFAULT_TIMEOUT_MS)
+            .min(MAX_TIMEOUT_MS);
+        let waited = tokio::select! {
+            result = ctx.services.tasks.wait(&task.id, Duration::from_millis(timeout_ms)) => Some(result),
+            _ = ctx.cancel.cancelled() => None,
+        };
+        let task_id = task.id.clone();
+        let info = match waited {
+            None => {
+                let stopped = ctx.services.tasks.stop(&task_id).await.ok();
+                let output = self.output_tail(ctx, &task_id);
+                let mut text = format!("Command interrupted by the user (task ID: {task_id}).");
+                if !output.trim().is_empty() {
+                    text.push('\n');
+                    text.push_str(&output);
+                }
+                let shown = stopped.unwrap_or(task);
+                return ToolOutput::error(text).with_detail(detail(&shown));
+            }
+            Some(Err(error)) => {
+                return ToolOutput::error(format!(
+                    "Lost track of task {task_id}: {error}. Check it with task_output."
+                ));
+            }
+            Some(Ok(info)) => info,
+        };
+        let mut output = self.output_tail(ctx, &task_id);
+        if !info.state.is_terminal() {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[still running after {timeout_ms}ms; moved to background task {task_id}]\nThe command did not finish within its timeout and keeps running; it is stopped when this turn ends. Do not start another copy while it is running. Read more output with task_output (task_id: {task_id}) or stop it with task_stop."
+            ));
+            return ToolOutput::ok(output).with_detail(detail(&info));
+        }
+        let mut markers = Vec::new();
+        if sandboxed && sandbox::runner_failed(&output) {
+            markers.push(format!("[sandbox: the sandbox runner itself failed under {mode} mode — the command did not run; this is a sandbox problem, not a command failure]"));
+        } else if sandboxed && sandbox::denied_in(&output) && info.exit_code != Some(0) {
+            markers.push(format!("[sandbox: file access denied under {mode} mode]"));
+        }
+        match info.state {
+            TaskState::Stopped => markers.push("[stopped: the task was stopped]".into()),
+            TaskState::Lost => markers.push("[stopped: the process was lost]".into()),
+            _ => {}
+        }
+        match info.exit_code {
+            Some(0) => {}
+            Some(code) => markers.push(format!("[exit code: {code}]")),
+            None if info.state == TaskState::Failed => markers.push("[exit code: unknown]".into()),
+            None => {}
+        }
+        if output.trim().is_empty() {
+            output = "(no output)".into();
+        }
+        for marker in markers {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&marker);
+        }
+        let failed = info.state != TaskState::Succeeded;
+        let result = if failed {
+            ToolOutput::error(output)
+        } else {
+            ToolOutput::ok(output)
+        };
+        result.with_detail(detail(&info))
+    }
+}
+
+impl ShellTool {
+    /// The tail of a task's output, with a note when the head was cut.
+    fn output_tail(&self, ctx: &ToolContext, task_id: &str) -> String {
+        let Ok(tail) = ctx.services.tasks.tail(task_id, None, MAX_OUTPUT_BYTES) else {
+            return String::new();
+        };
+        let mut text = tail.text;
+        if tail.next_offset > text.len() as u64 {
+            let location = self
+                .0
+                .config
+                .task_root
+                .as_ref()
+                .map(|root| fsx::display(&root.join(task_id).join("output.log")))
+                .unwrap_or_else(|| format!("task_output with task_id {task_id}"));
+            text = format!(
+                "[output truncated; showing the last {} of {} bytes; full output: {location}]\n{text}",
+                text.len(),
+                tail.next_offset
+            );
+        }
+        text
+    }
+}
+
+fn first_line(command: &str, max: usize) -> String {
+    let line = command.lines().next().unwrap_or(command);
+    if line.chars().count() > max {
+        let cut: String = line.chars().take(max).collect();
+        format!("{cut}…")
+    } else {
+        line.to_string()
+    }
+}
+
+pub fn kind_name(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::Shell => "shell",
+        TaskKind::DevServer => "dev server",
+        TaskKind::Subagent => "subagent",
+        TaskKind::Session => "session",
+        TaskKind::Monitor => "monitor",
+        TaskKind::Schedule => "schedule",
+        TaskKind::Build => "build",
+        TaskKind::Simulator => "simulator",
+        TaskKind::Mcp => "mcp",
+        TaskKind::Cloud => "cloud",
+    }
+}

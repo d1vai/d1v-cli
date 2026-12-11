@@ -3,12 +3,22 @@ name = "d1v-tools"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+description = "Built-in tools, the permission engine and the macOS sandbox of the d1v local daemon."
 repository = "https://github.com/d1vai/d1v-cli"
 license = "MIT"
 
 [dependencies]
 d1v-core = { version = "0.1.0", path = "../d1v-core" }
 d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
+async-trait = "0.1"
+globset = "0.4"
+ignore = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+similar = "2.7"
+tokio = { version = "1.52", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1.52", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
