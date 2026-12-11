@@ -525,6 +525,86 @@ async fn a_background_task_wakes_its_session_when_it_ends() {
     fx.daemon.shutdown(true).await;
 }
 
+/// A subagent against the real store and supervisor: it runs as a background task tagged
+/// with its session, its report comes back as a background-result notice, and the parent
+/// is woken for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_runs_as_a_background_task_and_reports_to_its_parent() {
+    // The parent's second step and the subagent's only step race for the model, so both
+    // get the same text; the last reply answers the wake-up.
+    let mut fx = fixture(vec![
+        tool_reply(
+            "subagent",
+            json!({"description": "Find the parser", "prompt": "Where is the parser?", "type": "explore"}),
+        ),
+        text_reply("The parser lives in a.rs."),
+        text_reply("The parser lives in a.rs."),
+        text_reply("Done: it is in a.rs."),
+    ])
+    .await;
+    let session = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "preset": "full_access", "title": "Subagent test"}),
+        )
+        .await
+        .unwrap();
+    let id = session["id"].as_str().unwrap().to_string();
+    fx.client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "find the parser"}),
+        )
+        .await
+        .unwrap();
+
+    // The call returns at once with the subagent's id; it does not wait for the report.
+    let started = fx.client.event("tool_result").await;
+    assert_eq!(started["status"], "ok", "{started}");
+    let task_id = started["detail"]["task_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no task id in {started}"))
+        .to_string();
+
+    let note = loop {
+        let message = fx.client.event("message").await;
+        if message["source"]["kind"] == "system" {
+            break message;
+        }
+    };
+    let text = note["text"].as_str().unwrap();
+    assert!(
+        text.contains("<background-result kind=\"subagent\""),
+        "{note}"
+    );
+    assert!(text.contains(&task_id), "{note}");
+    assert!(text.contains("The parser lives in a.rs."), "{note}");
+
+    // On the unified task list, tagged with the session that started it.
+    let task = fx
+        .client
+        .call("tasks.get", json!({"task_id": task_id}))
+        .await
+        .unwrap();
+    assert_eq!(task["origin"]["session_id"], id, "{task}");
+    assert_eq!(task["state"], "succeeded", "{task}");
+
+    // Woken for the report: a turn answers it without anyone asking.
+    loop {
+        let finished = fx.client.event("turn_finished").await;
+        assert_eq!(finished["outcome"], "completed");
+        if fx.model.requests.lock().unwrap().len() == 4 {
+            break;
+        }
+    }
+    fx.daemon.shutdown(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_before_hello_are_refused() {
     let fx = fixture(vec![]).await;

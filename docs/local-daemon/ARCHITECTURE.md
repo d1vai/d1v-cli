@@ -13,8 +13,9 @@ this file is the engineering contract for the crates in this workspace.
 | `d1v-store` | SQLite implementation of `d1v_core::Store` | core |
 | `d1v-tasks` | `TaskSupervisor`: the only place that starts long-running work | core |
 | `d1v-tools` | Built-in tools, the permission engine, the macOS sandbox | core |
-| `d1v-agent` | `LlmClient` for OpenAI-compatible endpoints, the turn loop, compaction, subagents | core |
-| `d1v-daemon` | Socket server, client hub, approvals, session runner, `d1vd` binary | all of the above |
+| `d1v-agent` | `LlmClient` for Chat Completions, Responses and Anthropic Messages, the turn loop, compaction, subagents (always background tasks) | core |
+| `d1v-daemon` | Socket server, client hub, approvals, session runner, model list, worktrees, `.env` merge, `d1vd` binary | all of the above |
+| `d1v-chrome` | The Chrome bridge: an MV3 extension (`extension/`), its native messaging host, and the `chrome_*` tools it registers with the daemon as a capability provider | proto, daemon (as a client) |
 
 `d1v-cli` gains a `d1v daemon` subcommand that calls into `d1v-daemon`.
 
