@@ -89,6 +89,13 @@
       `archiving_a_watched_session_sends_a_deleted_notice`,
       `two_sessions_replying_to_each_other_stop_after_the_unattended_budget`; the
       e2e suite ran 10 times in a row without a failure.
+    - App evidence (d1vai_app `ded073f`): `xcodebuild test` with
+      `D1V_DISTRIBUTION_FLAGS=DIRECT_DISTRIBUTION` and the Direct entitlements (the
+      sandboxed test host cannot write `/tmp`) ran 440 tests, 18 skipped, 0 failed,
+      including the real-daemon `testOneSessionsMessageReachesAnother`. In the running
+      app, against a fresh `d1vd` and a scripted model, Lead's `session_send` row reads
+      "Sent to Helper", Helper's reply shows as a "From Helper" row that opens Helper,
+      and the idle notice shows as "Helper is idle".
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
