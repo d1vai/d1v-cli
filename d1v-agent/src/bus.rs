@@ -48,6 +48,13 @@ use crate::history::xml_attribute;
 
 pub const SESSIONS_LIST_TOOL: &str = "sessions_list";
 pub const SESSION_SEND_TOOL: &str = "session_send";
+pub const SESSION_READ_TOOL: &str = "session_read";
+/// Messages `session_read` returns by default, and at most.
+pub const READ_DEFAULT: usize = 20;
+pub const READ_MAX: usize = 50;
+/// Characters kept of one message, and of all of them together.
+pub const READ_MESSAGE_CHARS: usize = 4_000;
+pub const READ_TOTAL_CHARS: usize = 16_000;
 /// Messages one session may send in any [`SEND_RATE_WINDOW`].
 pub const SEND_RATE_LIMIT: usize = 10;
 pub const SEND_RATE_WINDOW: Duration = Duration::from_secs(60);
@@ -230,7 +237,10 @@ impl SessionBus {
             .unwrap_or_default()
     }
 
-    fn subscribe(&self, subscriber: &str, target: &str) {
+    /// One-shot: `subscriber` gets a `<session-idle>` notice when `target` next ends a
+    /// turn or is archived. Used by `session_send` and by linked subtasks
+    /// (`sessions.create` with `report_to`).
+    pub fn subscribe(&self, subscriber: &str, target: &str) {
         let mut watchers = self.watchers.lock().unwrap();
         let list = watchers.entry(target.to_string()).or_default();
         if !list.iter().any(|id| id == subscriber) {
@@ -299,6 +309,7 @@ impl SessionBus {
             .filter(|session| {
                 session.id != ctx.session_id
                     && session.parent_id.is_none()
+                    && session.side_of.is_none()
                     && session.state != SessionState::Archived
             })
             .collect();
@@ -340,6 +351,78 @@ impl SessionBus {
             ));
         }
         ToolOutput::ok(lines.join("\n")).with_detail(detail)
+    }
+
+    /// `session_read`: the latest user and assistant messages of another session.
+    fn read(&self, ctx: &ToolContext, arguments: &Value) -> ToolOutput {
+        if ctx.agent_path.len() > 1 {
+            return ToolOutput::error("Only a session's main agent can read other sessions.");
+        }
+        let Some(id) = text_argument(arguments, "id") else {
+            return ToolOutput::error("invalid arguments: `id` must be a session id");
+        };
+        if id == ctx.session_id {
+            return ToolOutput::error(
+                "That is your own session; its conversation is already in front of you.",
+            );
+        }
+        let last = match arguments.get("last") {
+            None | Some(Value::Null) => READ_DEFAULT,
+            Some(value) => match value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.trim().parse().ok()))
+            {
+                Some(last) if last >= 1 => (last as usize).min(READ_MAX),
+                _ => {
+                    return ToolOutput::error(format!(
+                        "invalid arguments: `last` must be a number from 1 to {READ_MAX}"
+                    ));
+                }
+            },
+        };
+        let target = match self.services.store.session(&id) {
+            Ok(target) => target,
+            Err(CoreError::NotFound(_)) => {
+                return ToolOutput::error(format!(
+                    "No session \"{id}\". Call sessions_list for the ids of the other sessions."
+                ));
+            }
+            Err(error) => {
+                return ToolOutput::error(format!("could not read session {id}: {error}"));
+            }
+        };
+        if target.side_of.is_some() || target.parent_id.is_some() {
+            return ToolOutput::error(format!(
+                "Session {id} is a side conversation or a subagent and cannot be read."
+            ));
+        }
+        let events = match self.services.store.events(&id, 0, 0) {
+            Ok(events) => events,
+            Err(error) => {
+                return ToolOutput::error(format!("could not read session {id}: {error}"));
+            }
+        };
+        let messages = readable_messages(&events, last);
+        let detail = json!({
+            "id": target.id,
+            "title": target.title,
+            "state": target.state,
+            "messages": messages.len(),
+        });
+        let mut out = format!(
+            "Session {} (\"{}\"), {} — {}:",
+            target.id,
+            target.title,
+            state_word(target.state),
+            target.cwd
+        );
+        if messages.is_empty() {
+            out.push_str("\nNo messages yet.");
+        }
+        for (role, text) in &messages {
+            out.push_str(&format!("\n\n[{role}]\n{text}"));
+        }
+        ToolOutput::ok(out).with_detail(detail)
     }
 
     fn send(&self, ctx: &ToolContext, arguments: &Value) -> ToolOutput {
@@ -483,6 +566,94 @@ impl SessionBus {
             "{opening}{follow} A reply, if it sends one, arrives as a <session-message from=\"{to}\"> message. Do not poll, sleep or wait for it; continue with other work or end your turn."
         ))
         .with_detail(detail)
+    }
+}
+
+/// The last `last` user and assistant texts of a session's main agent, oldest first:
+/// each cut to [`READ_MESSAGE_CHARS`], all of them to about [`READ_TOTAL_CHARS`] (older
+/// ones are dropped first).
+pub(crate) fn readable_messages(events: &[Event], last: usize) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    let mut total = 0;
+    for event in events.iter().rev() {
+        if out.len() >= last {
+            break;
+        }
+        if event.agent_path != ["main"] {
+            continue;
+        }
+        let (role, text) = match &event.body {
+            EventBody::Message { source, text, .. } => {
+                let role = match source {
+                    MessageSource::User | MessageSource::RemoteUser => "user",
+                    MessageSource::Session { .. } => "session message",
+                    MessageSource::System => continue,
+                };
+                (role, text)
+            }
+            EventBody::AssistantText { text, .. } => ("assistant", text),
+            _ => continue,
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let mut text = clip(text, READ_MESSAGE_CHARS);
+        let room = READ_TOTAL_CHARS.saturating_sub(total);
+        if room == 0 {
+            break;
+        }
+        if text.chars().count() > room {
+            text = clip(&text, room);
+        }
+        total += text.chars().count();
+        out.push((role, text));
+    }
+    out.reverse();
+    out
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max.saturating_sub(1)).collect();
+    format!("{head}…")
+}
+
+pub struct SessionReadTool {
+    bus: Arc<SessionBus>,
+}
+
+impl SessionReadTool {
+    pub fn new(bus: Arc<SessionBus>) -> Self {
+        Self { bus }
+    }
+}
+
+#[async_trait]
+impl Tool for SessionReadTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: SESSION_READ_TOOL.into(),
+            description: format!(
+                "Read the latest messages of another agent session of this user (by the id `sessions_list` gives, or a session the user mentioned): its title and state, then its last user and assistant messages, oldest first, each trimmed. Use it to catch up on what another session found or decided before you message it or build on its work. Default {READ_DEFAULT} messages, at most {READ_MAX}. It does not show tool calls or subagents."
+            ),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "description": "The id of the session to read."},
+                    "last": {"type": "integer", "description": "How many of its latest messages to read (default 20, at most 50)."}
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            read_only: true,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, arguments: Value) -> ToolOutput {
+        self.bus.read(ctx, &arguments)
     }
 }
 
@@ -677,6 +848,8 @@ mod tests {
                 EventBody::Message {
                     source,
                     text: "hi".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
                 EventBody::TurnStarted {
                     turn_id: turn.into(),
@@ -952,6 +1125,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "talk to T".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             )
             .unwrap();
@@ -1048,6 +1223,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "keep going".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             )
             .unwrap();
@@ -1111,5 +1288,196 @@ mod tests {
         session.title = "Say \"hi\" <now>".into();
         let notice = idle_notice(&session, None);
         assert!(notice.contains("title=\"Say &quot;hi&quot; &lt;now&gt;\" state=\"deleted\""));
+    }
+
+    fn side(bed: &Bed, of: &str) -> String {
+        bed.harness
+            .store
+            .create_session(NewSession {
+                title: "Side".into(),
+                cwd: "/work/side".into(),
+                side_of: Some(of.to_string()),
+                model: "m".into(),
+                ..NewSession::default()
+            })
+            .unwrap()
+            .id
+    }
+
+    async fn read(bed: &Bed, from: &str, arguments: Value) -> ToolOutput {
+        SessionReadTool::new(bed.bus.clone())
+            .call(&bed.ctx(from), arguments)
+            .await
+    }
+
+    fn log(bed: &Bed, session_id: &str, bodies: Vec<EventBody>) {
+        for body in bodies {
+            bed.harness
+                .store
+                .append_event(session_id, &["main".to_string()], body)
+                .unwrap();
+        }
+    }
+
+    fn message(source: MessageSource, text: &str) -> EventBody {
+        EventBody::Message {
+            source,
+            text: text.into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+        }
+    }
+
+    fn reply(text: &str) -> EventBody {
+        EventBody::AssistantText {
+            turn_id: "t".into(),
+            text: text.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn side_sessions_are_not_listed() {
+        let bed = Bed::new();
+        let other = bed.session("Other", SessionState::Idle);
+        side(&bed, &other);
+        let output = SessionsListTool::new(bed.bus.clone())
+            .call(&bed.ctx(&bed.me()), json!({}))
+            .await;
+        assert!(
+            output.output.starts_with("1 other session:"),
+            "{}",
+            output.output
+        );
+        assert!(!output.output.contains("Side"));
+    }
+
+    #[tokio::test]
+    async fn session_read_returns_the_latest_texts_oldest_first() {
+        let bed = Bed::new();
+        let other = bed.session("Helper", SessionState::Idle);
+        log(
+            &bed,
+            &other,
+            vec![
+                message(MessageSource::User, "first question"),
+                reply("first answer"),
+                message(MessageSource::System, "a task ended"),
+                message(
+                    MessageSource::Session {
+                        session_id: "ses_x".into(),
+                        title: None,
+                    },
+                    "from a teammate",
+                ),
+                reply("second answer"),
+                message(MessageSource::User, "third question"),
+                reply(&"long ".repeat(2_000)),
+            ],
+        );
+        bed.harness
+            .store
+            .append_event(
+                &other,
+                &["main".to_string(), "explore#1".to_string()],
+                reply("subagent text"),
+            )
+            .unwrap();
+
+        let output = read(&bed, &bed.me(), json!({"id": other})).await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+        let text = &output.output;
+        assert!(text.starts_with(&format!(
+            "Session {other} (\"Helper\"), idle — /work/Helper:"
+        )));
+        let order: Vec<usize> = [
+            "first question",
+            "first answer",
+            "from a teammate",
+            "second answer",
+            "third question",
+        ]
+        .iter()
+        .map(|needle| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {text}"))
+        })
+        .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(text.contains("[session message]\nfrom a teammate"));
+        assert!(!text.contains("a task ended") && !text.contains("subagent text"));
+        // One long message is cut.
+        assert!(text.contains('…'));
+        assert!(text.chars().count() < READ_TOTAL_CHARS + 500);
+        assert_eq!(output.detail.unwrap()["messages"], 6);
+
+        // `last` keeps the newest.
+        let output = read(&bed, &bed.me(), json!({"id": other, "last": 2})).await;
+        assert!(!output.output.contains("first answer"));
+        assert!(output.output.contains("third question"));
+    }
+
+    #[tokio::test]
+    async fn session_read_caps_the_total() {
+        let bed = Bed::new();
+        let other = bed.session("Chatty", SessionState::Idle);
+        log(
+            &bed,
+            &other,
+            (0..40)
+                .map(|i| reply(&format!("{i:02} {}", "x".repeat(3_000))))
+                .collect(),
+        );
+        let output = read(&bed, &bed.me(), json!({"id": other, "last": 50})).await;
+        let text = &output.output;
+        // The newest come first to fill the budget.
+        assert!(
+            text.contains("39 x") && !text.contains("00 x"),
+            "{}",
+            &text[..200]
+        );
+        assert!(text.chars().count() <= READ_TOTAL_CHARS + 400);
+    }
+
+    #[tokio::test]
+    async fn session_read_refusals() {
+        let bed = Bed::new();
+        let other = bed.session("Other", SessionState::Idle);
+        let side_id = side(&bed, &other);
+        let child = bed.child("Child", SessionState::Idle, Some(&other));
+        for (arguments, expected) in [
+            (json!({"id": bed.me()}), "your own session"),
+            (json!({"id": "ses_nope"}), "No session \"ses_nope\""),
+            (json!({"id": side_id}), "cannot be read"),
+            (json!({"id": child}), "cannot be read"),
+            (json!({}), "`id`"),
+            (json!({"id": other, "last": 0}), "`last`"),
+        ] {
+            let output = read(&bed, &bed.me(), arguments).await;
+            assert_eq!(output.status, ToolStatus::Error);
+            assert!(output.output.contains(expected), "{}", output.output);
+        }
+        let mut ctx = bed.ctx(&bed.me());
+        ctx.agent_path.push("explore#1".into());
+        let output = SessionReadTool::new(bed.bus.clone())
+            .call(&ctx, json!({"id": other}))
+            .await;
+        assert_eq!(output.status, ToolStatus::Error);
+    }
+
+    #[test]
+    fn a_report_to_subscription_is_one_shot() {
+        let bed = Bed::new();
+        let parent = bed.session("Lead", SessionState::Idle);
+        let task = bed.session("Subtask", SessionState::Idle);
+        bed.bus.subscribe(&parent, &task);
+        bed.bus.turn_ended(&task, TurnOutcome::Completed);
+        let inbox = bed.inbox(&parent);
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].text.starts_with(&format!(
+            "<session-idle session=\"{task}\" title=\"Subtask\""
+        )));
+        assert_eq!(bed.wakes(), vec![parent.clone()]);
+        bed.bus.turn_ended(&task, TurnOutcome::Completed);
+        assert!(bed.inbox(&parent).is_empty());
     }
 }

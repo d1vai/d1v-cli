@@ -106,6 +106,9 @@ session.
     subscriber that is archived is dropped.
   - Errors: an unknown id, the caller's own id, an archived target, neither message
     nor `notify_when_idle`, a message over 20,000 characters.
+- `session_read {id, last?}`: the last `last` (default 20, max 50) user and assistant
+  texts of another top-level session, oldest first, each cut to 4,000 characters and
+  16,000 in all, after its title and state. Side and subagent sessions cannot be read.
 
 The receiver's model sees the message as
 `<session-message from="<id>" from-title="<title>">…</session-message>`
@@ -128,6 +131,30 @@ Wire additions (protocol 1, additive): `MessageSource::Session` gains an optiona
 `title`, so a `message` event reads
 `{"source": {"kind": "session", "session_id": "ses_…", "title": "…"}, "text": "…"}`.
 `sessions.list` already carries `state` and `updated_at`.
+
+## Composer features
+
+Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash commands
+(`commands.list` / `commands.expand`), `sessions.fork`, side questions
+(`sessions.side`), linked subtasks (`sessions.create` with `report_to`) and
+`sessions.compact`. The wire contract, with the exact shapes, is
+[composer-protocol.md](composer-protocol.md).
+
+- Pictures and PDFs are copied into `<home>/attachments/<session_id>/` at send time and
+  read from there for every request (a few are cached in memory); the log stores only
+  their paths. Mentions are resolved once at send time and stored with the message.
+- Forks and side sessions start with a copy of the source's main-agent events
+  (`d1v-agent/src/fork.rs`), not a rendered text snapshot, so reasoning replay and tool
+  call/result pairing stay valid; a compacted source contributes its latest summary
+  as a `Compacted { through_seq: 0 }` event. `SessionInfo.seeded_through` marks where
+  the copy ends.
+- A side session gets the main agent's tools minus `subagent` and the session bus,
+  read-only client tools, preset `read_only`, and no title turn.
+- `report_to` reuses the session bus's one-shot idle subscription
+  (`SessionBus::subscribe`).
+- `sessions.compact` holds the session's runner slot while it runs, so no turn starts
+  meanwhile; it summarises with `Compaction::Manual` (the conversation as messages, a
+  forced cut that keeps the newest exchange).
 
 ## Conventions
 

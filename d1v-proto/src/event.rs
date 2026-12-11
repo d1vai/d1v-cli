@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{MessageSource, Millis, SessionId, TaskId, TurnId};
+use crate::{Attachment, Mention, MessageSource, Millis, SessionId, TaskId, TurnId};
 
 /// A durable, replayable entry in a session's append-only log. `seq` starts at 1 and
 /// has no gaps within a session.
@@ -23,6 +23,12 @@ pub enum EventBody {
     Message {
         source: MessageSource,
         text: String,
+        /// Files sent with the message; omitted when none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<Attachment>,
+        /// `@` mentions, as sent plus what the daemon resolved; omitted when none.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mentions: Vec<Mention>,
     },
     TurnStarted {
         turn_id: TurnId,

@@ -23,7 +23,10 @@ use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::{
-    bus::{SESSION_SEND_TOOL, SESSIONS_LIST_TOOL, SessionBus, SessionSendTool, SessionsListTool},
+    bus::{
+        SESSION_READ_TOOL, SESSION_SEND_TOOL, SESSIONS_LIST_TOOL, SessionBus, SessionReadTool,
+        SessionSendTool, SessionsListTool,
+    },
     catalog, compaction,
     history::{self, History, NOT_DISPATCHED, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
@@ -184,6 +187,10 @@ pub struct Agent {
     pub(crate) base_tools: ToolRegistry,
     /// The main agent's tools.
     tools: ToolRegistry,
+    /// A side session's tools: the main agent's without `subagent` and the session bus.
+    side_tools: ToolRegistry,
+    /// Attached pictures and PDFs read from disk, by stored path (a few recent ones).
+    media: Mutex<VecDeque<(String, ImagePart)>>,
     pub(crate) config: AgentConfig,
     live: Mutex<HashMap<String, String>>,
     /// Tool results at or before this seq are shown pruned (per session and agent).
@@ -207,6 +214,21 @@ enum Action {
     External {
         read_only: bool,
     },
+}
+
+/// Attached pictures and PDFs kept in memory between the requests of a turn.
+const MEDIA_CACHE: usize = 8;
+
+/// Why history is being compacted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compaction {
+    /// The request is near the context window.
+    Auto,
+    /// The provider said the request was too large: the history goes as text.
+    Overflow,
+    /// `sessions.compact`: summarise whatever can be, now. Returns whether a summary
+    /// was written.
+    Manual,
 }
 
 /// How many of a session's latest pictures stay attached to their results.
@@ -255,6 +277,7 @@ impl Agent {
                     && tool.name != crate::subagent::SUBAGENT_TOOL
                     && tool.name != SESSIONS_LIST_TOOL
                     && tool.name != SESSION_SEND_TOOL
+                    && tool.name != SESSION_READ_TOOL
             });
             let bus = Arc::new(SessionBus::new(services.clone()));
             let mut main_tools = base_tools.clone();
@@ -262,7 +285,16 @@ impl Agent {
             main_tools.register(Arc::new(WrapUpTool));
             main_tools.register(Arc::new(SessionsListTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionSendTool::new(bus.clone())));
+            main_tools.register(Arc::new(SessionReadTool::new(bus.clone())));
+            let side_tools = main_tools.filtered(|tool| {
+                tool.name != crate::subagent::SUBAGENT_TOOL
+                    && tool.name != SESSIONS_LIST_TOOL
+                    && tool.name != SESSION_SEND_TOOL
+                    && tool.name != SESSION_READ_TOOL
+            });
             Self {
+                side_tools,
+                media: Mutex::new(VecDeque::new()),
                 bus,
                 services,
                 base_tools,
@@ -302,9 +334,16 @@ impl Agent {
                 EventBody::Message {
                     source: item.source,
                     text: item.text,
+                    attachments: item.attachments,
+                    mentions: item.mentions,
                 },
             );
         }
+        let side = self
+            .services
+            .store
+            .session(session_id)
+            .is_ok_and(|session| session.side_of.is_some());
         let turn_id = new_id("turn");
         self.set_state(session_id, SessionState::Running);
         self.append(
@@ -320,9 +359,14 @@ impl Agent {
             turn_id: turn_id.clone(),
             path: path.clone(),
             role: PromptRole::Main,
-            tools: self.tools.clone(),
-            external: ExternalAccess::All,
-            may_write: true,
+            tools: self.tools_for(side).clone(),
+            // A side question only looks: no client tool that acts, no writes.
+            external: if side {
+                ExternalAccess::ReadOnly
+            } else {
+                ExternalAccess::All
+            },
+            may_write: !side,
             cancel,
         };
         let result = self.run_loop(run).await;
@@ -349,6 +393,133 @@ impl Agent {
     #[cfg(test)]
     pub(crate) fn tools_for_tests(&self) -> &ToolRegistry {
         &self.tools
+    }
+
+    fn tools_for(&self, side: bool) -> &ToolRegistry {
+        if side { &self.side_tools } else { &self.tools }
+    }
+
+    /// One-shot: `subscriber` is told with a `<session-idle>` notice when `target` next
+    /// ends a turn or is archived (linked subtasks).
+    pub fn watch_idle(&self, subscriber: &str, target: &str) {
+        self.bus.subscribe(subscriber, target);
+    }
+
+    /// Reads attached pictures and PDFs for a request. A model that cannot see them, or
+    /// a file that is gone, gets a note in the text instead.
+    fn load_media(
+        &self,
+        media: &[d1v_proto::Attachment],
+        model: &str,
+        text: &mut String,
+    ) -> Vec<ImagePart> {
+        let mut parts = Vec::new();
+        for attachment in media {
+            let pdf = attachment.kind == d1v_proto::AttachmentKind::Pdf;
+            let visible = if pdf {
+                catalog::supports_pdf(model)
+            } else {
+                catalog::supports_images(model)
+            };
+            let name = if attachment.name.is_empty() {
+                &attachment.path
+            } else {
+                &attachment.name
+            };
+            if !visible {
+                text.push_str(&format!(
+                    "\n[{name} is attached, but the current model cannot read {}, so it is not shown.]",
+                    if pdf { "PDF attachments" } else { "pictures" }
+                ));
+                continue;
+            }
+            match self.media_part(attachment) {
+                Some(part) => parts.push(part),
+                None => text.push_str(&format!(
+                    "\n[{name} was attached, but {} can no longer be read.]",
+                    attachment.path
+                )),
+            }
+        }
+        parts
+    }
+
+    fn media_part(&self, attachment: &d1v_proto::Attachment) -> Option<ImagePart> {
+        let mut cache = self.media.lock().unwrap();
+        if let Some((_, part)) = cache.iter().find(|(path, _)| *path == attachment.path) {
+            return Some(part.clone());
+        }
+        drop(cache);
+        let bytes = std::fs::read(&attachment.path).ok()?;
+        let media_type = attachment.mime.clone().unwrap_or_else(|| {
+            if attachment.kind == d1v_proto::AttachmentKind::Pdf {
+                "application/pdf".into()
+            } else {
+                "image/png".into()
+            }
+        });
+        let part = ImagePart {
+            media_type,
+            data: d1v_core::base64(&bytes),
+        };
+        cache = self.media.lock().unwrap();
+        cache.push_back((attachment.path.clone(), part.clone()));
+        while cache.len() > MEDIA_CACHE {
+            cache.pop_front();
+        }
+        Some(part)
+    }
+
+    /// `sessions.compact`: summarises the session's history now, with the same
+    /// compaction a long turn gets. The caller makes sure no turn is running. Returns
+    /// false when there was nothing to compact.
+    pub async fn compact_now(
+        self: &Arc<Self>,
+        session_id: &str,
+        cancel: CancellationToken,
+    ) -> d1v_core::Result<bool> {
+        let session = self.services.store.session(session_id)?;
+        let model = self
+            .services
+            .models
+            .resolve(&session)
+            .await
+            .map_err(|error| CoreError::Conflict(format!("no model available: {error}")))?;
+        let side = session.side_of.is_some();
+        let run = Run {
+            session_id: session_id.to_string(),
+            turn_id: new_id("compact"),
+            path: vec![MAIN_AGENT.to_string()],
+            role: PromptRole::Main,
+            tools: self.tools_for(side).clone(),
+            external: if side {
+                ExternalAccess::ReadOnly
+            } else {
+                ExternalAccess::All
+            },
+            may_write: !side,
+            cancel,
+        };
+        let tools = self.descriptors(&run);
+        let env = Environment::detect(&PathBuf::from(&session.cwd));
+        let system = vec![
+            ChatMessage::System {
+                text: prompt::base_prompt(run.role, &tools, self.config.subagent_concurrency),
+            },
+            ChatMessage::System {
+                text: prompt::context_prompt(&env, self.config.instructions_max_bytes),
+            },
+        ];
+        match self
+            .compact(&run, &model, &system, &tools, u64::MAX, Compaction::Manual)
+            .await
+        {
+            Ok(written) => Ok(written),
+            Err(StepError::Cancelled) => Err(CoreError::Conflict("compaction was stopped".into())),
+            Err(StepError::Llm(error)) => {
+                Err(CoreError::Other(format!("compaction failed: {error}")))
+            }
+        }
     }
 
     /// The session was archived: sessions waiting for it to go idle are told it will
@@ -590,6 +761,8 @@ impl Agent {
                                 EventBody::Message {
                                     source: item.source,
                                     text: item.text,
+                                    attachments: item.attachments,
+                                    mentions: item.mentions,
                                 },
                             );
                         }
@@ -606,6 +779,8 @@ impl Agent {
                         EventBody::Message {
                             source: MessageSource::System,
                             text,
+                            attachments: Vec::new(),
+                            mentions: Vec::new(),
                         },
                     );
                 }
@@ -681,7 +856,14 @@ impl Agent {
                 && size >= ceiling
             {
                 match self
-                    .compact(&run, &model, &system, &request_tools, ceiling, false)
+                    .compact(
+                        &run,
+                        &model,
+                        &system,
+                        &request_tools,
+                        ceiling,
+                        Compaction::Auto,
+                    )
                     .await
                 {
                     Ok(true) => match self.history(&run, &mut log) {
@@ -715,11 +897,14 @@ impl Agent {
             let mut overflow_recovered = false;
             let response = loop {
                 let mut messages = system.clone();
-                messages.extend(history.messages());
+                messages.extend(
+                    history.messages_with(|media, text| self.load_media(media, &model.model, text)),
+                );
                 self.attach_images(&run.session_id, &model.model, &mut messages);
                 if last_step {
                     messages.push(ChatMessage::User {
                         text: format!("{SYSTEM_PREFIX}\n{MAX_STEPS_PROMPT}"),
+                        images: Vec::new(),
                     });
                 }
                 // OC `outputLimit`: the provider-measured size of the last request
@@ -776,7 +961,14 @@ impl Agent {
                             compaction::ceiling(model.context_window, model.max_output_tokens)
                                 .unwrap_or(u64::MAX);
                         match self
-                            .compact(&run, &model, &system, &request_tools, ceiling, true)
+                            .compact(
+                                &run,
+                                &model,
+                                &system,
+                                &request_tools,
+                                ceiling,
+                                Compaction::Overflow,
+                            )
                             .await
                         {
                             Ok(true) => {
@@ -963,6 +1155,8 @@ impl Agent {
                     EventBody::Message {
                         source: MessageSource::System,
                         text,
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
                     },
                 );
             }
@@ -997,6 +1191,8 @@ impl Agent {
                         EventBody::Message {
                             source: MessageSource::System,
                             text: LENGTH_PROMPT.into(),
+                            attachments: Vec::new(),
+                            mentions: Vec::new(),
                         },
                     );
                 }
@@ -1546,8 +1742,9 @@ impl Agent {
         system: &[ChatMessage],
         tools: &[ToolDescriptor],
         ceiling: u64,
-        force: bool,
+        mode: Compaction,
     ) -> Result<bool, StepError> {
+        let force = mode != Compaction::Auto;
         // Compaction is rare: it reads the log afresh rather than share the loop's copy.
         let mut history = self
             .history(run, &mut Vec::new())
@@ -1569,7 +1766,9 @@ impl Agent {
                 *entry = (*entry).max(floor);
             }
         }
-        if !force && changed && fixed + compaction::estimate_messages(&history.messages()) < ceiling
+        if mode == Compaction::Auto
+            && changed
+            && fixed + compaction::estimate_messages(&history.messages()) < ceiling
         {
             return Ok(true);
         }
@@ -1581,7 +1780,7 @@ impl Agent {
                 .flatten()
         });
         let Some(cut) = cut else {
-            return Ok(changed);
+            return Ok(changed && mode != Compaction::Manual);
         };
         let through_seq = history.entries[cut].first_seq.saturating_sub(1);
         let head = History {
@@ -1591,17 +1790,21 @@ impl Agent {
         let head_messages = head.messages();
         let prompt = compaction::summary_prompt(head.summary.is_some());
         let mut messages = system.to_vec();
-        if force {
+        if mode == Compaction::Overflow {
             messages.push(ChatMessage::User {
                 text: format!(
                     "Here is the conversation so far, as text:\n\n{}",
                     compaction::transcript(&head_messages)
                 ),
+                images: Vec::new(),
             });
         } else {
             messages.extend(head_messages.iter().cloned());
         }
-        messages.push(ChatMessage::User { text: prompt });
+        messages.push(ChatMessage::User {
+            text: prompt,
+            images: Vec::new(),
+        });
 
         let mut summary = None;
         for attempt in 0..2 {
@@ -1633,6 +1836,7 @@ impl Agent {
                 });
                 messages.push(ChatMessage::User {
                     text: compaction::RETRY_PROMPT.into(),
+                    images: Vec::new(),
                 });
             }
         }
@@ -1645,7 +1849,7 @@ impl Agent {
             >= compaction::estimate_messages(&head_messages)
         {
             // DSH: a summary that is not smaller than what it replaces is not written.
-            return Ok(changed);
+            return Ok(changed && mode != Compaction::Manual);
         }
         self.append(
             &run.session_id,

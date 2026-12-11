@@ -92,12 +92,13 @@ impl EventLog for FakeStore {
 }
 
 impl Inbox for FakeStore {
-    fn push_inbox(
+    fn push_inbox_with(
         &self,
         _session_id: &str,
         _source: d1v_proto::MessageSource,
         _text: &str,
         _delivery: Delivery,
+        _extras: d1v_core::MessageExtras,
     ) -> Result<InboxItem> {
         Err(CoreError::Other("not in fake".into()))
     }

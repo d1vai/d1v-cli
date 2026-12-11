@@ -3,23 +3,28 @@
 use std::{path::Path, sync::Arc};
 
 use d1v_agent::title::PLACEHOLDER_TITLE;
-use d1v_core::{CoreError, NewSession, Paths, Result, Services, SessionPatch, TaskFilter, new_id};
+use d1v_core::{
+    CoreError, MessageExtras, NewSession, Paths, Result, Services, SessionPatch, TaskFilter, new_id,
+};
 use d1v_proto::{
-    AccountSetDefaultEnvParams, ApprovalsRespondParams, Delivery, EnvMergeParams, EnvStatusParams,
-    EventsListParams, EventsListResult, EventsSubscribeParams, GrantsListResult,
+    AccountSetDefaultEnvParams, ApprovalsRespondParams, CommandsExpandParams, CommandsExpandResult,
+    CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
+    EventsListParams, EventsListResult, EventsSubscribeParams, FilesSearchParams, GrantsListResult,
     GrantsRevokeParams, HelloParams, HelloResult, MessageSource, ModelsListParams,
-    PROTOCOL_VERSION, ProvidersRegisterParams, SessionRef, SessionState, SessionsCreateParams,
-    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
-    SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
-    TasksTailParams, TitleSource, methods, notifications,
+    PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, SessionInfo, SessionRef,
+    SessionState, SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsListParams,
+    SessionsListResult, SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef,
+    TasksListParams, TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods,
+    notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     approvals::Approvals,
-    env,
+    attachments, commands, env,
     external::Externals,
+    files::FileIndex,
     hub::Conn,
     models::Models,
     titles::git_meta,
@@ -36,7 +41,21 @@ pub trait SessionControl: Send + Sync {
     fn live_text(&self, session_id: &str) -> String;
     /// The session was just archived.
     fn archived(&self, _session_id: &str) {}
+    /// One-shot `<session-idle>` notice for `subscriber` when `target` next ends a turn
+    /// or is archived.
+    fn watch_idle(&self, _subscriber: &str, _target: &str) {}
+    /// Compacts the session's history now; refused while a turn runs. False when there
+    /// was nothing to compact.
+    fn compact(&self, _session_id: &str) -> BoxFuture<Result<bool>> {
+        Box::pin(async {
+            Err(CoreError::Unavailable(
+                "compaction is not supported here".into(),
+            ))
+        })
+    }
 }
+
+pub type BoxFuture<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 const EVENTS_PAGE_LIMIT: u32 = 500;
 
@@ -52,7 +71,14 @@ pub struct Rpc {
     pub paths: Paths,
     /// Model used when a session does not name one.
     pub default_model: String,
+    /// `files.search` indexes, per folder.
+    pub files: Arc<FileIndex>,
+    /// For the user's own slash commands; `None` lists project commands only.
+    pub user_home: Option<std::path::PathBuf>,
 }
+
+/// Longest title of a side session, taken from its question.
+const SIDE_TITLE_CHARS: usize = 60;
 
 impl Rpc {
     /// Where session worktrees live: `<local root>/worktrees`.
@@ -113,6 +139,18 @@ impl Rpc {
             }
             methods::SESSIONS_CREATE => {
                 let params: SessionsCreateParams = parse(params)?;
+                let report_to = match &params.report_to {
+                    Some(id) => {
+                        let parent = store.session(id)?;
+                        if parent.state == SessionState::Archived {
+                            return Err(CoreError::Conflict(format!(
+                                "session {id} is archived and cannot receive a report"
+                            )));
+                        }
+                        Some(parent)
+                    }
+                    None => None,
+                };
                 let cwd = Path::new(&params.cwd);
                 if !cwd.is_absolute() || !cwd.is_dir() {
                     return Err(CoreError::Invalid(format!(
@@ -175,6 +213,8 @@ impl Rpc {
                     effort: params.effort,
                     worktree: params.worktree,
                     worktree_base: worktree_base.clone(),
+                    report_to: report_to.as_ref().map(|parent| parent.id.clone()),
+                    ..NewSession::default()
                 });
                 let session = match created {
                     Ok(session) => session,
@@ -196,6 +236,20 @@ impl Rpc {
                         return Err(error);
                     }
                 };
+                // A linked subtask: told whom to report to, and the parent hears when
+                // its turn ends even if it never reports.
+                let session = match &report_to {
+                    Some(parent) => {
+                        store.append_event(
+                            &session.id,
+                            &["main".to_string()],
+                            d1v_agent::fork::report_note(parent),
+                        )?;
+                        self.control.watch_idle(&parent.id, &session.id);
+                        store.session(&session.id)?
+                    }
+                    None => session,
+                };
                 self.services.sink.session_changed(&session);
                 reply(session)
             }
@@ -212,14 +266,38 @@ impl Rpc {
                 if session.state == SessionState::Archived {
                     return Err(CoreError::Conflict("the session is archived".into()));
                 }
-                if params.text.trim().is_empty() {
+                if params.text.trim().is_empty() && params.attachments.is_empty() {
                     return Err(CoreError::Invalid("the message is empty".into()));
                 }
                 let delivery = match session.state {
                     SessionState::Running | SessionState::Waiting => params.delivery,
                     _ => Delivery::Queue,
                 };
-                store.push_inbox(&params.session_id, source_of(conn), &params.text, delivery)?;
+                let extras = if params.attachments.is_empty() && params.mentions.is_empty() {
+                    MessageExtras::default()
+                } else {
+                    let root = self.paths.root.clone();
+                    let id = params.session_id.clone();
+                    let sent = params.attachments.clone();
+                    let attachments =
+                        blocking(move || attachments::prepare(&root, &id, &sent)).await?;
+                    let mentions = attachments::resolve_mentions(
+                        Path::new(&session.cwd),
+                        &params.mentions,
+                        store.as_ref(),
+                    );
+                    MessageExtras {
+                        attachments,
+                        mentions,
+                    }
+                };
+                store.push_inbox_with(
+                    &params.session_id,
+                    source_of(conn),
+                    &params.text,
+                    delivery,
+                    extras,
+                )?;
                 self.control.wake(&params.session_id);
                 reply(json!({}))
             }
@@ -241,6 +319,12 @@ impl Rpc {
                 let session = store.update_session(&params.session_id, patch)?;
                 self.services.sink.session_changed(&session);
                 self.control.archived(&params.session_id);
+                // Side questions go with the session they were about.
+                for side in store.sessions(false)? {
+                    if side.side_of.as_deref() == Some(params.session_id.as_str()) {
+                        self.archive_side(&side.id).await;
+                    }
+                }
                 let mut result = reply(&session)?;
                 if session.worktree {
                     let removal = self.remove_worktree(&session).await;
@@ -395,12 +479,177 @@ impl Rpc {
                 reply(json!({}))
             }
             methods::ACCOUNT_STATUS => reply(self.models.account_status()),
+            methods::FILES_SEARCH => {
+                let params: FilesSearchParams = parse(params)?;
+                reply(
+                    self.files
+                        .search(&params.cwd, &params.query, params.limit)
+                        .await?,
+                )
+            }
+            methods::COMMANDS_LIST => {
+                let params: CommandsListParams = parse(params)?;
+                let cwd = existing_dir(&params.cwd)?;
+                let home = self.user_home.clone();
+                reply(CommandsListResult {
+                    commands: blocking(move || Ok(commands::list(&cwd, home.as_deref()))).await?,
+                })
+            }
+            methods::COMMANDS_EXPAND => {
+                let params: CommandsExpandParams = parse(params)?;
+                let cwd = existing_dir(&params.cwd)?;
+                let home = self.user_home.clone();
+                let text = blocking(move || {
+                    commands::expand(&cwd, home.as_deref(), &params.name, &params.arguments)
+                })
+                .await?;
+                reply(CommandsExpandResult { text })
+            }
+            methods::SESSIONS_FORK => {
+                let params: SessionsForkParams = parse(params)?;
+                let source = store.session(&params.session_id)?;
+                if source.parent_id.is_some() {
+                    return Err(CoreError::Invalid(
+                        "a subagent session cannot be forked".into(),
+                    ));
+                }
+                let (title, title_source) = match params.title.map(|t| t.trim().to_string()) {
+                    Some(title) if !title.is_empty() => (title, TitleSource::User),
+                    _ if source.title_source == TitleSource::Placeholder => {
+                        (PLACEHOLDER_TITLE.to_string(), TitleSource::Placeholder)
+                    }
+                    _ => (format!("{} (fork)", source.title), TitleSource::Auto),
+                };
+                let note = d1v_agent::fork::fork_note(&source);
+                let session = self
+                    .seeded_session(
+                        &source,
+                        NewSession {
+                            title,
+                            title_source,
+                            emoji: source.emoji.clone(),
+                            forked_from: Some(source.id.clone()),
+                            preset: source.preset,
+                            ..NewSession::default()
+                        },
+                        note,
+                    )
+                    .await?;
+                reply(session)
+            }
+            methods::SESSIONS_SIDE => {
+                let params: SessionsSideParams = parse(params)?;
+                let question = params.text.trim().to_string();
+                if question.is_empty() {
+                    return Err(CoreError::Invalid("the question is empty".into()));
+                }
+                let parent = store.session(&params.session_id)?;
+                if parent.state == SessionState::Archived {
+                    return Err(CoreError::Conflict("the session is archived".into()));
+                }
+                if parent.side_of.is_some() || parent.parent_id.is_some() {
+                    return Err(CoreError::Invalid(
+                        "ask side questions about a main session".into(),
+                    ));
+                }
+                let note = d1v_agent::fork::side_note(&parent);
+                let session = self
+                    .seeded_session(
+                        &parent,
+                        NewSession {
+                            title: side_title(&question),
+                            // Not a placeholder: a side question gets no title turn.
+                            title_source: TitleSource::Auto,
+                            side_of: Some(parent.id.clone()),
+                            preset: PermissionPreset::ReadOnly,
+                            ..NewSession::default()
+                        },
+                        note,
+                    )
+                    .await?;
+                store.push_inbox(&session.id, source_of(conn), &question, Delivery::Queue)?;
+                self.control.wake(&session.id);
+                reply(session)
+            }
+            methods::SESSIONS_COMPACT => {
+                let params: SessionRef = parse(params)?;
+                let session = store.session(&params.session_id)?;
+                if session.state == SessionState::Archived {
+                    return Err(CoreError::Conflict("the session is archived".into()));
+                }
+                if !self.control.compact(&params.session_id).await? {
+                    return Err(CoreError::Conflict(
+                        "nothing to compact: the conversation is too short".into(),
+                    ));
+                }
+                reply(json!({}))
+            }
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
     }
 }
 
 impl Rpc {
+    /// A session seeded with `source`'s history (see `d1v_agent::fork`): same folder,
+    /// provider, model and effort, a copy of the history the model sees, then `note`.
+    async fn seeded_session(
+        &self,
+        source: &SessionInfo,
+        new: NewSession,
+        note: d1v_proto::EventBody,
+    ) -> Result<SessionInfo> {
+        let store = self.services.store.clone();
+        let events = store.events(&source.id, 0, 0)?;
+        let mut seed = d1v_agent::fork::seed(&events);
+        let seeded_through = seed.len() as u64;
+        seed.push((vec!["main".to_string()], note));
+        let meta = git_meta(Path::new(&source.cwd));
+        let session = store.create_session(NewSession {
+            cwd: source.cwd.clone(),
+            project_root: source.project_root.clone().or(meta.project_root),
+            branch: meta.branch.or_else(|| source.branch.clone()),
+            engine: source.engine,
+            provider: source.provider.clone(),
+            model: source.model.clone(),
+            effort: source.effort,
+            seeded_through: (seeded_through > 0).then_some(seeded_through),
+            ..new
+        })?;
+        let id = session.id.clone();
+        let appended = {
+            let store = store.clone();
+            blocking(move || store.append_event_batch(&id, seed)).await
+        };
+        if let Err(error) = appended {
+            // Do not leave a half-seeded session in the list.
+            let patch = SessionPatch {
+                state: Some(SessionState::Archived),
+                ..SessionPatch::default()
+            };
+            let _ = store.update_session(&session.id, patch);
+            return Err(error);
+        }
+        let session = store.session(&session.id)?;
+        self.services.sink.session_changed(&session);
+        Ok(session)
+    }
+
+    /// Archives a side session with its parent.
+    async fn archive_side(&self, session_id: &str) {
+        self.approvals.cancel_session(session_id);
+        self.control.interrupt(session_id);
+        let _ = self.services.tasks.stop_session(session_id).await;
+        let _ = self.services.store.release_leases(session_id);
+        let patch = SessionPatch {
+            state: Some(SessionState::Archived),
+            ..SessionPatch::default()
+        };
+        if let Ok(session) = self.services.store.update_session(session_id, patch) {
+            self.services.sink.session_changed(&session);
+            self.control.archived(session_id);
+        }
+    }
+
     /// Removes an archived session's worktree when nothing would be lost.
     async fn remove_worktree(&self, session: &d1v_proto::SessionInfo) -> Removal {
         let top = worktree::top(&self.worktrees_dir(), &session.id);
@@ -444,5 +693,37 @@ fn source_of(conn: &Conn) -> MessageSource {
         MessageSource::RemoteUser
     } else {
         MessageSource::User
+    }
+}
+
+fn existing_dir(cwd: &str) -> Result<std::path::PathBuf> {
+    let path = std::path::PathBuf::from(cwd);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(CoreError::Invalid(format!("{cwd} is not a directory")));
+    }
+    Ok(path)
+}
+
+/// A side session's title: its question on one line, cut to 60 characters.
+fn side_title(question: &str) -> String {
+    let line = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= SIDE_TITLE_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(SIDE_TITLE_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn side_titles_are_one_line_and_short() {
+        assert_eq!(
+            super::side_title("why  did we\npick sqlite?"),
+            "why did we pick sqlite?"
+        );
+        let long = super::side_title(&"word ".repeat(30));
+        assert_eq!(long.chars().count(), 60);
+        assert!(long.ends_with('…'));
     }
 }

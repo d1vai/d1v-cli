@@ -39,6 +39,20 @@ pub struct SessionInfo {
     /// True when `cwd` is a git worktree the daemon created for this session.
     #[serde(default)]
     pub worktree: bool,
+    /// The session this one was forked from (`sessions.fork`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<SessionId>,
+    /// The session this side question is about (`sessions.side`). Clients list side
+    /// sessions under their parent, not in the main list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of: Option<SessionId>,
+    /// The session this subtask reports to (`sessions.create` with `report_to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_to: Option<SessionId>,
+    /// Forks and side sessions: events up to this sequence number were copied from the
+    /// source session's history (clients may fold them away).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seeded_through: Option<u64>,
     /// Stable index into the client's tag palette, so a session keeps its colour.
     pub color: u8,
     /// Last event sequence number in this session.
@@ -200,6 +214,10 @@ mod tests {
             model: "kimi-k2.6".into(),
             effort: Some(Effort::High),
             worktree: true,
+            forked_from: None,
+            side_of: None,
+            report_to: None,
+            seeded_through: None,
             color: 3,
             last_seq: 12,
             created_at: 1,

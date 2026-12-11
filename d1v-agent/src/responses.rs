@@ -150,7 +150,23 @@ pub(crate) fn build_body(
             ChatMessage::System { text } => {
                 input.push(json!({ "role": "developer", "content": text }));
             }
-            ChatMessage::User { text } => input.push(json!({ "role": "user", "content": text })),
+            ChatMessage::User { text, images } if images.is_empty() => {
+                input.push(json!({ "role": "user", "content": text }));
+            }
+            ChatMessage::User { text, images } => {
+                let mut content = Vec::with_capacity(images.len() + 1);
+                if !text.is_empty() {
+                    content.push(json!({ "type": "input_text", "text": text }));
+                }
+                for image in images {
+                    content.push(if image.is_pdf() {
+                        json!({ "type": "input_file", "filename": "document.pdf", "file_data": image.data_url() })
+                    } else {
+                        json!({ "type": "input_image", "image_url": image.data_url() })
+                    });
+                }
+                input.push(json!({ "role": "user", "content": content }));
+            }
             ChatMessage::Assistant {
                 text,
                 tool_calls,
@@ -854,7 +870,10 @@ mod tests {
             messages: vec![
                 ChatMessage::System { text: "s1".into() },
                 ChatMessage::System { text: "s2".into() },
-                ChatMessage::User { text: "u".into() },
+                ChatMessage::User {
+                    text: "u".into(),
+                    images: Vec::new(),
+                },
                 ChatMessage::Assistant {
                     text: "looking".into(),
                     reasoning: Some("why".into()),
@@ -966,7 +985,10 @@ mod tests {
             &client(&base),
             ChatRequest {
                 model: "gpt-5-mini".into(),
-                messages: vec![ChatMessage::User { text: "hi".into() }],
+                messages: vec![ChatMessage::User {
+                    text: "hi".into(),
+                    images: Vec::new(),
+                }],
                 max_output_tokens: 64,
                 ..ChatRequest::default()
             },
@@ -1001,7 +1023,10 @@ mod tests {
         ])
         .await;
         let client = client(&base);
-        let user = ChatMessage::User { text: "go".into() };
+        let user = ChatMessage::User {
+            text: "go".into(),
+            images: Vec::new(),
+        };
         let (first, _) = send(
             &client,
             ChatRequest {
@@ -1071,7 +1096,10 @@ mod tests {
         let client = client(&base);
         let request = || ChatRequest {
             model: "gpt-5".into(),
-            messages: vec![ChatMessage::User { text: "x".into() }],
+            messages: vec![ChatMessage::User {
+                text: "x".into(),
+                images: Vec::new(),
+            }],
             ..ChatRequest::default()
         };
         let mut errors = Vec::new();
@@ -1103,7 +1131,10 @@ mod tests {
     fn effort_maps_to_reasoning_effort() {
         let request = |model: &str, effort| ChatRequest {
             model: model.into(),
-            messages: vec![ChatMessage::User { text: "u".into() }],
+            messages: vec![ChatMessage::User {
+                text: "u".into(),
+                images: Vec::new(),
+            }],
             effort,
             ..ChatRequest::default()
         };
@@ -1139,5 +1170,44 @@ mod tests {
             &ReplayMemo::default(),
         );
         assert_eq!(body["reasoning"], json!({"summary": "auto"}));
+    }
+
+    #[test]
+    fn user_attachments_are_native_input_parts() {
+        let user = ChatMessage::User {
+            text: "what is in these?".into(),
+            images: vec![
+                d1v_core::ImagePart {
+                    media_type: "image/png".into(),
+                    data: "iVBO".into(),
+                },
+                d1v_core::ImagePart {
+                    media_type: "application/pdf".into(),
+                    data: "JVBE".into(),
+                },
+            ],
+        };
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![user, ChatMessage::user("plain")],
+            ..ChatRequest::default()
+        };
+        let body = build_body(
+            &request,
+            &ResponsesOptions::default(),
+            &ReplayMemo::default(),
+        );
+        assert_eq!(
+            body["input"][0],
+            json!({"role": "user", "content": [
+                {"type": "input_text", "text": "what is in these?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,iVBO"},
+                {"type": "input_file", "filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBE"},
+            ]})
+        );
+        assert_eq!(
+            body["input"][1],
+            json!({"role": "user", "content": "plain"})
+        );
     }
 }

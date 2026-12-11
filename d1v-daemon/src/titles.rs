@@ -78,11 +78,21 @@ impl Titles {
 
     /// Sees every event the agent appends; acts on a user message of the main agent.
     pub fn observe(&self, event: &Event) {
-        if let EventBody::Message { source, text } = &event.body
+        if let EventBody::Message {
+            source,
+            text,
+            attachments,
+            ..
+        } = &event.body
             && source.can_authorize()
             && event.agent_path.len() == 1
             && event.agent_path[0] == MAIN_AGENT
         {
+            // A message of attachments only is named after its first file.
+            let text = match attachments.first() {
+                Some(attachment) if text.trim().is_empty() => &attachment.name,
+                _ => text,
+            };
             self.first_message(&event.session_id, text);
         }
     }

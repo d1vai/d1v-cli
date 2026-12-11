@@ -157,6 +157,8 @@ fn events_round_trip_and_paging() {
         EventBody::Message {
             source: MessageSource::User,
             text: "hi".into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
         },
         EventBody::TurnStarted {
             turn_id: "turn_1".into(),
@@ -1250,7 +1252,7 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 4);
+    assert_eq!(MIGRATIONS.len(), 5);
     let old = store.session("ses_old").unwrap();
     // Version 4: no effort and no worktree for sessions from before.
     assert_eq!(old.effort, None);
@@ -1333,4 +1335,113 @@ fn stores_effort_and_worktree_sessions() {
     assert_eq!(plain.effort, None);
     assert_eq!(store.worktree_base(&plain.id).unwrap(), None);
     assert!(store.worktree_base("ses_missing").is_err());
+}
+
+#[test]
+fn inbox_extras_round_trip_and_old_rows_still_read() {
+    use d1v_proto::{Attachment, AttachmentKind, Mention};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    {
+        // A version-4 database with a queued message.
+        let conn = raw_connection(&paths);
+        for migration in &MIGRATIONS[..4] {
+            conn.execute_batch(migration).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 4;
+             INSERT INTO sessions(id, title, cwd, state, preset, engine, model, color,
+                 last_seq, created_at, updated_at)
+             VALUES ('ses_old', 't', '/p', 'idle', 'ask', 'native', 'm', 0, 0, 5, 6);
+             INSERT INTO inbox(id, session_id, source, text, delivery, created_at)
+             VALUES ('inb_old', 'ses_old', '{\"kind\":\"user\"}', 'old', 'queue', 7);",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&paths).unwrap();
+    let old = store.session("ses_old").unwrap();
+    assert_eq!(old.forked_from, None);
+    assert_eq!(old.side_of, None);
+    assert_eq!(old.seeded_through, None);
+    let extras = MessageExtras {
+        attachments: vec![Attachment {
+            path: "/h/attachments/ses_old/ab.png".into(),
+            name: "shot.png".into(),
+            mime: Some("image/png".into()),
+            kind: AttachmentKind::Image,
+            size: Some(12),
+        }],
+        mentions: vec![Mention::File {
+            path: "src/a.rs".into(),
+            resolved_path: Some("/p/src/a.rs".into()),
+            exists: Some(true),
+        }],
+    };
+    let new = store
+        .push_inbox_with(
+            "ses_old",
+            MessageSource::User,
+            "",
+            Delivery::Queue,
+            extras.clone(),
+        )
+        .unwrap();
+    let taken = store.take_inbox("ses_old", false).unwrap();
+    assert_eq!(taken.len(), 2);
+    assert_eq!(taken[0].text, "old");
+    assert!(taken[0].attachments.is_empty() && taken[0].mentions.is_empty());
+    assert_eq!(taken[1], new);
+    assert_eq!(taken[1].attachments, extras.attachments);
+    assert_eq!(taken[1].mentions, extras.mentions);
+}
+
+#[test]
+fn composer_session_links_and_batched_events() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let source = new_session(&store, "source");
+    let fork = store
+        .create_session(NewSession {
+            title: "fork".into(),
+            cwd: "/tmp/project".into(),
+            model: "m".into(),
+            forked_from: Some(source.id.clone()),
+            side_of: Some(source.id.clone()),
+            report_to: Some(source.id.clone()),
+            seeded_through: Some(3),
+            ..NewSession::default()
+        })
+        .unwrap();
+    let read = store.session(&fork.id).unwrap();
+    assert_eq!(read, fork);
+    assert_eq!(read.forked_from.as_deref(), Some(source.id.as_str()));
+    assert_eq!(read.side_of.as_deref(), Some(source.id.as_str()));
+    assert_eq!(read.report_to.as_deref(), Some(source.id.as_str()));
+    assert_eq!(read.seeded_through, Some(3));
+
+    let sub = vec!["main".to_string(), "explore#1".to_string()];
+    let events = store
+        .append_event_batch(
+            &fork.id,
+            vec![
+                (
+                    main_path(),
+                    EventBody::Error {
+                        message: "a".into(),
+                    },
+                ),
+                (
+                    sub.clone(),
+                    EventBody::Error {
+                        message: "b".into(),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+    assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+    let stored = store.events(&fork.id, 0, 0).unwrap();
+    assert_eq!(stored, events);
+    assert_eq!(stored[1].agent_path, sub);
+    assert_eq!(store.session(&fork.id).unwrap().last_seq, 2);
 }

@@ -4,12 +4,14 @@
 //! Every type here is plain data. Clients in other languages mirror these types; a
 //! change to a serialized shape is a protocol change and must bump [`PROTOCOL_VERSION`].
 
+pub mod composer;
 pub mod event;
 pub mod method;
 pub mod rpc;
 pub mod session;
 pub mod task;
 
+pub use composer::*;
 pub use event::*;
 pub use method::*;
 pub use rpc::*;

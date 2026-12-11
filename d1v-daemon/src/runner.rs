@@ -22,6 +22,18 @@ pub trait TurnEngine: Send + Sync {
     fn live_text(&self, session_id: &str) -> String;
     /// The session was archived (sessions waiting for it to go idle are told).
     fn session_archived(&self, _session_id: &str) {}
+    /// One-shot idle notice for `subscriber` when `target` next ends a turn.
+    fn watch_idle(&self, _subscriber: &str, _target: &str) {}
+    /// Compacts the session's history now. False when there was nothing to compact.
+    async fn compact(
+        &self,
+        _session_id: &str,
+        _cancel: CancellationToken,
+    ) -> d1v_core::Result<bool> {
+        Err(d1v_core::CoreError::Unavailable(
+            "compaction is not supported here".into(),
+        ))
+    }
 }
 
 /// Work the runner triggers around turns (titles, git metadata). Must not block.
@@ -192,6 +204,53 @@ impl SessionControl for Runner {
 
     fn archived(&self, session_id: &str) {
         self.engine.session_archived(session_id);
+    }
+
+    fn watch_idle(&self, subscriber: &str, target: &str) {
+        self.engine.watch_idle(subscriber, target);
+    }
+
+    fn compact(&self, session_id: &str) -> crate::rpc::BoxFuture<d1v_core::Result<bool>> {
+        let me = self.me.upgrade();
+        let session_id = session_id.to_string();
+        Box::pin(async move {
+            let Some(me) = me else {
+                return Err(d1v_core::CoreError::Unavailable(
+                    "the daemon is stopping".into(),
+                ));
+            };
+            // Holding the slot keeps turns from starting meanwhile; a message sent now
+            // waits and starts a turn when the compaction is done.
+            let cancel = {
+                let mut slots = me.slots.lock().unwrap();
+                let slot = slots.entry(session_id.clone()).or_default();
+                let session = me.store.session(&session_id)?;
+                if slot.running.is_some()
+                    || matches!(session.state, SessionState::Running | SessionState::Waiting)
+                {
+                    return Err(d1v_core::CoreError::Conflict(
+                        "the session is in the middle of a turn; compact it when the turn ends"
+                            .into(),
+                    ));
+                }
+                let cancel = CancellationToken::new();
+                slot.running = Some(cancel.clone());
+                cancel
+            };
+            let result = me.engine.compact(&session_id, cancel).await;
+            if let Some(slot) = me.slots.lock().unwrap().get_mut(&session_id) {
+                slot.running = None;
+            }
+            if me
+                .store
+                .sessions_with_inbox()
+                .unwrap_or_default()
+                .contains(&session_id)
+            {
+                me.start(&session_id, true);
+            }
+            result
+        })
     }
 }
 

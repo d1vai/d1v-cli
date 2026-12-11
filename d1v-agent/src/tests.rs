@@ -83,7 +83,7 @@ fn user_texts(messages: &[ChatMessage]) -> Vec<String> {
     messages
         .iter()
         .filter_map(|message| match message {
-            ChatMessage::User { text } => Some(text.clone()),
+            ChatMessage::User { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()
@@ -104,7 +104,7 @@ async fn plain_reply_turn() {
         ["message", "turn_started", "assistant_text", "turn_finished"]
     );
     assert!(
-        matches!(&events[0].body, EventBody::Message { source: MessageSource::User, text } if text == "hi")
+        matches!(&events[0].body, EventBody::Message { source: MessageSource::User, text, .. } if text == "hi")
     );
     let (_, wrap_up, usage) = finished(&events);
     assert!(wrap_up.is_none());
@@ -138,7 +138,13 @@ async fn plain_reply_turn() {
     let request = &harness.llm.requests()[0];
     assert!(matches!(&request.messages[0], ChatMessage::System { text } if text.contains("D1V")));
     assert!(matches!(&request.messages[1], ChatMessage::System { text } if text.contains("<env>")));
-    assert_eq!(request.messages[2], ChatMessage::User { text: "hi".into() });
+    assert_eq!(
+        request.messages[2],
+        ChatMessage::User {
+            text: "hi".into(),
+            images: Vec::new(),
+        }
+    );
     let names: Vec<&str> = request
         .tools
         .iter()
@@ -305,7 +311,7 @@ async fn steer_message_is_injected_between_steps() {
     assert_eq!(users, ["go", "also do y"]);
     // The steer message follows the tool result; the queued one waits for the next turn.
     assert!(
-        matches!(request.messages.last(), Some(ChatMessage::User { text }) if text == "also do y")
+        matches!(request.messages.last(), Some(ChatMessage::User { text, .. }) if text == "also do y")
     );
     let queued = harness
         .store
@@ -533,7 +539,7 @@ async fn repeated_identical_calls_get_a_reminder() {
     let reminders: Vec<_> = harness
         .events()
         .into_iter()
-        .filter(|event| matches!(&event.body, EventBody::Message { source: MessageSource::System, text } if text.contains("repeating the exact same tool call")))
+        .filter(|event| matches!(&event.body, EventBody::Message { source: MessageSource::System, text, .. } if text.contains("repeating the exact same tool call")))
         .collect();
     assert_eq!(reminders.len(), 1);
     let last = harness.llm.requests().pop().unwrap();
@@ -724,6 +730,8 @@ fn seed_history(harness: &Harness, exchanges: usize, chars: usize) {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: format!("question {index} {}", "q".repeat(chars)),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             )
             .unwrap();
@@ -1826,4 +1834,246 @@ async fn subagents_do_not_get_the_session_bus() {
         other => panic!("{other:?}"),
     };
     assert!(!system.contains("# Other sessions"));
+}
+
+// ---------------------------------------------------------------------------------------
+// Composer: attachments, side sessions, manual compaction
+
+fn set_model(harness: &Harness, session_id: &str, model: &str) {
+    harness
+        .services
+        .store
+        .update_session(
+            session_id,
+            d1v_core::SessionPatch {
+                model: Some(model.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_user_attachment_reaches_the_model_as_a_native_part() {
+    use d1v_proto::{Attachment, AttachmentKind, Mention, SessionState};
+    let harness = Harness::new(ScriptedLlm::new(vec![text("a cat"), text("ok")]));
+    set_model(&harness, &harness.session.id, "claude-sonnet-4-5");
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("ab12.png");
+    std::fs::write(&png, b"\x89PNG\r\n\x1a\nrest").unwrap();
+    let attachments = vec![
+        Attachment {
+            path: png.display().to_string(),
+            name: "shot.png".into(),
+            mime: Some("image/png".into()),
+            kind: AttachmentKind::Image,
+            size: Some(12),
+        },
+        Attachment {
+            path: "/data/table.csv".into(),
+            name: "table.csv".into(),
+            mime: None,
+            kind: AttachmentKind::File,
+            size: Some(40),
+        },
+    ];
+    let mentions = vec![
+        Mention::File {
+            path: "src/a.rs".into(),
+            resolved_path: Some("/p/src/a.rs".into()),
+            exists: Some(false),
+        },
+        Mention::Session {
+            session_id: "ses_helper".into(),
+            title: Some("Helper".into()),
+            state: Some(SessionState::Idle),
+        },
+    ];
+    harness
+        .store
+        .push_inbox_with(
+            &harness.session.id,
+            MessageSource::User,
+            "what is this?",
+            d1v_proto::Delivery::Queue,
+            d1v_core::MessageExtras {
+                attachments: attachments.clone(),
+                mentions: mentions.clone(),
+            },
+        )
+        .unwrap();
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+
+    // The event carries what clients render.
+    let message = harness
+        .events()
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::Message {
+                text,
+                attachments,
+                mentions,
+                ..
+            } => Some((text, attachments, mentions)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(message.0, "what is this?");
+    assert_eq!(message.1, attachments);
+    assert_eq!(message.2, mentions);
+
+    // The model got the picture as a part, and the blocks in the text.
+    let request = &harness.llm.requests()[0];
+    let (text, images) = request
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::User { text, images } => Some((text.clone(), images.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].media_type, "image/png");
+    assert_eq!(images[0].data, d1v_core::base64(b"\x89PNG\r\n\x1a\nrest"));
+    assert!(
+        text.starts_with("what is this?\n\n<attached-files>\n"),
+        "{text}"
+    );
+    assert!(text.contains(&format!(
+        "- {} \"shot.png\" (12 bytes; attached below as a picture)",
+        png.display()
+    )));
+    assert!(text.contains("- /data/table.csv (40 bytes; read it with your tools if you need it)"));
+    assert!(text.contains(
+        "<mentions>\n- file /p/src/a.rs (does not exist)\n- session ses_helper \"Helper\" (idle)"
+    ));
+    assert!(text.contains("`session_read`"));
+
+    // A model that cannot see pictures gets a note instead, on every later request.
+    set_model(&harness, &harness.session.id, "test-model");
+    harness.send("and now?");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let request = &harness.llm.requests()[1];
+    let first = request
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::User { text, images } if text.starts_with("what is this?") => {
+                Some((text.clone(), images.len()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(first.1, 0);
+    assert!(
+        first
+            .0
+            .contains("shot.png is attached, but the current model cannot read pictures")
+    );
+}
+
+#[tokio::test]
+async fn a_side_session_gets_no_subagent_or_session_bus_tools() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::new(vec![text("main"), text("side")]));
+    let side = harness
+        .store
+        .create_session(d1v_core::NewSession {
+            title: "why?".into(),
+            cwd: harness.session.cwd.clone(),
+            model: "test-model".into(),
+            side_of: Some(harness.session.id.clone()),
+            preset: d1v_proto::PermissionPreset::ReadOnly,
+            ..Default::default()
+        })
+        .unwrap();
+    let agent = agent(
+        &harness,
+        registry(vec![probe("read", true, &log)]),
+        AgentConfig::default(),
+    );
+    harness.send("hi");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    harness
+        .store
+        .push_inbox(
+            &side.id,
+            MessageSource::User,
+            "why?",
+            d1v_proto::Delivery::Queue,
+        )
+        .unwrap();
+    agent.run_turn(&side.id, CancellationToken::new()).await;
+    let requests = harness.llm.requests();
+    let names = |index: usize| -> Vec<String> {
+        requests[index]
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect()
+    };
+    let main = names(0);
+    for tool in ["subagent", "sessions_list", "session_send", "session_read"] {
+        assert!(main.iter().any(|name| name == tool), "{main:?}");
+    }
+    let side_tools = names(1);
+    assert!(side_tools.iter().any(|name| name == "read"));
+    for tool in ["subagent", "sessions_list", "session_send", "session_read"] {
+        assert!(
+            !side_tools.iter().any(|name| name == tool),
+            "{side_tools:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn compact_now_summarises_and_refuses_when_there_is_nothing() {
+    let summary = "## Objective\n- understand the parser\n\n## Requirements\n- (none)";
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        text(&"first answer ".repeat(200)),
+        text("second answer"),
+        text(summary),
+    ]));
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    // Nothing logged yet.
+    assert!(
+        !agent
+            .compact_now(&harness.session.id, CancellationToken::new())
+            .await
+            .unwrap()
+    );
+    harness.send(&"explain the parser in detail ".repeat(100));
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    harness.send("and the lexer?");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert!(
+        agent
+            .compact_now(&harness.session.id, CancellationToken::new())
+            .await
+            .unwrap()
+    );
+    let compacted = harness
+        .main_events()
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::Compacted { summary, .. } => Some(summary),
+            _ => None,
+        })
+        .expect("a Compacted event");
+    assert!(compacted.starts_with("## Objective"));
+    // The summary request used the real conversation, not a transcript.
+    let request = harness.llm.requests().last().unwrap().clone();
+    assert!(request.messages.iter().any(|message| matches!(message,
+        ChatMessage::User { text, .. } if text.starts_with("explain the parser"))));
 }

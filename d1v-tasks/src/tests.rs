@@ -69,12 +69,13 @@ impl TaskStore for FakeStore {
 }
 
 impl Inbox for FakeStore {
-    fn push_inbox(
+    fn push_inbox_with(
         &self,
         session_id: &str,
         source: MessageSource,
         text: &str,
         delivery: Delivery,
+        _extras: d1v_core::MessageExtras,
     ) -> Result<InboxItem> {
         let item = InboxItem {
             id: new_id("inb"),
@@ -83,6 +84,8 @@ impl Inbox for FakeStore {
             text: text.to_string(),
             delivery,
             created_at: now_ms(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
         };
         self.inbox.lock().unwrap().push(item.clone());
         Ok(item)

@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use std::collections::HashSet;
 
-use d1v_core::{ChatMessage, ReasoningMeta, ToolCallRequest};
-use d1v_proto::{Event, EventBody, MessageSource};
+use d1v_core::{ChatMessage, ImagePart, ReasoningMeta, ToolCallRequest};
+use d1v_proto::{Attachment, AttachmentKind, Event, EventBody, Mention, MessageSource};
 use serde_json::Value;
 
 /// DSH `TOOL_OUTCOME_UNKNOWN`: a call was recorded but no result was.
@@ -50,6 +50,9 @@ pub const SYSTEM_PREFIX: &str = "[system notification — not from the user]";
 pub struct Entry {
     pub first_seq: u64,
     pub message: ChatMessage,
+    /// Pictures and PDFs attached to a user message, loaded only for the request
+    /// (see [`History::messages_with`]).
+    pub media: Vec<Attachment>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -116,13 +119,28 @@ impl History {
         };
         for event in live {
             match &event.body {
-                EventBody::Message { source, text } => {
+                EventBody::Message {
+                    source,
+                    text,
+                    attachments,
+                    mentions,
+                } => {
                     builder.flush();
+                    let mut text = render_message(source, text, from_parent);
+                    let blocks = composer_blocks(attachments, mentions);
+                    if text.is_empty() {
+                        text = blocks.trim_start().to_string();
+                    } else {
+                        text.push_str(&blocks);
+                    }
                     builder.entries.push(Entry {
                         first_seq: event.seq,
-                        message: ChatMessage::User {
-                            text: render_message(source, text, from_parent),
-                        },
+                        message: ChatMessage::user(text),
+                        media: attachments
+                            .iter()
+                            .filter(|attachment| attachment.kind != AttachmentKind::File)
+                            .cloned()
+                            .collect(),
                     });
                 }
                 EventBody::Reasoning {
@@ -190,9 +208,30 @@ impl History {
         if let Some(summary) = &self.summary {
             out.push(ChatMessage::User {
                 text: summary_message(summary),
+                images: Vec::new(),
             });
         }
         out.extend(self.entries.iter().map(|entry| entry.message.clone()));
+        out
+    }
+
+    /// [`History::messages`] with the attached pictures and PDFs of user messages put
+    /// on them. `media` turns an entry's attachments into parts; it may append a note
+    /// to the text instead (a model that cannot see pictures, a file that is gone).
+    pub fn messages_with(
+        &self,
+        mut media: impl FnMut(&[Attachment], &mut String) -> Vec<ImagePart>,
+    ) -> Vec<ChatMessage> {
+        let mut out = self.messages();
+        let offset = usize::from(self.summary.is_some());
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.media.is_empty() {
+                continue;
+            }
+            if let ChatMessage::User { text, images } = &mut out[index + offset] {
+                *images = media(&entry.media, text);
+            }
+        }
         out
     }
 
@@ -247,6 +286,7 @@ impl Builder<'_> {
         };
         let calls = pending.calls.clone();
         self.entries.push(Entry {
+            media: Vec::new(),
             first_seq: pending.first_seq,
             message: ChatMessage::Assistant {
                 text: pending.text,
@@ -269,6 +309,7 @@ impl Builder<'_> {
                 ),
             };
             self.entries.push(Entry {
+                media: Vec::new(),
                 first_seq: seq,
                 message: ChatMessage::Tool {
                     call_id: call.id,
@@ -303,6 +344,79 @@ pub fn render_message(source: &MessageSource, text: &str, from_parent: bool) -> 
             session_envelope(session_id, title.as_deref(), text)
         }
     }
+}
+
+/// What the model reads after the text of a message with attachments or mentions: an
+/// `<attached-files>` block (every attachment, with its path and size; pictures and PDFs
+/// also arrive as parts of the message) and a `<mentions>` block (files with their
+/// absolute path and whether they existed, sessions with id, title and state). Built
+/// from what the daemon resolved at send time, so it never changes afterwards.
+pub fn composer_blocks(attachments: &[Attachment], mentions: &[Mention]) -> String {
+    let mut out = String::new();
+    if !attachments.is_empty() {
+        out.push_str("\n\n<attached-files>");
+        for attachment in attachments {
+            let size = attachment
+                .size
+                .map(|size| format!("{size} bytes"))
+                .unwrap_or_else(|| "directory".into());
+            let how = match attachment.kind {
+                AttachmentKind::Image => "; attached below as a picture",
+                AttachmentKind::Pdf => "; attached below as a PDF",
+                AttachmentKind::File => "; read it with your tools if you need it",
+            };
+            let name = if attachment.name.is_empty()
+                || attachment.path.ends_with(&format!("/{}", attachment.name))
+            {
+                String::new()
+            } else {
+                format!(" \"{}\"", attachment.name)
+            };
+            out.push_str(&format!("\n- {}{name} ({size}{how})", attachment.path));
+        }
+        out.push_str("\n</attached-files>");
+    }
+    if !mentions.is_empty() {
+        out.push_str("\n\n<mentions>");
+        let mut sessions = false;
+        for mention in mentions {
+            match mention {
+                Mention::File {
+                    path,
+                    resolved_path,
+                    exists,
+                } => {
+                    let resolved = resolved_path.as_deref().unwrap_or(path);
+                    let state = match exists {
+                        Some(true) => "exists",
+                        Some(false) => "does not exist",
+                        None => "not checked",
+                    };
+                    out.push_str(&format!("\n- file {resolved} ({state})"));
+                }
+                Mention::Session {
+                    session_id,
+                    title,
+                    state,
+                } => {
+                    sessions = true;
+                    let title = title
+                        .as_deref()
+                        .map(|title| format!(" \"{}\"", xml_attribute(title)))
+                        .unwrap_or_default();
+                    let state = state
+                        .map(crate::bus::state_word)
+                        .unwrap_or("unknown: no such session");
+                    out.push_str(&format!("\n- session {session_id}{title} ({state})"));
+                }
+            }
+        }
+        if sessions {
+            out.push_str("\nRead a mentioned session's recent messages with `session_read` and message it with `session_send`.");
+        }
+        out.push_str("\n</mentions>");
+    }
+    out
 }
 
 /// `<session-message from="…" from-title="…">` around a message from another session
@@ -400,6 +514,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "hi".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(
@@ -437,6 +553,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::System,
                     text: "task done".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(
@@ -448,13 +566,21 @@ mod tests {
                         title: Some("Fix \"login\"".into()),
                     },
                     text: "hello".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
         ];
         let history = History::build(&events, &main());
         let messages = history.messages();
         assert_eq!(messages.len(), 6);
-        assert_eq!(messages[0], ChatMessage::User { text: "hi".into() });
+        assert_eq!(
+            messages[0],
+            ChatMessage::User {
+                text: "hi".into(),
+                images: Vec::new(),
+            }
+        );
         match &messages[1] {
             ChatMessage::Assistant {
                 text,
@@ -488,14 +614,14 @@ mod tests {
         assert_eq!(
             messages[4],
             ChatMessage::User {
-                text: format!("{SYSTEM_PREFIX}\ntask done")
+                text: format!("{SYSTEM_PREFIX}\ntask done"),
+                images: Vec::new(),
             }
         );
         assert_eq!(
             messages[5],
             ChatMessage::User {
-                text: "<session-message from=\"ses_x\" from-title=\"Fix &quot;login&quot;\">\nhello\n</session-message>".into()
-            }
+                text: "<session-message from=\"ses_x\" from-title=\"Fix &quot;login&quot;\">\nhello\n</session-message>".into(), images: Vec::new(), }
         );
     }
 
@@ -508,6 +634,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "hi".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(
@@ -516,6 +644,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::System,
                     text: "find x".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(
@@ -542,7 +672,8 @@ mod tests {
         assert_eq!(
             child[0],
             ChatMessage::User {
-                text: "find x".into()
+                text: "find x".into(),
+                images: Vec::new(),
             }
         );
         assert_eq!(child.len(), 2);
@@ -557,6 +688,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "old".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(2, &["main"], call("a")),
@@ -567,6 +700,8 @@ mod tests {
                 EventBody::Message {
                     source: MessageSource::User,
                     text: "new".into(),
+                    attachments: Vec::new(),
+                    mentions: Vec::new(),
                 },
             ),
             event(
@@ -591,9 +726,15 @@ mod tests {
         let messages = history.messages();
         assert_eq!(messages.len(), 3);
         assert!(
-            matches!(&messages[0], ChatMessage::User { text } if text.contains("<compacted-summary>"))
+            matches!(&messages[0], ChatMessage::User { text, .. } if text.contains("<compacted-summary>"))
         );
-        assert_eq!(messages[1], ChatMessage::User { text: "new".into() });
+        assert_eq!(
+            messages[1],
+            ChatMessage::User {
+                text: "new".into(),
+                images: Vec::new(),
+            }
+        );
     }
 
     #[test]
@@ -680,5 +821,75 @@ mod tests {
         for meta in metas {
             assert_eq!(meta.replay.unwrap()[0]["signature"], "sig");
         }
+    }
+
+    #[test]
+    fn composer_blocks_and_media_follow_their_message_after_a_summary() {
+        use d1v_proto::{Attachment, AttachmentKind, Mention};
+        let picture = Attachment {
+            path: "/home/attachments/s/ab.png".into(),
+            name: "shot.png".into(),
+            mime: Some("image/png".into()),
+            kind: AttachmentKind::Image,
+            size: Some(3),
+        };
+        let folder = Attachment {
+            path: "/work/assets".into(),
+            name: "assets".into(),
+            mime: None,
+            kind: AttachmentKind::File,
+            size: None,
+        };
+        let events = vec![
+            event(
+                1,
+                &["main"],
+                EventBody::Compacted {
+                    through_seq: 0,
+                    summary: "## Objective\n- x".into(),
+                },
+            ),
+            event(
+                2,
+                &["main"],
+                EventBody::Message {
+                    source: MessageSource::User,
+                    text: String::new(),
+                    attachments: vec![picture.clone(), folder],
+                    mentions: vec![Mention::Session {
+                        session_id: "ses_gone".into(),
+                        title: None,
+                        state: None,
+                    }],
+                },
+            ),
+        ];
+        let history = History::build(&events, &main());
+        assert_eq!(history.entries[0].media, vec![picture.clone()]);
+        let mut seen = Vec::new();
+        let messages = history.messages_with(|media, text| {
+            seen.extend(media.iter().cloned());
+            text.push_str("\n[note]");
+            vec![ImagePart {
+                media_type: "image/png".into(),
+                data: "AAA".into(),
+            }]
+        });
+        assert_eq!(seen, vec![picture]);
+        assert!(
+            matches!(&messages[0], ChatMessage::User { text, images } if text.contains("<compacted-summary>") && images.is_empty())
+        );
+        let ChatMessage::User { text, images } = &messages[1] else {
+            panic!("{:?}", messages[1]);
+        };
+        assert_eq!(images.len(), 1);
+        assert_eq!(
+            text,
+            "<attached-files>\n- /home/attachments/s/ab.png \"shot.png\" (3 bytes; attached below as a picture)\n- /work/assets (directory; read it with your tools if you need it)\n</attached-files>\n\n<mentions>\n- session ses_gone (unknown: no such session)\nRead a mentioned session's recent messages with `session_read` and message it with `session_send`.\n</mentions>\n[note]"
+        );
+        // Without the loader nothing is read.
+        assert!(
+            matches!(&history.messages()[1], ChatMessage::User { images, .. } if images.is_empty())
+        );
     }
 }

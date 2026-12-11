@@ -192,8 +192,20 @@ pub(crate) fn build_body(
             ChatMessage::System { text } if index < leading => {
                 system.push(json!({ "type": "text", "text": text }));
             }
-            ChatMessage::System { text } | ChatMessage::User { text } => {
-                push("user", text_block(text));
+            ChatMessage::System { text } => push("user", text_block(text)),
+            ChatMessage::User { text, images } => {
+                let mut blocks = text_block(text);
+                for image in images {
+                    blocks.push(json!({
+                        "type": if image.is_pdf() { "document" } else { "image" },
+                        "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        },
+                    }));
+                }
+                push("user", blocks);
             }
             ChatMessage::Assistant {
                 text,
@@ -955,7 +967,10 @@ mod tests {
             messages: vec![
                 ChatMessage::System { text: "s1".into() },
                 ChatMessage::System { text: "s2".into() },
-                ChatMessage::User { text: "u".into() },
+                ChatMessage::User {
+                    text: "u".into(),
+                    images: Vec::new(),
+                },
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: Some("lost without a signature".into()),
@@ -988,6 +1003,7 @@ mod tests {
                 },
                 ChatMessage::User {
                     text: "note".into(),
+                    images: Vec::new(),
                 },
             ],
             tools: tools(),
@@ -1102,7 +1118,10 @@ mod tests {
                 model: "claude-x".into(),
                 messages: vec![
                     ChatMessage::System { text: "sys".into() },
-                    ChatMessage::User { text: "hi".into() },
+                    ChatMessage::User {
+                        text: "hi".into(),
+                        images: Vec::new(),
+                    },
                 ],
                 max_output_tokens: 64,
                 ..ChatRequest::default()
@@ -1141,7 +1160,10 @@ mod tests {
             fake_server::serve(vec![sse(&tool_stream()), sse(&events(&done))]).await;
         // A gateway path that already ends in /v1, with a bearer token.
         let client = client(&format!("{base}/gw/v1"), AnthropicAuth::Bearer);
-        let user = ChatMessage::User { text: "go".into() };
+        let user = ChatMessage::User {
+            text: "go".into(),
+            images: Vec::new(),
+        };
         let (first, _) = send(
             &client,
             ChatRequest {
@@ -1253,7 +1275,10 @@ mod tests {
         let client = client(&base, AnthropicAuth::ApiKey);
         let request = || ChatRequest {
             model: "claude-x".into(),
-            messages: vec![ChatMessage::User { text: "x".into() }],
+            messages: vec![ChatMessage::User {
+                text: "x".into(),
+                images: Vec::new(),
+            }],
             ..ChatRequest::default()
         };
         let mut errors = Vec::new();
@@ -1300,7 +1325,10 @@ mod tests {
         let memo = ReplayMemo::default();
         let request = |model: &str, effort, max_output_tokens| ChatRequest {
             model: model.into(),
-            messages: vec![ChatMessage::User { text: "u".into() }],
+            messages: vec![ChatMessage::User {
+                text: "u".into(),
+                images: Vec::new(),
+            }],
             max_output_tokens,
             effort,
             ..ChatRequest::default()
@@ -1368,5 +1396,48 @@ mod tests {
             assert!(body.get("thinking").is_none(), "{body}");
             assert!(body.get("output_config").is_none(), "{body}");
         }
+    }
+
+    #[test]
+    fn user_attachments_are_native_content_blocks() {
+        let user = ChatMessage::User {
+            text: "what is in these?".into(),
+            images: vec![
+                d1v_core::ImagePart {
+                    media_type: "image/png".into(),
+                    data: "iVBO".into(),
+                },
+                d1v_core::ImagePart {
+                    media_type: "application/pdf".into(),
+                    data: "JVBE".into(),
+                },
+            ],
+        };
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![user, ChatMessage::user("plain")],
+            ..ChatRequest::default()
+        };
+        let body = build_body(
+            &request,
+            &AnthropicOptions::default(),
+            &ReplayMemo::default(),
+        );
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "what is in these?");
+        assert_eq!(
+            blocks[1]["source"],
+            json!({"type": "base64", "media_type": "image/png", "data": "iVBO"})
+        );
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[2]["type"], "document");
+        assert_eq!(
+            blocks[2]["source"],
+            json!({"type": "base64", "media_type": "application/pdf", "data": "JVBE"})
+        );
+        // The plain message joins the same user turn.
+        assert_eq!(blocks[3]["text"], "plain");
     }
 }

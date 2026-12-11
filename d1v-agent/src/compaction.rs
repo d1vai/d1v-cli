@@ -35,7 +35,10 @@ pub const IMAGE_TOKENS: u64 = 1_600;
 
 pub fn estimate_message(message: &ChatMessage) -> u64 {
     match message {
-        ChatMessage::System { text } | ChatMessage::User { text } => estimate_text(text),
+        ChatMessage::System { text } => estimate_text(text),
+        ChatMessage::User { text, images } => {
+            estimate_text(text) + images.len() as u64 * IMAGE_TOKENS
+        }
         ChatMessage::Assistant {
             text,
             reasoning,
@@ -228,7 +231,7 @@ pub fn transcript(messages: &[ChatMessage]) -> String {
     for message in messages {
         match message {
             ChatMessage::System { .. } => {}
-            ChatMessage::User { text } => {
+            ChatMessage::User { text, .. } => {
                 out.push_str(&format!("[user]\n{}\n\n", clip(text)));
             }
             ChatMessage::Assistant {
@@ -272,6 +275,7 @@ mod tests {
 
     fn entry(seq: u64, message: ChatMessage) -> Entry {
         Entry {
+            media: Vec::new(),
             first_seq: seq,
             message,
         }
@@ -314,6 +318,7 @@ mod tests {
                 1,
                 ChatMessage::User {
                     text: "x".repeat(400),
+                    images: Vec::new(),
                 },
             ),
             entry(

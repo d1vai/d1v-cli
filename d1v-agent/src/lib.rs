@@ -10,6 +10,7 @@ pub mod bus;
 pub mod catalog;
 pub mod compaction;
 pub mod effort;
+pub mod fork;
 pub mod history;
 pub mod openai;
 pub mod prompt;

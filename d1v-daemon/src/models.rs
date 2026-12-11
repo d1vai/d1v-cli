@@ -1135,7 +1135,7 @@ mod tests {
         let client = models.client(&base, "k", kind);
         let request = ChatRequest {
             model: "gpt-5".into(),
-            messages: vec![d1v_core::ChatMessage::User { text: "x".into() }],
+            messages: vec![d1v_core::ChatMessage::user("x")],
             ..ChatRequest::default()
         };
         for _ in 0..2 {

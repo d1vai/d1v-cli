@@ -61,6 +61,10 @@ impl SessionStore for MemStore {
             title_source: new.title_source,
             project_root: new.project_root,
             branch: new.branch,
+            forked_from: new.forked_from,
+            side_of: new.side_of,
+            report_to: new.report_to,
+            seeded_through: new.seeded_through,
         };
         self.inner
             .lock()
@@ -158,12 +162,13 @@ impl EventLog for MemStore {
 }
 
 impl Inbox for MemStore {
-    fn push_inbox(
+    fn push_inbox_with(
         &self,
         session_id: &str,
         source: MessageSource,
         text: &str,
         delivery: Delivery,
+        extras: d1v_core::MessageExtras,
     ) -> Result<InboxItem> {
         let item = InboxItem {
             id: new_id("inb"),
@@ -172,6 +177,8 @@ impl Inbox for MemStore {
             text: text.to_string(),
             delivery,
             created_at: now_ms(),
+            attachments: extras.attachments,
+            mentions: extras.mentions,
         };
         self.inner.lock().unwrap().inbox.push(item.clone());
         Ok(item)

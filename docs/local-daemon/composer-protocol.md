@@ -1,0 +1,229 @@
+# Composer features: wire contract between d1vd and the D1V app
+
+All changes are additive. `PROTOCOL_VERSION` stays 1. Unknown fields are ignored by both
+sides. A client must treat `method_not_found` for any new RPC as "this daemon is older"
+and hide the feature.
+
+Errors use the usual codes: `invalid_params` (bad input, named file), `not_found`
+(unknown session or command), `conflict` (wrong state: archived, mid-turn, nothing to
+compact).
+
+Types: `d1v-proto/src/composer.rs`. Handlers: `d1v-daemon/src/rpc.rs`,
+`attachments.rs`, `files.rs`, `commands.rs`. Seeding of forks and side sessions:
+`d1v-agent/src/fork.rs`. `session_read`: `d1v-agent/src/bus.rs`.
+
+## 1. `sessions.send` gains attachments and mentions
+
+```jsonc
+{
+  "session_id": "ses_…", "text": "…", "delivery": "queue",
+  "attachments": [                       // optional, at most 10
+    {"path": "/abs/path/shot.png", "name": "shot.png", "mime": "image/png", "kind": "image"},
+    {"path": "/abs/path/spec.pdf", "name": "spec.pdf", "mime": "application/pdf", "kind": "pdf"},
+    {"path": "/abs/path/data.csv", "name": "data.csv", "kind": "file"}
+  ],
+  "mentions": [                          // optional
+    {"kind": "file", "path": "src/parser.rs"},          // relative to the session cwd, or absolute
+    {"kind": "session", "session_id": "ses_…", "title": "Helper"}
+  ]
+}
+```
+
+- The app and the daemon are on the same Mac: bytes never cross the socket, only paths.
+  `path` must be absolute. `name` defaults to the file name; `mime` is optional.
+- `kind: image | pdf`: at send time the daemon copies the file into
+  `<home>/attachments/<session_id>/<first 16 hex digits of its sha256>.<ext>` (so a
+  deleted temp file does not break history replay; identical bytes are stored once) and
+  gives it to the model as a native image / document part of the user message in all
+  three protocols (Chat Completions `image_url` / `file`, Anthropic `image` /
+  `document` blocks, Responses `input_image` / `input_file`). Limits: 10 MB
+  (10,485,760 bytes) per image or PDF; the type must be image/png, image/jpeg,
+  image/gif, image/webp or application/pdf. The daemon checks the bytes themselves
+  (magic numbers), not only `mime`: a `mime` outside that list, or bytes that are not
+  such a file, fail. A violation fails the whole send with an `invalid_params` message
+  naming the file, e.g. `invalid: attachment big.png: is 10485761 bytes; pictures and
+  PDFs may be at most 10485760 bytes (10 MB)`. Nothing is queued or stored then.
+- When the session's model cannot read pictures (or PDFs), the part is left out and the
+  model reads a note in the text instead; this is decided per request, so switching to a
+  model that can see them shows them again.
+- `kind: file`: not copied and not inlined; it must exist. The model sees every
+  attachment in an `<attached-files>` block (absolute path, size; pictures and PDFs are
+  marked as attached below) and reads `file` ones with its own tools. A directory may be
+  attached as `file`; it has no `size`.
+- `mentions` do not change `text` (the text already contains `@src/parser.rs` or
+  `@Helper`). At send time the daemon resolves each mention once (so what the model
+  reads never changes and the provider's prompt cache stays valid) and appends a
+  `<mentions>` block for the model: files with their resolved absolute path and whether
+  they exist; sessions with id, title and state, plus one line saying it can read that
+  session with `session_read` and message it with `session_send`.
+- `text` may be empty when there is at least one attachment.
+
+The `message` event gains the same data so clients can render it:
+
+```jsonc
+{"type": "message", "source": {"kind": "user"}, "text": "…",
+ "attachments": [{"path": "<stored path for image/pdf, original path for file>", "name": "shot.png",
+                  "mime": "image/png", "kind": "image", "size": 12345}],
+ "mentions": [
+   {"kind": "file", "path": "src/parser.rs", "resolved_path": "/abs/project/src/parser.rs", "exists": true},
+   {"kind": "session", "session_id": "ses_…", "title": "Helper", "state": "idle"}
+ ]}
+```
+
+Both fields are omitted when empty. Mentions come back as sent plus what the daemon
+resolved: `resolved_path` and `exists` for files; for sessions `title` is the session's
+title at send time and `state` its state then (both absent from `state` when no such
+session exists, in which case the sent `title` is kept).
+
+## 2. `files.search`
+
+```jsonc
+// params
+{"cwd": "/abs/project", "query": "pars", "limit": 50}
+// result
+{"items": [{"path": "src/parse/", "kind": "dir"}, {"path": "src/parser.rs", "kind": "file"}], "truncated": false}
+```
+
+- Paths are relative to `cwd`, `/`-separated; a directory ends with `/`.
+- Respects `.gitignore` (also in a folder that is not a git repository), `.ignore`,
+  `.git/info/exclude` and the global git excludes, and skips `.git`. Hidden files are
+  included. Fuzzy, case-insensitive, ranked best first: the query is a prefix of the file
+  name; a substring of the name at a word start; a substring elsewhere in the name; its
+  characters in order in the name; a substring of the whole path; its characters in order
+  in the path. Within a tier: fewer skipped characters, then shorter paths, then
+  alphabetical. An empty query returns the top-level entries (dirs first, then by name).
+- A query ending in `/`, or whose part up to the last `/` names a directory in the index,
+  lists (`src/`) or ranks (`src/pa`) inside that directory only.
+- `truncated` is true when more entries matched than `limit`.
+- The index (paths only) is cached per cwd in the daemon, at most 8 folders (least
+  recently used dropped) and 500,000 entries per folder. The first query walks the
+  folder; a query on an index older than 10 s answers from it at once and starts one
+  background walk that replaces it. Measured on 50,500 entries (500 folders × 100
+  files): warm query 1.2 ms in a release build, 28 ms in a debug build; cold walk 70 ms
+  release. `limit` defaults to 50, max 200.
+- Errors: `invalid_params` when `cwd` is not an absolute directory.
+
+## 3. Custom slash commands
+
+```jsonc
+// commands.list params / result
+{"cwd": "/abs/project"}
+{"commands": [{"name": "review", "description": "Review the diff", "argument_hint": "[path]",
+               "source": "project", "path": "/abs/project/.claude/commands/review.md"}]}
+// commands.expand params / result
+{"cwd": "/abs/project", "name": "review", "arguments": "src/"}
+{"text": "…the prompt with $ARGUMENTS, $1, $2… substituted…"}
+```
+
+- Sources, later ones shadowed by earlier ones with the same name: `<cwd>/.d1v/commands/`,
+  `<cwd>/.claude/commands/`, `<cwd>/.opencode/command/`, `~/.d1v/commands/`,
+  `~/.claude/commands/`. `*.md`, recursive (4 levels; hidden folders skipped); a file in a
+  subfolder is named `folder:name`. `source` is `project` or `user`. The list is sorted by
+  name. `argument_hint` is omitted when absent.
+- YAML-ish frontmatter (`---` lines): `description`, `argument-hint` (quotes stripped).
+  Without a description, the first non-empty line of the body (leading `#` removed,
+  trimmed to 80 chars).
+- `$ARGUMENTS` is the whole argument string; `$1`…`$9` are whitespace-split (missing ones
+  become empty). When the body has no placeholder and arguments were given, they are
+  appended after a blank line. The expanded text is the body without frontmatter, trimmed.
+- `name` may be given with or without the leading `/`; an unknown name is `not_found`.
+- No shell execution of `!` lines; `@file` references stay as text.
+- Built-in commands (below) live in the app and are not returned here.
+
+## 4. `sessions.fork`
+
+```jsonc
+{"session_id": "ses_…", "title": "optional"}      // → SessionInfo of the new session
+```
+
+- A new top-level session in the same cwd with the same provider/model/effort/preset/
+  engine whose history is the source's history up to now (what the model would see:
+  after compaction). Forking a session that is mid-turn is allowed: it copies up to the
+  last finished turn. The fork is idle; seeding does not start a turn.
+- `SessionInfo` gains optional `forked_from: SessionId`, and optional `seeded_through:
+  u64`: events with `seq <= seeded_through` in the new session are the copy of the
+  source's history (clients may fold them away). The system note follows it.
+- The fork's first model request carries a system note (a `message` event with
+  `source: {"kind": "system"}` at `seeded_through + 1`): it was forked from
+  `<id> "<title>"` and can message it with `session_send`.
+- Default title: `<source title> (fork)` with `title_source: "auto"` (no title turn); a
+  source that still has its placeholder title gives a placeholder fork that gets a
+  generated title on its first message; a given `title` is the user's.
+- Subagent sessions cannot be forked (`invalid_params`).
+
+How the history is copied: the source's main-agent events are copied into the new log
+(not rendered into a text snapshot), so the fork's history is built by the same code as
+any session's and provider replay stays valid: reasoning blocks (Anthropic thinking
+signatures, Responses reasoning items) go back verbatim, every tool call stays paired
+with its result, attachments keep their stored paths (under the source's attachments
+folder). A compacted source contributes one `compacted` event with its latest summary
+(`through_seq: 0`) followed by the events the summary did not replace. An unfinished
+turn, and the messages it took, are left out. Subagents' own events are not copied
+(their results are in the main agent's events).
+
+## 5. Side questions (`/btw`): `sessions.side`
+
+```jsonc
+{"session_id": "ses_…", "text": "why did we pick sqlite?"}    // → SessionInfo of the side session
+```
+
+- Creates a session with `side_of: <session_id>` (new optional `SessionInfo` field),
+  seeded with the parent's context as in fork (`seeded_through` set the same way), preset
+  forced to `read_only`, no subagent and no session-bus tools (`sessions_list`,
+  `session_send`, `session_read`), only read-only client tools, and runs the question as
+  its first turn (a `user` message after the seed and the system note). The parent's log
+  is not touched and the parent is never woken by it.
+- Follow-ups go through plain `sessions.send` to the side session.
+- Side sessions are excluded from the agent tools `sessions_list` and `session_read`, and
+  are archived when their parent is archived. `sessions.list` returns them (clients
+  filter on `side_of`).
+- A side session does not get an automatic title turn; its title is the question on one
+  line, trimmed to 60 chars (`title_source: "auto"`).
+- Asking while the parent is mid-turn is allowed (context = up to the last finished turn).
+- Errors: empty `text` (`invalid_params`), archived parent (`conflict`), a parent that is
+  itself a side or subagent session (`invalid_params`).
+
+## 6. Linked subtask: `sessions.create` gains `report_to`
+
+```jsonc
+{"cwd": "…", "title": "…", "report_to": "ses_parent", /* existing fields */}
+```
+
+- The new session's log starts with a system note (a `message` event with
+  `source: {"kind": "system"}`, seq 1), so its first model request carries it: it was
+  started by session `<id> "<title>"` as a subtask and should send its result there with
+  `session_send` when done.
+- The daemon registers a one-shot idle subscription for `report_to` on the new session
+  (same as `notify_when_idle`), so the parent gets `<session-idle …>` when the subtask's
+  first turn ends even if it never reports. Like every idle subscription it lives in
+  memory and does not survive a daemon restart.
+- `SessionInfo` gains optional `report_to: SessionId`.
+- Errors: unknown `report_to` (`not_found`), archived (`conflict`).
+
+## 7. `sessions.compact`
+
+```jsonc
+{"session_id": "ses_…"}     // → {}
+```
+
+Compacts now using the existing compaction (large tool results pruned, the head of the
+conversation summarised with the session's model; the newest exchange is kept verbatim)
+and appends a `compacted` event. Errors (`conflict`) when the session is mid-turn, is
+archived, or has nothing to compact (empty or too short for a summary to be smaller).
+While it runs, messages sent to the session wait and start a turn when it is done;
+`sessions.interrupt` stops it.
+
+## 8. Agent tool `session_read`
+
+`session_read {id, last?}` for main agents (same availability as `session_send`): the
+last `last` (default 20, max 50) user/assistant text messages of another session (user
+messages, messages from other sessions, and assistant text; no tool calls, system
+notices or subagents), each trimmed to 4,000 chars, total capped at 16,000 chars (newest
+kept), oldest first, after a header with the session's id, title, state and folder. Not
+for side sessions, subagent sessions or the caller itself.
+
+## Built-in slash commands (app side, for reference)
+
+`/btw <question>`, `/fork`, `/subtask <prompt>`, `/new`, `/compact`, `/model`, `/effort`,
+`/mode`, `/tasks`, `/changes`, `/terminal`, `/rename <title>`, `/copy`, `/export`,
+`/interrupt`, `/archive`.

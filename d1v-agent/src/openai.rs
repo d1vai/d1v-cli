@@ -282,7 +282,26 @@ fn images_message(images: &[(&str, &ImagePart)]) -> Value {
 fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
     match message {
         ChatMessage::System { text } => json!({ "role": "system", "content": text }),
-        ChatMessage::User { text } => json!({ "role": "user", "content": text }),
+        ChatMessage::User { text, images } if images.is_empty() => {
+            json!({ "role": "user", "content": text })
+        }
+        ChatMessage::User { text, images } => {
+            let mut content = Vec::with_capacity(images.len() + 1);
+            if !text.is_empty() {
+                content.push(json!({ "type": "text", "text": text }));
+            }
+            for image in images {
+                content.push(if image.is_pdf() {
+                    json!({
+                        "type": "file",
+                        "file": { "filename": "document.pdf", "file_data": image.data_url() },
+                    })
+                } else {
+                    json!({ "type": "image_url", "image_url": { "url": image.data_url() } })
+                });
+            }
+            json!({ "role": "user", "content": content })
+        }
         ChatMessage::Assistant {
             text,
             reasoning,
@@ -888,7 +907,10 @@ mod tests {
             model: "m".into(),
             messages: vec![
                 ChatMessage::System { text: "s".into() },
-                ChatMessage::User { text: "u".into() },
+                ChatMessage::User {
+                    text: "u".into(),
+                    images: Vec::new(),
+                },
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: Some("why".into()),
@@ -1006,7 +1028,10 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let request = ChatRequest {
             model: "test-model".into(),
-            messages: vec![ChatMessage::User { text: "hi".into() }],
+            messages: vec![ChatMessage::User {
+                text: "hi".into(),
+                images: Vec::new(),
+            }],
             tools: vec![],
             max_output_tokens: 64,
             tool_choice: ToolChoice::Auto,
@@ -1124,6 +1149,7 @@ mod tests {
                 },
                 ChatMessage::User {
                     text: "next".into(),
+                    images: Vec::new(),
                 },
             ],
             tools: vec![ToolDescriptor {
@@ -1212,7 +1238,10 @@ mod tests {
             .chat(
                 ChatRequest {
                     model: "m".into(),
-                    messages: vec![ChatMessage::User { text: "x".into() }],
+                    messages: vec![ChatMessage::User {
+                        text: "x".into(),
+                        images: Vec::new(),
+                    }],
                     ..ChatRequest::default()
                 },
                 tx,
@@ -1229,7 +1258,10 @@ mod tests {
     fn effort_maps_to_reasoning_effort() {
         let request = |model: &str, effort| ChatRequest {
             model: model.into(),
-            messages: vec![ChatMessage::User { text: "u".into() }],
+            messages: vec![ChatMessage::User {
+                text: "u".into(),
+                images: Vec::new(),
+            }],
             effort,
             ..ChatRequest::default()
         };
@@ -1253,5 +1285,41 @@ mod tests {
             let body = build_body(&request, &OpenAiOptions::default(), false);
             assert!(body.get("reasoning_effort").is_none(), "{body}");
         }
+    }
+
+    #[test]
+    fn user_attachments_are_native_content_parts() {
+        let user = ChatMessage::User {
+            text: "what is in these?".into(),
+            images: vec![
+                d1v_core::ImagePart {
+                    media_type: "image/png".into(),
+                    data: "iVBO".into(),
+                },
+                d1v_core::ImagePart {
+                    media_type: "application/pdf".into(),
+                    data: "JVBE".into(),
+                },
+            ],
+        };
+        let request = ChatRequest {
+            model: "m".into(),
+            messages: vec![user, ChatMessage::user("plain")],
+            ..ChatRequest::default()
+        };
+        let body = build_body(&request, &OpenAiOptions::default(), false);
+        assert_eq!(
+            body["messages"][0],
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "what is in these?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBO"}},
+                {"type": "file", "file": {"filename": "document.pdf", "file_data": "data:application/pdf;base64,JVBE"}},
+            ]})
+        );
+        // Without attachments the content stays a string.
+        assert_eq!(
+            body["messages"][1],
+            json!({"role": "user", "content": "plain"})
+        );
     }
 }

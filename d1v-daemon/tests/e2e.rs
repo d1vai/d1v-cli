@@ -266,13 +266,15 @@ async fn fixture_on(model: FakeModel) -> Fixture {
         home.path().join("providers.json"),
         json!({"default":"fake","profiles":[{"id":"fake","name":"Fake",
             "base_url": format!("http://127.0.0.1:{}/v1", model.port),
-            "api_key":"k","models":["fake-model"]}]})
+            "api_key":"k","protocol":"chat","models":["fake-model"]}]})
         .to_string(),
     )
     .unwrap();
     let config = DaemonConfig {
         paths: Paths::new(home.path()),
         default_model: "fake-model".into(),
+        // Never the real home: its slash commands would leak into the tests.
+        user_home: Some(home.path().join("user-home")),
         ..DaemonConfig::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
@@ -1610,5 +1612,570 @@ async fn two_sessions_replying_to_each_other_stop_after_the_unattended_budget() 
     // A's first message came from a person's turn; then each side sent its budget.
     assert_eq!(messages_from(&b_events, "session").len(), budget + 1);
     assert_eq!(messages_from(&a_events, "session").len(), budget);
+    fx.daemon.shutdown(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// Composer: attachments, side questions, forks, linked subtasks, files.search,
+// slash commands, manual compaction
+
+const SUMMARY: &str = "## Objective\n- remember facts for the user\n\n## Requirements\n- (none)";
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR composer";
+
+/// Every text the request carries, string contents and text parts alike.
+fn request_text(body: &Value) -> String {
+    let mut out = String::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        match &message["content"] {
+            Value::String(text) => out.push_str(text),
+            Value::Array(parts) => {
+                for part in parts {
+                    if let Some(text) = part["text"].as_str() {
+                        out.push_str(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Answers by what the request is: a compaction, a side question, a fork, else "ok".
+async fn composer_fixture() -> Fixture {
+    let responder: Responder = Arc::new(|body| {
+        let all = request_text(body);
+        if last_of_role(body, "user").starts_with(d1v_agent::compaction::SUMMARY_PREAMBLE) {
+            text_reply(SUMMARY)
+        } else if all.contains("This is a side conversation") {
+            text_reply("Side answer: the number was 7.")
+        } else if all.contains("This session was forked from session") {
+            text_reply("Your name is Ada.")
+        } else {
+            text_reply("ok")
+        }
+    });
+    fixture_on(fake_model_with(responder, no_title()).await).await
+}
+
+fn turns_finished(events: &[Value]) -> usize {
+    events
+        .iter()
+        .filter(|event| event["type"] == "turn_finished")
+        .count()
+}
+
+async fn send_and_finish(client: &mut Client, session_id: &str, text: &str) -> Vec<Value> {
+    let before = turns_finished(&all_events(client, session_id).await);
+    client
+        .call(
+            "sessions.send",
+            json!({"session_id": session_id, "text": text}),
+        )
+        .await
+        .unwrap();
+    events_until(client, session_id, "the turn to finish", |events| {
+        turns_finished(events) > before
+    })
+    .await;
+    settled(client, session_id).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_attachment_reaches_the_model_and_the_event() {
+    let mut fx = composer_fixture().await;
+    let session = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "title": "Look", "model": "gpt-4o-fake"}),
+        )
+        .await
+        .unwrap();
+    let id = session["id"].as_str().unwrap().to_string();
+    let shot = fx.project.join("shot.png");
+    std::fs::write(&shot, PNG).unwrap();
+    let csv = fx.project.join("data.csv");
+    std::fs::write(&csv, "a,b\n").unwrap();
+    std::fs::create_dir_all(fx.project.join("src")).unwrap();
+    std::fs::write(fx.project.join("src/parser.rs"), "fn main() {}").unwrap();
+    fx.client
+        .call(
+            "sessions.send",
+            json!({
+                "session_id": id, "text": "what is @src/parser.rs and this?",
+                "attachments": [
+                    {"path": shot, "name": "shot.png", "mime": "image/png", "kind": "image"},
+                    {"path": csv, "name": "data.csv", "kind": "file"}
+                ],
+                "mentions": [
+                    {"kind": "file", "path": "src/parser.rs"},
+                    {"kind": "file", "path": "src/missing.rs"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    // The temporary file may go away at once: the daemon has its own copy.
+    std::fs::remove_file(&shot).unwrap();
+    let events = events_until(&mut fx.client, &id, "the turn", |events| {
+        turns_finished(events) == 1
+    })
+    .await;
+
+    let message = messages_from(&events, "user")[0].clone();
+    assert_eq!(message["text"], "what is @src/parser.rs and this?");
+    let attachments = message["attachments"].as_array().unwrap();
+    assert_eq!(attachments.len(), 2);
+    let stored = attachments[0]["path"].as_str().unwrap();
+    let home = fx.daemon.paths.root.canonicalize().unwrap();
+    let stored_dir = Path::new(stored).parent().unwrap().canonicalize().unwrap();
+    assert_eq!(stored_dir, home.join("attachments").join(&id));
+    assert!(stored.ends_with(".png"));
+    assert_eq!(std::fs::read(stored).unwrap(), PNG);
+    assert_eq!(attachments[0]["name"], "shot.png");
+    assert_eq!(attachments[0]["mime"], "image/png");
+    assert_eq!(attachments[0]["kind"], "image");
+    assert_eq!(attachments[0]["size"], PNG.len());
+    assert_eq!(attachments[1]["path"], csv.to_string_lossy().as_ref());
+    assert_eq!(attachments[1]["size"], 4);
+    let mentions = message["mentions"].as_array().unwrap();
+    assert_eq!(
+        mentions[0],
+        json!({"kind": "file", "path": "src/parser.rs",
+               "resolved_path": fx.project.join("src/parser.rs"), "exists": true})
+    );
+    assert_eq!(mentions[1]["exists"], false);
+
+    // The model request carries the picture as a native part, with the blocks.
+    let request = fx.model.requests.lock().unwrap()[0].clone();
+    let user = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user" && message["content"].is_array())
+        .expect("a user message with parts")
+        .clone();
+    let parts = user["content"].as_array().unwrap();
+    let text = parts[0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("what is @src/parser.rs and this?\n\n<attached-files>"),
+        "{text}"
+    );
+    assert!(text.contains("data.csv (4 bytes; read it with your tools"));
+    assert!(text.contains(&format!(
+        "- file {} (exists)",
+        fx.project.join("src/parser.rs").display()
+    )));
+    assert!(text.contains("src/missing.rs (does not exist)"));
+    assert_eq!(parts[1]["type"], "image_url");
+    let url = parts[1]["image_url"]["url"].as_str().unwrap();
+    assert_eq!(
+        url,
+        format!("data:image/png;base64,{}", d1v_core::base64(PNG))
+    );
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_sends_and_unknown_sessions_are_refused() {
+    let mut fx = composer_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Refusals", "ask").await;
+    let big = fx.project.join("big.png");
+    let mut bytes = PNG.to_vec();
+    bytes.resize(10 * 1024 * 1024 + 1, 0);
+    std::fs::write(&big, &bytes).unwrap();
+    let small = fx.project.join("small.png");
+    std::fs::write(&small, PNG).unwrap();
+    let text_file = fx.project.join("fake.png");
+    std::fs::write(&text_file, "hello").unwrap();
+
+    let cases = [
+        (json!({"path": big, "kind": "image"}), "big.png", "10 MB"),
+        (
+            json!({"path": small, "kind": "image", "mime": "image/tiff"}),
+            "small.png",
+            "image/tiff",
+        ),
+        (
+            json!({"path": text_file, "kind": "image"}),
+            "fake.png",
+            "not a picture",
+        ),
+        (
+            json!({"path": small, "kind": "pdf"}),
+            "small.png",
+            "not a PDF",
+        ),
+    ];
+    for (attachment, name, why) in cases {
+        let error = fx
+            .client
+            .call(
+                "sessions.send",
+                json!({"session_id": id, "text": "", "attachments": [attachment]}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error["code"], "invalid_params", "{error}");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(name) && message.contains(why), "{message}");
+    }
+    // Nothing was queued or stored by the refused sends.
+    assert!(all_events(&mut fx.client, &id).await.is_empty());
+    assert!(!fx.daemon.paths.root.join("attachments").join(&id).exists());
+    let error = fx
+        .client
+        .call("sessions.send", json!({"session_id": id, "text": "  "}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "invalid_params");
+
+    for (method, params) in [
+        (
+            "sessions.send",
+            json!({"session_id": "ses_nope", "text": "hi"}),
+        ),
+        ("sessions.fork", json!({"session_id": "ses_nope"})),
+        (
+            "sessions.side",
+            json!({"session_id": "ses_nope", "text": "why?"}),
+        ),
+        ("sessions.compact", json!({"session_id": "ses_nope"})),
+        (
+            "sessions.create",
+            json!({"cwd": fx.project, "report_to": "ses_nope"}),
+        ),
+    ] {
+        let error = fx.client.call(method, params).await.unwrap_err();
+        assert_eq!(error["code"], "not_found", "{method}: {error}");
+    }
+    let error = fx
+        .client
+        .call("files.search", json!({"cwd": "relative/dir", "query": "x"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "invalid_params");
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_side_question_answers_without_touching_or_waking_the_parent() {
+    let mut fx = composer_fixture().await;
+    let parent = create_session(&mut fx.client, &fx.project, "Numbers", "ask").await;
+    let parent_events = send_and_finish(&mut fx.client, &parent, "remember the number 7").await;
+    let parent_requests = fx.model.requests.lock().unwrap().len();
+
+    let side = fx
+        .client
+        .call(
+            "sessions.side",
+            json!({"session_id": parent, "text": "which number did I give you?"}),
+        )
+        .await
+        .unwrap();
+    let side_id = side["id"].as_str().unwrap().to_string();
+    assert_eq!(side["side_of"], parent.as_str());
+    assert_eq!(side["preset"], "read_only");
+    assert_eq!(side["title"], "which number did I give you?");
+    assert_eq!(side["cwd"], fx.project.to_string_lossy().as_ref());
+    let seeded = side["seeded_through"].as_u64().unwrap();
+    assert_eq!(seeded as usize, parent_events.len());
+
+    let side_events = events_until(&mut fx.client, &side_id, "the side answer", |events| {
+        events.iter().any(|event| {
+            event["type"] == "assistant_text" && event["text"] == "Side answer: the number was 7."
+        })
+    })
+    .await;
+    // The copy of the parent's history, the note, then the question.
+    assert_eq!(side_events[0]["text"], "remember the number 7");
+    let note = &side_events[seeded as usize];
+    assert_eq!(note["source"]["kind"], "system");
+    assert!(
+        note["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("This is a side conversation")
+    );
+    assert_eq!(
+        side_events[seeded as usize + 1]["text"],
+        "which number did I give you?"
+    );
+
+    // Its request saw the parent's history and no tool that could act on other sessions.
+    let requests = fx.model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), parent_requests + 1);
+    let request = requests.last().unwrap();
+    assert!(request_text(request).contains("remember the number 7"));
+    let tools: Vec<&str> = request["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    for tool in ["subagent", "session_send", "sessions_list", "session_read"] {
+        assert!(!tools.contains(&tool), "{tools:?}");
+    }
+
+    // The parent's log is unchanged and it never ran again.
+    settled(&mut fx.client, &side_id).await;
+    let after = settled(&mut fx.client, &parent).await;
+    assert_eq!(after, parent_events);
+    // Clients see side sessions in the list, marked with side_of.
+    let listed = fx.client.call("sessions.list", json!({})).await.unwrap();
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| {
+                session["id"] == side_id.as_str() && session["side_of"] == parent.as_str()
+            })
+    );
+    // A follow-up goes through sessions.send.
+    send_and_finish(&mut fx.client, &side_id, "and doubled?").await;
+    assert_eq!(settled(&mut fx.client, &parent).await, parent_events);
+
+    // Archiving the parent archives its side sessions.
+    fx.client
+        .call("sessions.archive", json!({"session_id": parent}))
+        .await
+        .unwrap();
+    let side = fx
+        .client
+        .call("sessions.get", json!({"session_id": side_id}))
+        .await
+        .unwrap();
+    assert_eq!(side["session"]["state"], "archived");
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_continues_with_the_source_history() {
+    let mut fx = composer_fixture().await;
+    let source = create_session(&mut fx.client, &fx.project, "Names", "accept_edits").await;
+    let source_events = send_and_finish(&mut fx.client, &source, "my name is Ada").await;
+
+    let fork = fx
+        .client
+        .call("sessions.fork", json!({"session_id": source}))
+        .await
+        .unwrap();
+    let fork_id = fork["id"].as_str().unwrap().to_string();
+    assert_eq!(fork["forked_from"], source.as_str());
+    assert_eq!(fork["title"], "Names (fork)");
+    assert_eq!(fork["preset"], "accept_edits");
+    let source_info = fx
+        .client
+        .call("sessions.get", json!({"session_id": source}))
+        .await
+        .unwrap();
+    for field in ["model", "provider", "effort", "cwd", "engine"] {
+        assert_eq!(fork[field], source_info["session"][field], "{field}");
+    }
+    assert!(fork.get("parent_id").is_none() && fork.get("side_of").is_none());
+    assert_eq!(fork["state"], "idle");
+    // Seeding does not start a turn.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        turns_finished(&all_events(&mut fx.client, &fork_id).await),
+        1
+    );
+
+    let events = send_and_finish(&mut fx.client, &fork_id, "what is my name?").await;
+    let request = fx.model.requests.lock().unwrap().last().unwrap().clone();
+    let text = request_text(&request);
+    assert!(text.contains("my name is Ada"), "{text}");
+    assert!(text.contains(&format!(
+        "This session was forked from session {source} (\"Names\")"
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| event["text"] == "Your name is Ada.")
+    );
+    // The source is untouched.
+    assert_eq!(settled(&mut fx.client, &source).await, source_events);
+
+    let titled = fx
+        .client
+        .call(
+            "sessions.fork",
+            json!({"session_id": source, "title": "Try B"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(titled["title"], "Try B");
+    assert_eq!(titled["title_source"], "user");
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_subtask_is_told_to_report_and_its_parent_hears_when_it_ends() {
+    let mut fx = composer_fixture().await;
+    let parent = create_session(&mut fx.client, &fx.project, "Lead", "ask").await;
+    let task = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "title": "Check the tests", "report_to": parent}),
+        )
+        .await
+        .unwrap();
+    let task_id = task["id"].as_str().unwrap().to_string();
+    assert_eq!(task["report_to"], parent.as_str());
+    send_and_finish(&mut fx.client, &task_id, "run the tests").await;
+
+    // The parent gets the idle notice and runs a turn on it.
+    let parent_events = events_until(&mut fx.client, &parent, "the idle notice", |events| {
+        messages_from(events, "system").iter().any(|message| {
+            message["text"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with(&format!(
+                    "<session-idle session=\"{task_id}\" title=\"Check the tests\""
+                ))
+        }) && turns_finished(events) == 1
+    })
+    .await;
+    assert_eq!(turns_finished(&parent_events), 1);
+    // The subtask's first request carried the note.
+    let requests = fx.model.requests.lock().unwrap().clone();
+    let first = requests
+        .iter()
+        .find(|body| request_text(body).contains("run the tests"))
+        .unwrap();
+    assert!(request_text(first).contains(&format!(
+        "This session was started by session {parent} (\"Lead\") as a subtask"
+    )));
+    // One-shot: a second turn of the subtask does not notify again.
+    send_and_finish(&mut fx.client, &task_id, "again").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices = messages_from(&settled(&mut fx.client, &parent).await, "system").len();
+    assert_eq!(notices, 1);
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_search_commands_and_compact_round_trip() {
+    let mut fx = composer_fixture().await;
+    let root = fx.project.clone();
+    for path in [
+        "src/parser.rs",
+        "src/parse/mod.rs",
+        "docs/guide.md",
+        "build/out.rs",
+        ".claude/commands/review.md",
+        ".claude/commands/git/sync.md",
+    ] {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "x").unwrap();
+    }
+    std::fs::write(root.join(".gitignore"), "build/\n").unwrap();
+    std::fs::write(
+        root.join(".claude/commands/review.md"),
+        "---\ndescription: Review the diff\nargument-hint: [path]\n---\nReview $ARGUMENTS now.\n",
+    )
+    .unwrap();
+
+    let found = fx
+        .client
+        .call(
+            "files.search",
+            json!({"cwd": root, "query": "pars", "limit": 10}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        json!({"items": [
+            {"path": "src/parse/", "kind": "dir"},
+            {"path": "src/parser.rs", "kind": "file"},
+            {"path": "src/parse/mod.rs", "kind": "file"}
+        ], "truncated": false})
+    );
+    let top = fx
+        .client
+        .call("files.search", json!({"cwd": root, "query": ""}))
+        .await
+        .unwrap();
+    let names: Vec<&str> = top["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec![".claude/", "docs/", "src/", ".gitignore"]);
+    let inside = fx
+        .client
+        .call("files.search", json!({"cwd": root, "query": "src/"}))
+        .await
+        .unwrap();
+    assert_eq!(inside["items"][0]["path"], "src/parse/");
+    assert_eq!(inside["items"][1]["path"], "src/parser.rs");
+
+    let listed = fx
+        .client
+        .call("commands.list", json!({"cwd": root}))
+        .await
+        .unwrap();
+    assert_eq!(
+        listed["commands"][1],
+        json!({"name": "review", "description": "Review the diff", "argument_hint": "[path]",
+               "source": "project", "path": root.join(".claude/commands/review.md")})
+    );
+    assert_eq!(listed["commands"][0]["name"], "git:sync");
+    let expanded = fx
+        .client
+        .call(
+            "commands.expand",
+            json!({"cwd": root, "name": "review", "arguments": "src/"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expanded, json!({"text": "Review src/ now."}));
+    let error = fx
+        .client
+        .call("commands.expand", json!({"cwd": root, "name": "nope"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "not_found");
+
+    // Compaction: refused with nothing to compact, done after a real conversation.
+    let id = create_session(&mut fx.client, &root, "Compact me", "ask").await;
+    let error = fx
+        .client
+        .call("sessions.compact", json!({"session_id": id}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "conflict", "{error}");
+    send_and_finish(
+        &mut fx.client,
+        &id,
+        &"please remember these facts about the project ".repeat(80),
+    )
+    .await;
+    send_and_finish(&mut fx.client, &id, "and one more").await;
+    let done = fx
+        .client
+        .call("sessions.compact", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(done, json!({}));
+    let events = all_events(&mut fx.client, &id).await;
+    let compacted = events
+        .iter()
+        .find(|event| event["type"] == "compacted")
+        .expect("a compacted event");
+    assert_eq!(compacted["summary"], SUMMARY);
+    // The next turn starts from the summary.
+    send_and_finish(&mut fx.client, &id, "go on").await;
+    let request = fx.model.requests.lock().unwrap().last().unwrap().clone();
+    let text = request_text(&request);
+    assert!(text.contains("<compacted-summary>"));
+    assert!(!text.contains("please remember these facts"));
     fx.daemon.shutdown(true).await;
 }

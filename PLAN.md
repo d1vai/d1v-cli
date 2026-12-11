@@ -96,6 +96,33 @@
       app, against a fresh `d1vd` and a scripted model, Lead's `session_send` row reads
       "Sent to Helper", Helper's reply shows as a "From Helper" row that opens Helper,
       and the idle notice shows as "Helper is idle".
+  - [x] Composer features, daemon side (contract: `docs/local-daemon/composer-protocol.md`):
+    attachments and mentions on `sessions.send` (pictures/PDFs copied under
+    `<home>/attachments/<session>/` and sent as native parts in Chat, Anthropic and
+    Responses), `files.search` (per-folder cached path index, background refresh),
+    `commands.list` / `commands.expand`, `sessions.fork`, `sessions.side`,
+    `sessions.create` `report_to`, `sessions.compact`, agent tool `session_read`.
+    Store migration 5 (inbox `extras`, session links); old inbox rows still read.
+    - Evidence: `cargo test --workspace` (761 passed, 0 failed, 1 ignored; 726 before).
+      New: proto `attachments_and_mentions_on_the_wire`; core `base64_matches_rfc_4648`;
+      store `inbox_extras_round_trip_and_old_rows_still_read`,
+      `composer_session_links_and_batched_events`; agent `user_attachments_are_native_*`
+      (openai, anthropic, responses), `composer_blocks_and_media_follow_their_message_after_a_summary`,
+      4 `fork::tests`, `side_sessions_are_not_listed`, 3 `session_read_*`,
+      `a_report_to_subscription_is_one_shot`, `a_user_attachment_reaches_the_model_as_a_native_part`,
+      `a_side_session_gets_no_subagent_or_session_bus_tools`,
+      `compact_now_summarises_and_refuses_when_there_is_nothing`; daemon 2 `attachments`,
+      4 `files` (incl. 50,500-entry tree: warm query 28 ms debug / 1.2 ms release, cold
+      walk 70 ms release), 2 `commands`, `side_titles_are_one_line_and_short`; six
+      end-to-end tests in `d1v-daemon/tests/e2e.rs` over the real socket:
+      `a_picture_attachment_reaches_the_model_and_the_event`,
+      `bad_sends_and_unknown_sessions_are_refused`,
+      `a_side_question_answers_without_touching_or_waking_the_parent`,
+      `a_fork_continues_with_the_source_history`,
+      `a_linked_subtask_is_told_to_report_and_its_parent_hears_when_it_ends`,
+      `files_search_commands_and_compact_round_trip`. The e2e suite (23 tests) ran 13
+      times in a row without a failure.
+    - Not yet: the app side (`d1vai_app`), and a real provider receiving a user picture.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not

@@ -2,9 +2,9 @@
 //! themselves, so every trait here is `Send + Sync` and takes `&self`.
 
 use d1v_proto::{
-    Delivery, Effort, Engine, Event, EventBody, Grant, MessageSource, Millis, PermissionPreset,
-    SessionId, SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TitleSource,
-    TurnId,
+    Attachment, Delivery, Effort, Engine, Event, EventBody, Grant, Mention, MessageSource, Millis,
+    PermissionPreset, SessionId, SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState,
+    TitleSource, TurnId,
 };
 
 use crate::Result;
@@ -40,6 +40,10 @@ pub struct NewSession {
     pub worktree: bool,
     /// Commit the worktree's branch started from; kept in the store only.
     pub worktree_base: Option<String>,
+    pub forked_from: Option<SessionId>,
+    pub side_of: Option<SessionId>,
+    pub report_to: Option<SessionId>,
+    pub seeded_through: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -92,6 +96,18 @@ pub trait EventLog {
     ) -> Result<Event>;
     /// Events with `seq > after_seq`, oldest first. `limit` 0 means no limit.
     fn events(&self, session_id: &str, after_seq: u64, limit: u32) -> Result<Vec<Event>>;
+    /// Appends several events with consecutive sequence numbers. Implementations that
+    /// can should do it in one transaction.
+    fn append_event_batch(
+        &self,
+        session_id: &str,
+        items: Vec<(Vec<String>, EventBody)>,
+    ) -> Result<Vec<Event>> {
+        items
+            .into_iter()
+            .map(|(path, body)| self.append_event(session_id, &path, body))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +118,21 @@ pub struct InboxItem {
     pub text: String,
     pub delivery: Delivery,
     pub created_at: Millis,
+    pub attachments: Vec<Attachment>,
+    pub mentions: Vec<Mention>,
+}
+
+/// What a message carries besides its text.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MessageExtras {
+    pub attachments: Vec<Attachment>,
+    pub mentions: Vec<Mention>,
+}
+
+impl MessageExtras {
+    pub fn is_empty(&self) -> bool {
+        self.attachments.is_empty() && self.mentions.is_empty()
+    }
 }
 
 pub trait Inbox {
@@ -111,6 +142,17 @@ pub trait Inbox {
         source: MessageSource,
         text: &str,
         delivery: Delivery,
+    ) -> Result<InboxItem> {
+        self.push_inbox_with(session_id, source, text, delivery, MessageExtras::default())
+    }
+    /// [`Inbox::push_inbox`] with attachments and mentions.
+    fn push_inbox_with(
+        &self,
+        session_id: &str,
+        source: MessageSource,
+        text: &str,
+        delivery: Delivery,
+        extras: MessageExtras,
     ) -> Result<InboxItem>;
     /// Removes and returns pending items, oldest first. With `steer_only`, queued
     /// items stay for the next turn.

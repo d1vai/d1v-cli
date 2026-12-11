@@ -128,7 +128,10 @@ pub fn title_messages(user_text: &str, assistant_text: Option<&str>) -> Vec<Chat
     user.push_str("\nAnswer with the JSON object only.");
     vec![
         ChatMessage::System { text: system },
-        ChatMessage::User { text: user },
+        ChatMessage::User {
+            text: user,
+            images: Vec::new(),
+        },
     ]
 }
 
@@ -1018,12 +1021,12 @@ mod tests {
         for emoji in allowed_emojis() {
             assert!(system.contains(emoji));
         }
-        let ChatMessage::User { text: user } = &messages[1] else {
+        let ChatMessage::User { text: user, .. } = &messages[1] else {
             panic!("user second");
         };
         assert!(user.contains("修复登录") && user.contains("已修复。") && user.contains("zh"));
         let without = title_messages("x", Some("  "));
-        let ChatMessage::User { text } = &without[1] else {
+        let ChatMessage::User { text, .. } = &without[1] else {
             panic!()
         };
         assert!(!text.contains("Assistant"));

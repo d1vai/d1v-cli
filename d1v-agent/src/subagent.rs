@@ -346,6 +346,8 @@ impl Agent {
             EventBody::Message {
                 source: MessageSource::System,
                 text: message,
+                attachments: Vec::new(),
+                mentions: Vec::new(),
             },
         );
 

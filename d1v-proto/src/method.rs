@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Decision, Delivery, Effort, Engine, Event, Grant, PermissionPreset, SessionId, SessionInfo,
-    TaskId, TaskInfo, TaskKind, TaskState,
+    Attachment, Decision, Delivery, Effort, Engine, Event, Grant, Mention, PermissionPreset,
+    SessionId, SessionInfo, TaskId, TaskInfo, TaskKind, TaskState,
 };
 
 pub mod methods {
@@ -39,6 +39,12 @@ pub mod methods {
     pub const ACCOUNT_SET_DEFAULT_ENV: &str = "account.set_default_env";
     pub const ACCOUNT_CLEAR_DEFAULT_ENV: &str = "account.clear_default_env";
     pub const ACCOUNT_STATUS: &str = "account.status";
+    pub const FILES_SEARCH: &str = "files.search";
+    pub const COMMANDS_LIST: &str = "commands.list";
+    pub const COMMANDS_EXPAND: &str = "commands.expand";
+    pub const SESSIONS_FORK: &str = "sessions.fork";
+    pub const SESSIONS_SIDE: &str = "sessions.side";
+    pub const SESSIONS_COMPACT: &str = "sessions.compact";
 }
 
 pub mod notifications {
@@ -97,6 +103,10 @@ pub struct SessionsCreateParams {
     /// its own. `cwd` must be inside a git repository.
     #[serde(default)]
     pub worktree: bool,
+    /// A linked subtask: the new session is told to report to this session, which
+    /// gets a `<session-idle>` notice when the subtask's first turn ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_to: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -115,9 +125,16 @@ pub struct SessionsGetResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsSendParams {
     pub session_id: SessionId,
+    /// May be empty when there is at least one attachment.
+    #[serde(default)]
     pub text: String,
     #[serde(default)]
     pub delivery: Delivery,
+    /// At most 10.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<Mention>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

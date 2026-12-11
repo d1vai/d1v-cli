@@ -1,8 +1,11 @@
 //! The d1v local daemon. See `docs/local-daemon/ARCHITECTURE.md`.
 
 pub mod approvals;
+pub mod attachments;
+pub mod commands;
 pub mod env;
 pub mod external;
+pub mod files;
 pub mod hub;
 pub mod models;
 pub mod rpc;
@@ -45,6 +48,9 @@ pub struct DaemonConfig {
     pub approval_timeout: Duration,
     /// Run shell commands inside the macOS sandbox unless the preset is full access.
     pub sandbox: bool,
+    /// The user's home folder, for `~/.d1v/commands` and `~/.claude/commands`. `None`
+    /// offers project commands only.
+    pub user_home: Option<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -55,6 +61,7 @@ impl Default for DaemonConfig {
             max_steps: 200,
             approval_timeout: Duration::from_secs(30 * 60),
             sandbox: true,
+            user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
         }
     }
 }
@@ -73,6 +80,14 @@ impl TurnEngine for AgentEngine {
 
     fn session_archived(&self, session_id: &str) {
         self.0.session_archived(session_id);
+    }
+
+    fn watch_idle(&self, subscriber: &str, target: &str) {
+        self.0.watch_idle(subscriber, target);
+    }
+
+    async fn compact(&self, session_id: &str, cancel: CancellationToken) -> d1v_core::Result<bool> {
+        self.0.compact_now(session_id, cancel).await
     }
 }
 
@@ -179,6 +194,8 @@ impl Daemon {
             models: models.clone(),
             paths: paths.clone(),
             default_model: String::new(),
+            files: files::FileIndex::new(),
+            user_home: config.user_home.clone(),
         });
         let listener = server::bind(&paths.socket())?;
         let stop = CancellationToken::new();

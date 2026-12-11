@@ -20,8 +20,9 @@ use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 use d1v_core::{
-    CoreError, EventLog, GrantStore, Inbox, InboxItem, Journal, JournalEntry, Leases, NewSession,
-    Paths, Result, SessionPatch, SessionStore, TaskFilter, TaskRecord, TaskStore, new_id, now_ms,
+    CoreError, EventLog, GrantStore, Inbox, InboxItem, Journal, JournalEntry, Leases,
+    MessageExtras, NewSession, Paths, Result, SessionPatch, SessionStore, TaskFilter, TaskRecord,
+    TaskStore, new_id, now_ms,
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Grant, MessageSource, Millis, SessionId, SessionInfo, SessionState,
@@ -183,6 +184,17 @@ const MIGRATIONS: &[&str] = &[
     -- The commit the worktree's branch started from: archive removes the worktree only
     -- when nothing was committed on top of it.
     ALTER TABLE sessions ADD COLUMN worktree_base TEXT;
+    "#,
+    // 5: composer features: attachments and mentions on queued messages, forks, side
+    // questions and linked subtasks.
+    r#"
+    -- JSON {"attachments": [...], "mentions": [...]}; NULL for a plain message (and
+    -- for every row written before this version).
+    ALTER TABLE inbox ADD COLUMN extras TEXT;
+    ALTER TABLE sessions ADD COLUMN forked_from TEXT;
+    ALTER TABLE sessions ADD COLUMN side_of TEXT;
+    ALTER TABLE sessions ADD COLUMN report_to TEXT;
+    ALTER TABLE sessions ADD COLUMN seeded_through INTEGER;
     "#,
 ];
 
@@ -431,12 +443,13 @@ macro_rules! session_columns {
     () => {
         "id, title, cwd, parent_id, state, preset, engine, provider, \
          model, color, last_seq, created_at, updated_at, \
-         emoji, title_source, project_root, branch, effort, worktree"
+         emoji, title_source, project_root, branch, effort, worktree, \
+         forked_from, side_of, report_to, seeded_through"
     };
 }
 macro_rules! inbox_columns {
     () => {
-        "id, session_id, source, text, delivery, created_at"
+        "id, session_id, source, text, delivery, created_at, extras"
     };
 }
 macro_rules! task_columns {
@@ -477,6 +490,10 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
             })
             .transpose()?,
         worktree: row.get(18)?,
+        forked_from: row.get(19)?,
+        side_of: row.get(20)?,
+        report_to: row.get(21)?,
+        seeded_through: row.get::<_, Option<i64>>(22)?.map(|seq| seq as u64),
     })
 }
 
@@ -538,7 +555,8 @@ const SQL_CHILD_SESSIONS: &str = concat!(
 const SQL_INSERT_SESSION: &str = concat!(
     "INSERT INTO sessions(",
     session_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
+     ?20, ?21, ?22, ?23)"
 );
 
 /// Reserves `?1` sequence numbers and returns the last one.
@@ -564,7 +582,7 @@ const SQL_OPEN_TOOL_CALLS: &str = "SELECT c.turn_id, c.call_id
 const SQL_PUSH_INBOX: &str = concat!(
     "INSERT INTO inbox(",
     inbox_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
 );
 // RETURNING has no ORDER BY; callers sort on the returned seq.
 const SQL_TAKE_INBOX_ALL: &str = concat!(
@@ -896,6 +914,10 @@ impl SessionStore for SqliteStore {
                 model: new.model,
                 effort: new.effort,
                 worktree: new.worktree,
+                forked_from: new.forked_from,
+                side_of: new.side_of,
+                report_to: new.report_to,
+                seeded_through: new.seeded_through,
                 color: (created % PALETTE_SIZE) as u8,
                 last_seq: 0,
                 created_at: now,
@@ -923,6 +945,10 @@ impl SessionStore for SqliteStore {
                     info.branch,
                     info.effort.map(|effort| effort.as_str()),
                     info.worktree,
+                    info.forked_from,
+                    info.side_of,
+                    info.report_to,
+                    info.seeded_through.map(|seq| seq as i64),
                 ])
                 .map_err(db)?;
             if let Some(base) = &new.worktree_base {
@@ -1141,18 +1167,65 @@ impl EventLog for SqliteStore {
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
         })
     }
+
+    /// One transaction for the whole batch.
+    fn append_event_batch(
+        &self,
+        session_id: &str,
+        items: Vec<(Vec<String>, EventBody)>,
+    ) -> Result<Vec<Event>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = items
+            .iter()
+            .map(|(path, body)| Ok((to_json(path)?, EncodedEvent::new(body)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let n = encoded.len() as i64;
+        let (first, at) = self.write(|tx| {
+            let at = now_ms();
+            let last = bump_seq(tx, session_id, n, at)?;
+            let first = last - n + 1;
+            let mut insert = tx.prepare_cached(SQL_INSERT_EVENT).map_err(db)?;
+            for (i, (path_json, event)) in encoded.iter().enumerate() {
+                event.insert(&mut insert, session_id, first + i as i64, at, path_json)?;
+            }
+            Ok((first, at))
+        })?;
+        Ok(items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (agent_path, body))| Event {
+                session_id: session_id.to_string(),
+                seq: (first + i as i64) as u64,
+                at,
+                agent_path,
+                body,
+            })
+            .collect())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Inbox
 
+/// The `extras` column of an inbox row.
+#[derive(Default, Serialize, serde::Deserialize)]
+struct StoredExtras {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<d1v_proto::Attachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    mentions: Vec<d1v_proto::Mention>,
+}
+
 impl Inbox for SqliteStore {
-    fn push_inbox(
+    fn push_inbox_with(
         &self,
         session_id: &str,
         source: MessageSource,
         text: &str,
         delivery: Delivery,
+        extras: MessageExtras,
     ) -> Result<InboxItem> {
         let item = InboxItem {
             id: new_id("inb"),
@@ -1161,9 +1234,19 @@ impl Inbox for SqliteStore {
             text: text.to_string(),
             delivery,
             created_at: now_ms(),
+            attachments: extras.attachments,
+            mentions: extras.mentions,
         };
         let source = to_json(&item.source)?;
         let delivery = to_text(&item.delivery)?;
+        let extras = if item.attachments.is_empty() && item.mentions.is_empty() {
+            None
+        } else {
+            Some(to_json(&StoredExtras {
+                attachments: item.attachments.clone(),
+                mentions: item.mentions.clone(),
+            })?)
+        };
         self.writer()
             .prepare_cached(SQL_PUSH_INBOX)
             .map_err(db)?
@@ -1174,6 +1257,7 @@ impl Inbox for SqliteStore {
                 item.text,
                 delivery,
                 item.created_at,
+                extras,
             ])
             .map_err(db)?;
         Ok(item)
@@ -1193,6 +1277,10 @@ impl Inbox for SqliteStore {
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(args), |row| {
                     let seq = row.get(0)?;
+                    let extras: StoredExtras = match row.get::<_, Option<String>>(7)? {
+                        Some(text) => serde_json::from_str(&text).map_err(|e| column_err(7, e))?,
+                        None => StoredExtras::default(),
+                    };
                     let item = InboxItem {
                         id: row.get(1)?,
                         session_id: row.get(2)?,
@@ -1200,6 +1288,8 @@ impl Inbox for SqliteStore {
                         text: row.get(4)?,
                         delivery: text_col(row, 5)?,
                         created_at: row.get(6)?,
+                        attachments: extras.attachments,
+                        mentions: extras.mentions,
                     };
                     Ok((seq, item))
                 })
