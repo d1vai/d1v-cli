@@ -148,10 +148,13 @@
       effort change (`bf90bcf`). Evidence: two full `xcodebuild test` runs on `bf90bcf`,
       513 tests, 19 skipped, 0 failed each. By hand in the running app: `/` filtering,
       `/btw` with a follow-up in the Side Chat pane, `@` file mention sent with its
-      resolved path, `/mode`, a custom `/review src/`, `/fork`.
-    - Not yet: hover (the delete button and menu rows) and a real paste or drag session
-      were only exercised in tests, not by hand; no real provider has received a user
-      picture; attachment folders are not removed when a session is archived; changing a
+      resolved path, `/mode`, a custom `/review src/`, `/fork`; on `bf90bcf`: `/bt` keeps
+      `/btw` selected under a still pointer, the accepted `/btw` shows as a blue token, a
+      PNG dragged from Finder becomes an image card (drop highlight shown), hovering shows
+      the delete button and clicking it removes the card, a 40-line ⌘V paste becomes a
+      PASTED card and is sent (real Return) as "Pasted Text.txt", and the New Session page
+      sends its first message with an `@parser.rs` mention after creating an environment.
+    - Not yet: no real provider has received a user picture; attachment folders are not removed when a session is archived; changing a
       field A → B → A quickly can still show B briefly.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
