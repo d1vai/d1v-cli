@@ -13,8 +13,8 @@ use d1v_cli::config::cmd::ConfigKey;
 use d1v_cli::error::Result;
 use d1v_cli::output::{Format, Output, format_duration};
 use d1v_cli::{
-    BaseUrlCandidate, Context, agent, api_key, auth, base_url, config, db, debug, deploy, env,
-    expose, github, i18n, logging, node, project, runtime_install, session, shell, skill, t,
+    BaseUrlCandidate, Context, agent, api_key, auth, base_url, config, daemon, db, debug, deploy,
+    env, expose, github, i18n, logging, node, project, runtime_install, session, shell, skill, t,
     upgrade, user, workspace,
 };
 
@@ -149,6 +149,11 @@ enum Command {
         #[command(subcommand)]
         command: agent::AgentCommand,
     },
+    /// Run and inspect the local daemon behind the D1V Mac app
+    Daemon {
+        #[command(subcommand)]
+        command: daemon::DaemonCommand,
+    },
     /// Manage local opcode-api runtime installation
     Runtime {
         #[command(subcommand)]
@@ -184,6 +189,7 @@ impl Command {
             | Command::Config { .. }
             | Command::Debug
             | Command::Runtime { .. }
+            | Command::Daemon { .. }
             | Command::Skill { .. }
             | Command::Upgrade(..)
             | Command::Uninstall(..)
@@ -357,6 +363,7 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
         Command::Env { command } => env::run(&ctx, command).await,
         Command::ApiKey { command } => api_key::run(&ctx, command).await,
         Command::Agent { command } => agent::run(&ctx, command).await,
+        Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Runtime { command } => match command {
             RuntimeCommand::Install(args) => runtime_install::run_install(&ctx, args).await,
             RuntimeCommand::Upgrade(args) => runtime_install::run_upgrade(&ctx, args).await,

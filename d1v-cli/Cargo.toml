@@ -20,6 +20,8 @@ mock = ["d1v-api/mock"]
 
 [dependencies]
 d1v-api = { version = "0.1.15", path = "../d1v-api" }
+d1v-daemon = { version = "0.1.0", path = "../d1v-daemon" }
+d1v-proto = { version = "0.1.0", path = "../d1v-proto" }
 anstyle = "1.0"
 anstream = "1.0"
 anyhow = "1.0"

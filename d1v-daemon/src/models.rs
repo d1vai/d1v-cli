@@ -67,11 +67,14 @@ pub struct ProvidersFile {
     pub profiles: Vec<Profile>,
 }
 
+/// Base URL, key, and whether reasoning is replayed.
+type ClientKey = (String, String, bool);
+
 pub struct Models {
     file: PathBuf,
     /// Model for PAI sessions that do not name one.
     pai_default_model: String,
-    clients: Mutex<HashMap<(String, String, bool), Arc<dyn LlmClient>>>,
+    clients: Mutex<HashMap<ClientKey, Arc<dyn LlmClient>>>,
 }
 
 impl Models {
@@ -105,7 +108,7 @@ impl Models {
             .clone()
     }
 
-    fn from_profile(&self, profile: &Profile, session: &SessionInfo) -> Result<ResolvedModel> {
+    fn resolve_profile(&self, profile: &Profile, session: &SessionInfo) -> Result<ResolvedModel> {
         if profile.protocol != "openai_chat" {
             return Err(CoreError::Unavailable(format!(
                 "profile {} uses protocol {}, which is not supported yet",
@@ -144,7 +147,7 @@ impl ModelResolver for Models {
                 .iter()
                 .find(|profile| &profile.id == id)
                 .ok_or_else(|| CoreError::NotFound(format!("provider profile {id}")))?;
-            return self.from_profile(profile, session);
+            return self.resolve_profile(profile, session);
         }
         let env = project_env(Path::new(&session.cwd));
         if let Some(key) = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()) {
@@ -171,7 +174,7 @@ impl ModelResolver for Models {
             .as_ref()
             .and_then(|id| file.profiles.iter().find(|p| &p.id == id))
         {
-            return self.from_profile(profile, session);
+            return self.resolve_profile(profile, session);
         }
         Err(CoreError::Unavailable(
             "no model is configured for this directory: create a project environment \
