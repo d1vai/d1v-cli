@@ -200,7 +200,10 @@ impl Client {
 
     async fn start_session(&mut self, cwd: &Path, text: &str) -> String {
         let session = self
-            .call("sessions.create", json!({"cwd": cwd}))
+            .call(
+                "sessions.create",
+                json!({"cwd": cwd, "title": "Browser test"}),
+            )
             .await
             .unwrap();
         let id = session["id"].as_str().unwrap().to_string();
@@ -415,10 +418,7 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
     assert_eq!(forwarded["session_id"], id);
     let titled = titled.unwrap();
     assert_eq!(titled["session_id"], id);
-    assert_eq!(
-        titled["title"].as_str().unwrap(),
-        project.file_name().unwrap().to_str().unwrap()
-    );
+    assert_eq!(titled["title"].as_str().unwrap(), "Browser test");
 
     // The model saw the tools, and the second request carried the result back.
     let requests = fx.model.requests.lock().unwrap().clone();
@@ -446,8 +446,6 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "daemon gap: d1v-agent runs external (provider) tools without the approval gate, \
-            whatever their read_only flag; see d1v-chrome/README.md"]
 async fn an_acting_tool_asks_for_approval_first() {
     let mut fx = fixture(vec![
         tool_reply("chrome_click", json!({"ref": "e1"})),

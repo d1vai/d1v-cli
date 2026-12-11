@@ -13,8 +13,9 @@ use d1v_core::{
     ResolvedModel, Services, SessionPatch, Tool, ToolContext, ToolOutput, ToolRegistry, new_id,
 };
 use d1v_proto::{
-    Event, EventBody, MessageSource, ProviderCall, SessionInfo, SessionState, StreamChannel,
-    StreamDelta, ToolDescriptor, ToolStatus, TurnOutcome, Usage, WrapUp,
+    Approval, Decision, Event, EventBody, MessageSource, PermissionPreset, ProviderCall,
+    SessionInfo, SessionState, StreamChannel, StreamDelta, ToolDescriptor, ToolStatus, TurnOutcome,
+    Usage, WrapUp,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -165,7 +166,10 @@ enum Action {
     /// Settled without running: parse errors, unknown tools, disabled tools, wrap_up.
     Done(ToolOutput),
     Local(Arc<dyn Tool>),
-    External,
+    /// A tool of a connected client (Chrome, simulator). `read_only` is what it declared.
+    External {
+        read_only: bool,
+    },
 }
 
 struct Planned {
@@ -807,8 +811,10 @@ impl Agent {
         if let Some(tool) = run.tools.get(name) {
             return Action::Local(tool);
         }
-        if available.iter().any(|tool| tool.name == name) {
-            return Action::External;
+        if let Some(tool) = available.iter().find(|tool| tool.name == name) {
+            return Action::External {
+                read_only: tool.read_only,
+            };
         }
         let names: Vec<&str> = available.iter().map(|tool| tool.name.as_str()).collect();
         Action::Done(ToolOutput::error(format!(
@@ -927,11 +933,98 @@ impl Agent {
         );
     }
 
+    /// The approval gate for a client tool that acts (clicks, types, runs scripts). The
+    /// built-in tools have their own gate with path and command rules; a client tool has
+    /// only its name and arguments, so the rule is per tool: refused in read-only
+    /// sessions, free under full access, otherwise asked unless always allowed here.
+    async fn authorize_external(
+        &self,
+        ctx: &ToolContext,
+        call: &Planned,
+    ) -> std::result::Result<(), ToolOutput> {
+        if !ctx.may_write {
+            return Err(ToolOutput::denied(format!(
+                "Permission denied: \"{}\" changes things and this agent may only read",
+                call.name
+            )));
+        }
+        match ctx.preset {
+            PermissionPreset::FullAccess => return Ok(()),
+            PermissionPreset::ReadOnly => {
+                return Err(ToolOutput::denied(format!(
+                    "Permission denied: \"{}\" changes things and this session is read-only",
+                    call.name
+                )));
+            }
+            PermissionPreset::Ask | PermissionPreset::AcceptEdits => {}
+        }
+        let cwd = ctx.cwd.to_string_lossy();
+        let granted = self.services.store.grants().is_ok_and(|grants| {
+            grants.iter().any(|grant| {
+                grant.tool == call.name
+                    && grant.cwd == cwd
+                    && grant
+                        .session_id
+                        .as_deref()
+                        .is_none_or(|session| session == ctx.session_id)
+            })
+        });
+        if granted {
+            return Ok(());
+        }
+        let mut subject = call.arguments.to_string();
+        if subject.len() > 2_000 {
+            let mut end = 2_000;
+            while !subject.is_char_boundary(end) {
+                end -= 1;
+            }
+            subject.truncate(end);
+            subject.push('…');
+        }
+        let approval = Approval {
+            id: new_id("apr"),
+            call_id: call.call_id.clone(),
+            tool: call.name.clone(),
+            summary: format!("Run {}", call.name),
+            subject,
+            diff: None,
+            grant_pattern: Some("*".into()),
+            local_only: false,
+        };
+        let decision = tokio::select! {
+            decision = self.services.approver.request(
+                &ctx.session_id,
+                &ctx.turn_id,
+                &ctx.agent_path,
+                approval,
+            ) => decision,
+            _ = ctx.cancel.cancelled() => Decision::Cancelled,
+        };
+        match decision {
+            Decision::AllowOnce | Decision::AllowAlways => Ok(()),
+            Decision::Reject => Err(ToolOutput::denied(format!(
+                "The user rejected \"{}\". Do not retry it; ask what to do instead.",
+                call.name
+            ))),
+            Decision::Cancelled => Err(ToolOutput::denied(format!(
+                "\"{}\" was cancelled before the user answered.",
+                call.name
+            ))),
+            Decision::Unavailable => Err(ToolOutput::denied(format!(
+                "\"{}\" needs the user's approval and nobody could be asked.",
+                call.name
+            ))),
+        }
+    }
+
     async fn call_tool(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
         match &call.action {
             Action::Done(output) => output.clone(),
             Action::Local(tool) => tool.call(ctx, call.arguments.clone()).await,
-            Action::External => {
+            Action::External { read_only } => {
+                if !read_only && let Err(refusal) = self.authorize_external(ctx, call).await {
+                    return refusal;
+                }
                 let request = ProviderCall {
                     session_id: ctx.session_id.clone(),
                     tool: call.name.clone(),

@@ -115,6 +115,8 @@ impl Conn {
             params,
         }));
         let outcome = tokio::select! {
+            // An answer that arrived just before the connection closed still counts.
+            biased;
             outcome = rx => outcome.ok(),
             _ = tokio::time::sleep(timeout) => None,
             _ = self.closed.cancelled() => None,
