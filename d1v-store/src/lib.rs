@@ -25,7 +25,7 @@ use d1v_core::{
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Grant, MessageSource, Millis, SessionId, SessionInfo, SessionState,
-    TaskId, TaskInfo, TaskState, TurnId,
+    TaskId, TaskInfo, TaskState, TitleSource, TurnId,
 };
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use rusqlite::{
@@ -163,6 +163,18 @@ const MIGRATIONS: &[&str] = &[
     -- tasks(session_id = ?) in list order without a sort. Covers tasks_session.
     CREATE INDEX tasks_session_created ON tasks(session_id, created_at);
     DROP INDEX tasks_session;
+    "#,
+    // 3: generated titles with a gitmoji, and the git project a session works in.
+    r#"
+    ALTER TABLE sessions ADD COLUMN emoji TEXT;
+    ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT 'placeholder';
+    -- 1 when the user chose the emoji: generated titles then keep it.
+    ALTER TABLE sessions ADD COLUMN emoji_by_user INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN project_root TEXT;
+    ALTER TABLE sessions ADD COLUMN branch TEXT;
+    -- Titles written before this version came from the client or the directory name:
+    -- keep them as they are.
+    UPDATE sessions SET title_source = 'user';
     "#,
 ];
 
@@ -410,7 +422,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 macro_rules! session_columns {
     () => {
         "id, title, cwd, parent_id, state, preset, engine, provider, \
-         model, color, last_seq, created_at, updated_at"
+         model, color, last_seq, created_at, updated_at, \
+         emoji, title_source, project_root, branch"
     };
 }
 macro_rules! inbox_columns {
@@ -444,6 +457,10 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         last_seq: row.get::<_, i64>(10)? as u64,
         created_at: row.get(11)?,
         updated_at: row.get(12)?,
+        emoji: row.get(13)?,
+        title_source: text_col(row, 14)?,
+        project_root: row.get(15)?,
+        branch: row.get(16)?,
     })
 }
 
@@ -505,7 +522,7 @@ const SQL_CHILD_SESSIONS: &str = concat!(
 const SQL_INSERT_SESSION: &str = concat!(
     "INSERT INTO sessions(",
     session_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
 );
 
 /// Reserves `?1` sequence numbers and returns the last one.
@@ -850,7 +867,11 @@ impl SessionStore for SqliteStore {
             let info = SessionInfo {
                 id: new_id("ses"),
                 title: new.title,
+                emoji: new.emoji,
+                title_source: new.title_source,
                 cwd: new.cwd,
+                project_root: new.project_root,
+                branch: new.branch,
                 parent_id: new.parent_id,
                 state: SessionState::Idle,
                 preset: new.preset,
@@ -878,6 +899,10 @@ impl SessionStore for SqliteStore {
                     info.last_seq as i64,
                     info.created_at,
                     info.updated_at,
+                    info.emoji,
+                    to_text(&info.title_source)?,
+                    info.project_root,
+                    info.branch,
                 ])
                 .map_err(db)?;
             Ok(info)
@@ -900,8 +925,37 @@ impl SessionStore for SqliteStore {
     fn update_session(&self, id: &str, patch: SessionPatch) -> Result<SessionInfo> {
         self.write(|tx| {
             let mut info = session_in(tx, id)?;
+            let mut patch = patch;
+            let mut emoji_by_user: bool = tx
+                .prepare_cached("SELECT emoji_by_user FROM sessions WHERE id = ?1")
+                .map_err(db)?
+                .query_row([id], |row| row.get(0))
+                .map_err(db)?;
+            if patch.automatic {
+                if info.title_source == TitleSource::User {
+                    patch.title = None;
+                    patch.title_source = None;
+                    patch.emoji = None;
+                }
+                if emoji_by_user {
+                    patch.emoji = None;
+                }
+            }
             if let Some(title) = patch.title {
                 info.title = title;
+            }
+            if let Some(source) = patch.title_source {
+                info.title_source = source;
+            }
+            if let Some(emoji) = patch.emoji {
+                info.emoji = Some(emoji);
+                emoji_by_user |= patch.emoji_by_user;
+            }
+            if let Some(project_root) = patch.project_root {
+                info.project_root = project_root;
+            }
+            if let Some(branch) = patch.branch {
+                info.branch = branch;
             }
             if let Some(cwd) = patch.cwd {
                 info.cwd = cwd;
@@ -921,7 +975,9 @@ impl SessionStore for SqliteStore {
             info.updated_at = now_ms();
             tx.prepare_cached(
                 "UPDATE sessions SET title = ?1, cwd = ?2, state = ?3, preset = ?4,
-                     provider = ?5, model = ?6, updated_at = ?7
+                     provider = ?5, model = ?6, updated_at = ?7, emoji = ?9,
+                     title_source = ?10, emoji_by_user = ?11, project_root = ?12,
+                     branch = ?13
                  WHERE id = ?8",
             )
             .map_err(db)?
@@ -934,6 +990,11 @@ impl SessionStore for SqliteStore {
                 info.model,
                 info.updated_at,
                 id,
+                info.emoji,
+                to_text(&info.title_source)?,
+                emoji_by_user,
+                info.project_root,
+                info.branch,
             ])
             .map_err(db)?;
             Ok(info)

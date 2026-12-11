@@ -9,8 +9,20 @@ pub type TurnId = String;
 pub struct SessionInfo {
     pub id: SessionId,
     pub title: String,
+    /// One gitmoji shown before the title, such as "✨" or "🐛".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
+    /// Who wrote `title`. The daemon never replaces a title the user set.
+    #[serde(default)]
+    pub title_source: TitleSource,
     /// Directory the session works in (a worktree path when isolated).
     pub cwd: String,
+    /// Top-level directory of the git work tree containing `cwd`, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    /// Current git branch of `cwd`; absent when HEAD is detached or `cwd` is not in git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// Session that started this one, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<SessionId>,
@@ -27,6 +39,19 @@ pub struct SessionInfo {
     pub last_seq: u64,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+/// Who wrote a session's title.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum TitleSource {
+    /// The daemon's stand-in until the first message arrives.
+    #[default]
+    Placeholder,
+    /// Generated from the conversation; may still be replaced by the daemon.
+    Auto,
+    /// Set by the user; the daemon never changes it.
+    User,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,4 +143,71 @@ pub struct Grant {
     /// Wildcard pattern over the tool's subject (a path, or a command line).
     pub pattern: String,
     pub created_at: Millis,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> SessionInfo {
+        SessionInfo {
+            id: "ses_1".into(),
+            title: "Fix login redirect loop".into(),
+            emoji: Some("🐛".into()),
+            title_source: TitleSource::Auto,
+            cwd: "/Users/me/app/web".into(),
+            project_root: Some("/Users/me/app".into()),
+            branch: Some("main".into()),
+            parent_id: None,
+            state: SessionState::Idle,
+            preset: PermissionPreset::Ask,
+            engine: Engine::Native,
+            provider: None,
+            model: "kimi-k2.6".into(),
+            color: 3,
+            last_seq: 12,
+            created_at: 1,
+            updated_at: 2,
+        }
+    }
+
+    #[test]
+    fn title_fields_on_the_wire() {
+        let value = serde_json::to_value(sample()).unwrap();
+        assert_eq!(value["emoji"], "🐛");
+        assert_eq!(value["title_source"], "auto");
+        assert_eq!(value["project_root"], "/Users/me/app");
+        assert_eq!(value["branch"], "main");
+        let back: SessionInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(back, sample());
+
+        let bare = SessionInfo {
+            emoji: None,
+            project_root: None,
+            branch: None,
+            title_source: TitleSource::Placeholder,
+            ..sample()
+        };
+        let value = serde_json::to_value(&bare).unwrap();
+        assert!(value.get("emoji").is_none());
+        assert!(value.get("project_root").is_none());
+        assert!(value.get("branch").is_none());
+        assert_eq!(value["title_source"], "placeholder");
+    }
+
+    #[test]
+    fn rows_from_older_daemons_still_parse() {
+        let old = serde_json::json!({
+            "id": "ses_1", "title": "t", "cwd": "/", "state": "idle", "preset": "ask",
+            "engine": "native", "model": "m", "color": 0, "last_seq": 0,
+            "created_at": 0, "updated_at": 0
+        });
+        let info: SessionInfo = serde_json::from_value(old).unwrap();
+        assert_eq!(info.title_source, TitleSource::Placeholder);
+        assert_eq!(info.emoji, None);
+        assert_eq!(
+            serde_json::from_str::<TitleSource>("\"user\"").unwrap(),
+            TitleSource::User
+        );
+    }
 }

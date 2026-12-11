@@ -7,6 +7,7 @@ pub mod models;
 pub mod rpc;
 pub mod runner;
 pub mod server;
+pub mod titles;
 
 use std::{
     sync::{Arc, OnceLock, Weak},
@@ -28,6 +29,7 @@ use crate::{
     models::Models,
     rpc::Rpc,
     runner::{Runner, TurnEngine},
+    titles::{TitleSink, Titles},
 };
 
 #[derive(Debug, Clone)]
@@ -114,12 +116,21 @@ impl Daemon {
             paths.root.join("providers.json"),
             config.default_model.clone(),
         );
+        let titles = Titles::new(
+            store.clone(),
+            hub.clone(),
+            models.clone(),
+            externals.clone(),
+        );
         let services = Services {
             store: store.clone(),
-            sink: hub.clone(),
+            sink: Arc::new(TitleSink {
+                inner: hub.clone(),
+                titles: titles.clone(),
+            }),
             approver: approvals.clone(),
             tasks: supervisor.clone(),
-            models,
+            models: models.clone(),
             external: externals.clone(),
             waker: waker.clone(),
         };
@@ -143,7 +154,12 @@ impl Daemon {
         }
         supervisor.start().await?;
 
-        let runner = Runner::new(store.clone(), hub.clone(), Arc::new(AgentEngine(agent)));
+        let runner = Runner::new(
+            store.clone(),
+            hub.clone(),
+            Arc::new(AgentEngine(agent)),
+            Some(titles),
+        );
         let _ = waker.0.set(Arc::downgrade(&runner));
         runner.resume_pending();
 

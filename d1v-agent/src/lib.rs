@@ -10,6 +10,7 @@ pub mod history;
 pub mod openai;
 pub mod prompt;
 pub mod subagent;
+pub mod title;
 pub mod wrap_up;
 
 pub use agent::{Agent, AgentConfig};

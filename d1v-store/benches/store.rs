@@ -67,6 +67,7 @@ fn new_session(store: &SqliteStore, title: &str) -> String {
             engine: Engine::Native,
             provider: None,
             model: "gpt-x".into(),
+            ..NewSession::default()
         })
         .unwrap()
         .id

@@ -22,6 +22,12 @@ pub trait TurnEngine: Send + Sync {
     fn live_text(&self, session_id: &str) -> String;
 }
 
+/// Work the runner triggers around turns (titles, git metadata). Must not block.
+pub trait TurnHooks: Send + Sync {
+    /// Called after a turn has ended and the session is idle again.
+    fn turn_finished(&self, session_id: &str);
+}
+
 #[derive(Default)]
 struct SessionSlot {
     running: Option<CancellationToken>,
@@ -32,6 +38,7 @@ pub struct Runner {
     store: Arc<dyn Store>,
     sink: Arc<dyn EventSink>,
     engine: Arc<dyn TurnEngine>,
+    hooks: Option<Arc<dyn TurnHooks>>,
     slots: Mutex<HashMap<String, SessionSlot>>,
     me: Weak<Runner>,
 }
@@ -41,11 +48,13 @@ impl Runner {
         store: Arc<dyn Store>,
         sink: Arc<dyn EventSink>,
         engine: Arc<dyn TurnEngine>,
+        hooks: Option<Arc<dyn TurnHooks>>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {
             store,
             sink,
             engine,
+            hooks,
             slots: Mutex::default(),
             me: me.clone(),
         })
@@ -91,6 +100,9 @@ impl Runner {
         let session_id = session_id.to_string();
         tokio::spawn(async move {
             me.engine.run_turn(&session_id, cancel).await;
+            if let Some(hooks) = &me.hooks {
+                hooks.turn_finished(&session_id);
+            }
             if let Some(slot) = me.slots.lock().unwrap().get_mut(&session_id) {
                 slot.running = None;
             }

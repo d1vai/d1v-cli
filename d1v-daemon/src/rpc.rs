@@ -2,6 +2,7 @@
 
 use std::{path::Path, sync::Arc};
 
+use d1v_agent::title::PLACEHOLDER_TITLE;
 use d1v_core::{CoreError, NewSession, Result, Services, SessionPatch, TaskFilter};
 use d1v_proto::{
     ApprovalsRespondParams, Delivery, EventsListParams, EventsListResult, EventsSubscribeParams,
@@ -9,12 +10,12 @@ use d1v_proto::{
     PROTOCOL_VERSION, ProvidersRegisterParams, SessionRef, SessionState, SessionsCreateParams,
     SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
     SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
-    TasksTailParams, methods, notifications,
+    TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{approvals::Approvals, external::Externals, hub::Conn};
+use crate::{approvals::Approvals, external::Externals, hub::Conn, titles::git_meta};
 
 /// What the request handlers need from the session runner.
 pub trait SessionControl: Send + Sync {
@@ -27,6 +28,9 @@ pub trait SessionControl: Send + Sync {
 }
 
 const EVENTS_PAGE_LIMIT: u32 = 500;
+
+/// Upper bound on the code points of a user-set emoji (ZWJ sequences are long).
+const MAX_EMOJI_CHARS: usize = 16;
 
 pub struct Rpc {
     pub services: Services,
@@ -84,16 +88,21 @@ impl Rpc {
                         params.cwd
                     )));
                 }
-                let title = params
-                    .title
-                    .filter(|title| !title.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        cwd.file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| params.cwd.clone())
-                    });
+                // A title from the client is the user's; otherwise a placeholder until
+                // the first message gives the daemon something to name.
+                let (title, title_source) = match params.title {
+                    Some(title) if !title.trim().is_empty() => {
+                        (title.trim().to_string(), TitleSource::User)
+                    }
+                    _ => (PLACEHOLDER_TITLE.to_string(), TitleSource::Placeholder),
+                };
+                let meta = git_meta(cwd);
                 let session = store.create_session(NewSession {
                     title,
+                    title_source,
+                    emoji: None,
+                    project_root: meta.project_root,
+                    branch: meta.branch,
                     cwd: params.cwd,
                     parent_id: None,
                     preset: params.preset,
@@ -149,8 +158,21 @@ impl Rpc {
             }
             methods::SESSIONS_UPDATE => {
                 let params: SessionsUpdateParams = parse(params)?;
+                let title = params.title.map(|title| title.trim().to_string());
+                if title.as_ref().is_some_and(String::is_empty) {
+                    return Err(CoreError::Invalid("the title is empty".into()));
+                }
+                let emoji = params.emoji.map(|emoji| emoji.trim().to_string());
+                if let Some(emoji) = &emoji
+                    && (emoji.is_empty() || emoji.chars().count() > MAX_EMOJI_CHARS)
+                {
+                    return Err(CoreError::Invalid("the emoji must be one emoji".into()));
+                }
                 let patch = SessionPatch {
-                    title: params.title,
+                    title_source: title.as_ref().map(|_| TitleSource::User),
+                    title,
+                    emoji_by_user: emoji.is_some(),
+                    emoji,
                     preset: params.preset,
                     provider: params
                         .provider

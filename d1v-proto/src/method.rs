@@ -111,8 +111,12 @@ pub struct SessionsSendParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsUpdateParams {
     pub session_id: SessionId,
+    /// Sets `title_source` to `user`: the daemon stops retitling the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// A user-set emoji is kept from then on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emoji: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<PermissionPreset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

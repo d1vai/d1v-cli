@@ -55,6 +55,10 @@ impl SessionStore for MemStore {
             last_seq: 0,
             created_at: now,
             updated_at: now,
+            emoji: new.emoji,
+            title_source: new.title_source,
+            project_root: new.project_root,
+            branch: new.branch,
         };
         self.inner
             .lock()
@@ -718,6 +722,7 @@ impl Harness {
                 engine: Engine::Native,
                 provider: None,
                 model: "test-model".into(),
+                ..NewSession::default()
             })
             .unwrap();
         let sink = Arc::new(RecordingSink::default());

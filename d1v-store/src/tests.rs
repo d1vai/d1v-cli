@@ -17,6 +17,7 @@ fn new_session(store: &SqliteStore, title: &str) -> SessionInfo {
             engine: Engine::Native,
             provider: None,
             model: "gpt-x".into(),
+            ..NewSession::default()
         })
         .unwrap()
 }
@@ -111,6 +112,7 @@ fn session_round_trip_and_colors() {
             engine: Engine::Codex,
             provider: Some("openai".into()),
             model: "m".into(),
+            ..NewSession::default()
         })
         .unwrap();
     assert_eq!(store.child_sessions(&a.id).unwrap(), vec![child.clone()]);
@@ -1126,4 +1128,149 @@ fn new_databases_use_16k_pages() {
     drop(store);
     // Reopening keeps it.
     assert_eq!(page_size(&SqliteStore::open(&paths).unwrap()), 16384);
+}
+
+#[test]
+fn stores_titles_and_project_metadata() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let created = store
+        .create_session(NewSession {
+            title: "New session".into(),
+            title_source: TitleSource::Placeholder,
+            cwd: "/work/repo/web".into(),
+            project_root: Some("/work/repo".into()),
+            branch: Some("main".into()),
+            model: "m".into(),
+            ..NewSession::default()
+        })
+        .unwrap();
+    assert_eq!(created.title_source, TitleSource::Placeholder);
+    assert_eq!(created.emoji, None);
+    assert_eq!(store.session(&created.id).unwrap(), created);
+
+    let auto = store
+        .update_session(
+            &created.id,
+            SessionPatch {
+                title: Some("Fix login".into()),
+                emoji: Some("🐛".into()),
+                title_source: Some(TitleSource::Auto),
+                branch: Some(None),
+                automatic: true,
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(auto.title, "Fix login");
+    assert_eq!(auto.emoji.as_deref(), Some("🐛"));
+    assert_eq!(auto.title_source, TitleSource::Auto);
+    assert_eq!(auto.branch, None);
+    assert_eq!(auto.project_root.as_deref(), Some("/work/repo"));
+    assert_eq!(store.session(&created.id).unwrap(), auto);
+}
+
+#[test]
+fn automatic_patches_keep_what_the_user_set() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id = new_session(&store, "New session").id;
+    let automatic = |title: &str, emoji: &str| SessionPatch {
+        title: Some(title.into()),
+        emoji: Some(emoji.into()),
+        title_source: Some(TitleSource::Auto),
+        branch: Some(Some("dev".into())),
+        automatic: true,
+        ..SessionPatch::default()
+    };
+
+    // A user-chosen emoji survives a generated title; the title still changes.
+    store
+        .update_session(
+            &id,
+            SessionPatch {
+                emoji: Some("🎉".into()),
+                emoji_by_user: true,
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    let after = store.update_session(&id, automatic("Auto", "✨")).unwrap();
+    assert_eq!(after.title, "Auto");
+    assert_eq!(after.emoji.as_deref(), Some("🎉"));
+
+    // A user title stops every automatic title change; other fields still apply.
+    store
+        .update_session(
+            &id,
+            SessionPatch {
+                title: Some("Mine".into()),
+                title_source: Some(TitleSource::User),
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    let after = store.update_session(&id, automatic("Again", "🐛")).unwrap();
+    assert_eq!(after.title, "Mine");
+    assert_eq!(after.title_source, TitleSource::User);
+    assert_eq!(after.emoji.as_deref(), Some("🎉"));
+    assert_eq!(after.branch.as_deref(), Some("dev"));
+
+    // Non-automatic patches (the user) always apply.
+    let after = store
+        .update_session(
+            &id,
+            SessionPatch {
+                emoji: Some("🔥".into()),
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(after.emoji.as_deref(), Some("🔥"));
+}
+
+#[test]
+fn upgrades_a_version_2_database_keeping_old_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    {
+        let conn = raw_connection(&paths);
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 2;
+             INSERT INTO sessions(id, title, cwd, state, preset, engine, model, color,
+                 last_seq, created_at, updated_at)
+             VALUES ('ses_old', 'project-dir', '/p', 'idle', 'ask', 'native', 'm', 3, 0, 5, 6);",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&paths).unwrap();
+    assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
+    assert_eq!(MIGRATIONS.len(), 3);
+    let old = store.session("ses_old").unwrap();
+    assert_eq!(old.title, "project-dir");
+    // Titles from before generated titles are kept as the user's.
+    assert_eq!(old.title_source, TitleSource::User);
+    assert_eq!(old.emoji, None);
+    assert_eq!(old.project_root, None);
+    assert_eq!(old.branch, None);
+    assert_eq!(old.color, 3);
+
+    // New sessions in the upgraded file default to a placeholder.
+    let fresh = new_session(&store, "New session");
+    assert_eq!(
+        store.session(&fresh.id).unwrap().title_source,
+        TitleSource::Placeholder
+    );
+    let after = store
+        .update_session(
+            "ses_old",
+            SessionPatch {
+                title: Some("Generated".into()),
+                automatic: true,
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(after.title, "project-dir");
 }

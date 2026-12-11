@@ -3,7 +3,7 @@
 
 use d1v_proto::{
     Delivery, Engine, Event, EventBody, Grant, MessageSource, Millis, PermissionPreset, SessionId,
-    SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TurnId,
+    SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TitleSource, TurnId,
 };
 
 use crate::Result;
@@ -18,10 +18,14 @@ impl<T> Store for T where
 {
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewSession {
     pub title: String,
+    pub title_source: TitleSource,
+    pub emoji: Option<String>,
     pub cwd: String,
+    pub project_root: Option<String>,
+    pub branch: Option<String>,
     pub parent_id: Option<SessionId>,
     pub preset: PermissionPreset,
     pub engine: Engine,
@@ -32,6 +36,19 @@ pub struct NewSession {
 #[derive(Debug, Clone, Default)]
 pub struct SessionPatch {
     pub title: Option<String>,
+    pub title_source: Option<TitleSource>,
+    pub emoji: Option<String>,
+    /// Marks `emoji` as chosen by the user, so an automatic patch keeps it.
+    pub emoji_by_user: bool,
+    /// A patch the daemon made on its own (a generated title). Applied atomically with
+    /// these rules: when the stored `title_source` is `User`, its title, title source
+    /// and emoji are dropped; when the stored emoji was set by the user, its emoji is
+    /// dropped. Other fields apply as usual.
+    pub automatic: bool,
+    /// `Some(None)` clears the value.
+    pub project_root: Option<Option<String>>,
+    /// `Some(None)` clears the value.
+    pub branch: Option<Option<String>>,
     pub cwd: Option<String>,
     pub state: Option<SessionState>,
     pub preset: Option<PermissionPreset>,
