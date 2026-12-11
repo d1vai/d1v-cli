@@ -374,7 +374,10 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
     .await;
     let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
     let welcome = ext.expect("welcome", |m| m["type"] == "welcome").await;
-    assert_eq!(welcome["tools"].as_array().unwrap().len(), 17);
+    assert_eq!(
+        welcome["tools"].as_array().unwrap().len(),
+        d1v_chrome::tools::descriptors().len()
+    );
     ext.daemon_state("connected").await;
 
     let project = fx.project.path().canonicalize().unwrap();
@@ -429,7 +432,7 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
             .iter()
             .filter(|name| name.starts_with("chrome_"))
             .count(),
-        17,
+        d1v_chrome::tools::descriptors().len(),
         "{names:?}"
     );
     let last = requests[1]["messages"]
@@ -593,7 +596,8 @@ async fn stop_agent_control_unregisters_and_resume_restores() {
             .filter(|n| n.starts_with("chrome_"))
             .count()
     };
-    assert_eq!((count(0), count(1), count(2)), (17, 0, 17));
+    let all = d1v_chrome::tools::descriptors().len();
+    assert_eq!((count(0), count(1), count(2)), (all, 0, all));
     ext.close().await;
     fx.daemon.shutdown(true).await;
 }

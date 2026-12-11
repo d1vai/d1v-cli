@@ -299,6 +299,20 @@ pub fn status(home: &Path) -> Vec<BrowserStatus> {
         .collect()
 }
 
+/// The short per-browser state the bridge hands the extension's settings page.
+pub fn browser_states(home: &Path) -> Vec<crate::protocol::BrowserState> {
+    status(home)
+        .into_iter()
+        .map(|entry| crate::protocol::BrowserState {
+            browser: entry.browser,
+            name: entry.name,
+            detected: entry.detected,
+            installed: entry.installed,
+            ok: entry.ok,
+        })
+        .collect()
+}
+
 /// Writes the launcher and a manifest for each detected browser (or every browser
 /// with `all`).
 pub fn install(options: &InstallOptions) -> io::Result<Vec<BrowserStatus>> {
@@ -506,6 +520,29 @@ mod tests {
             "no host access up front"
         );
         assert!(!include_str!("../extension/manifest.json").contains("<all_urls>"));
+    }
+
+    #[test]
+    fn the_toolbar_icon_opens_the_side_panel_and_settings_have_a_page() {
+        let manifest: Value =
+            serde_json::from_str(include_str!("../extension/manifest.json")).unwrap();
+        assert!(manifest["action"].get("default_popup").is_none());
+        assert_eq!(manifest["side_panel"]["default_path"], "panel.html");
+        assert_eq!(manifest["options_ui"]["page"], "options.html");
+        assert!(
+            manifest["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == "sidePanel")
+        );
+        // Names come from _locales, English by default.
+        assert_eq!(manifest["default_locale"], "en");
+        assert_eq!(manifest["name"], "__MSG_extName__");
+        let english: Value =
+            serde_json::from_str(include_str!("../extension/_locales/en/messages.json")).unwrap();
+        assert!(english["extName"]["message"].is_string());
+        assert!(english["extDescription"]["message"].is_string());
     }
 
     #[test]

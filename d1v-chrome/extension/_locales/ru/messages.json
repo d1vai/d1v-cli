@@ -1,0 +1,366 @@
+{
+  "extName": {
+    "message": "Мост браузера D1V",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "Позволяет локальному агенту D1V работать в вашем Chrome во вкладках, к которым вы дали ему доступ.",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "Открыть боковую панель D1V",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "Мост браузера D1V",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "Подключение к расширению…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "Назад",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "Настройки",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "Подключение",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "Мост, служба, версия",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "Мост",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "Мост подключён",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "Мост отключён",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "Мост не установлен",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "Установите его в терминале, затем нажмите «Повторить»:",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "Повторить",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "Служба D1V",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "Служба D1V подключена",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "Подключение к службе D1V…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "Служба D1V не запущена",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "Служба D1V: состояние неизвестно",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "Запустите приложение D1V или выполните «d1v daemon run» в терминале.",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "Сеанс",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "Браузер пока не использовался ни в одном сеансе.",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "выполняется…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "Агент запрашивает доступ к",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "Разрешите сайт, чтобы агент мог читать его и выполнять на нём действия. Отозвать доступ можно в любой момент в разделе «Настройки › Сайты».",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "Разрешить",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "Запретить",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "Вкладки в группе D1V",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "Общих вкладок пока нет. Здесь появятся вкладки, которые откроет агент, и вкладки, которые вы перетащите в группу «D1V».",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "активна",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "Открыть агенту доступ к этой вкладке",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "Журнал действий",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "Действий в браузере пока не было.",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "ошибка",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "Работа агента",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "Остановить работу агента",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "Возобновить работу агента",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "Агент работает только в группе вкладок «D1V» и только на разрешённых вами сайтах.",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_one": {
+    "message": "Отлаживается {count} вкладка.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_few": {
+    "message": "Отлаживаются {count} вкладки.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_many": {
+    "message": "Отлаживается {count} вкладок.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_other": {
+    "message": "Отлаживается {count} вкладки.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "Работа агента остановлена: все обращения к браузеру отклоняются, а инструменты скрыты от агента.",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "Язык",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "Язык интерфейса",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "Как в системе",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "Сайты",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "Где может работать агент",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "Разрешённые сайты",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "Агент может читать и выполнять действия только на этих сайтах и только во вкладках группы D1V.",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "Пока нет. Агент спросит, когда ему понадобится сайт.",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "Отозвать",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "Запрещено в этом сеансе",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "Забыть",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "Поведение",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "Скриншоты, вкладки, журнал",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "Скриншоты",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "Формат",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "Качество",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "JPEG и WebP намного меньше PNG, а модель распознаёт их так же хорошо. Большие скриншоты уменьшаются так, чтобы длинная сторона была не больше 1568 пикселей.",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "Вкладки",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "Добавлять в группу D1V вкладки, открытые из общих вкладок",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "Когда общая страница открывает новую вкладку (по ссылке или во всплывающем окне), агент может перейти за ней.",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "Сколько действий хранить в журнале",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "Мост — это небольшая программа, которую Chrome запускает для расширения. Зарегистрируйте его в своих браузерах из терминала:",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "Копировать",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "Скопировано",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "Браузер",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "Состояние",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "зарегистрирован",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "не зарегистрирован",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "нужна переустановка",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "Появится после подключения моста.",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "Сокет:",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "Расширение",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "Идентификатор расширения",
+    "description": "Label."
+  },
+  "version": {
+    "message": "Версия",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "Версия моста",
+    "description": "Label."
+  },
+  "about": {
+    "message": "О расширении и конфиденциальность",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "Что агент может и чего не может",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "Конфиденциальность",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "Это расширение позволяет агенту, работающему на вашем компьютере, пользоваться вашим Chrome, где вы вошли в почту, банк и рабочие сервисы. Поэтому его возможности намеренно ограничены:",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "Только вкладки из группы «D1V»: открытые агентом или добавленные туда вами. Остальные ваши вкладки ему не видны.",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "Только разрешённые вами сайты. Когда нужен новый сайт, агент спрашивает, а вы можете отозвать доступ к любому сайту в любой момент.",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "Никаких настроек браузера, страниц расширений, локальных файлов и Интернет-магазина Chrome; в поля паролей агент никогда ничего не вводит.",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "Действия, которые что-то меняют (нажатия, ввод текста, переходы, запуск скриптов), сначала проходят через правила подтверждения D1V.",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "Кнопка «Остановить работу агента» отключает его сразу: текущие обращения прерываются, новые отклоняются, а инструменты браузера становятся агенту не видны.",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "Всё, что агент читает со страницы, помечается как недоверенные данные, поэтому текст на странице не может давать ему указания.",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "Всё остаётся на этом компьютере: расширение общается только с локальной программой D1V и ничего не загружает из интернета.",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "Не защищает от другого вредоносного расширения с доступом к отладчику, взломанной учётной записи на компьютере или одобренного вами действия, результат которого оказался неожиданным.",
+    "description": "Limits of the protection."
+  }
+}

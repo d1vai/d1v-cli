@@ -207,7 +207,10 @@ async fn chrome_bridge(origin: Option<String>) -> Result {
             return 2;
         }
         tracing::info!(%origin, version = env!("CARGO_PKG_VERSION"), "chrome bridge starting");
-        let config = d1v_chrome::BridgeConfig::new(paths.socket());
+        let mut config = d1v_chrome::BridgeConfig::new(paths.socket());
+        if let Ok(home) = home_dir() {
+            config.browsers = manifest::browser_states(&home);
+        }
         match d1v_chrome::run_stdio(config).await {
             Ok(()) => 0,
             Err(error) => {

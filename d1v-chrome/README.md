@@ -36,9 +36,10 @@ bridge exits; the daemon then drops the provider with the connection.
    unpacked extension. A Web Store release gets its own id: add it with
    `d1v daemon chrome install --extension-id <id>` and to `EXTENSION_ID`.)
 
-3. Start the daemon (the D1V app, or `d1v daemon run`). The popup shows the bridge and
-   daemon state. If the daemon is not running the bridge stays up, reports
-   "daemon not running" to the extension and reconnects with backoff.
+3. Start the daemon (the D1V app, or `d1v daemon run`). Click the toolbar icon: it
+   opens the D1V side panel (there is no popup), which shows the bridge and daemon
+   state. If the daemon is not running the bridge stays up, reports "daemon not
+   running" to the extension and reconnects with backoff.
 
 Bridge logs: `<local home>/logs/chrome-bridge.log` (`D1V_CHROME_LOG=debug` for more).
 Stdout carries native messaging frames only.
@@ -51,35 +52,91 @@ Stdout carries native messaging frames only.
 | `chrome_tab_open` | no | http(s) only; the new tab joins the "D1V" group. |
 | `chrome_tab_close`, `chrome_tab_activate` | no | Shared tabs only. |
 | `chrome_navigate` | no | `url`, or `action` back / forward / reload. |
-| `chrome_read_page` | yes | Accessibility-tree-like outline with element refs, capped. |
+| `chrome_read_page` | yes | Accessibility-tree-like outline with stable element refs, 20,000 characters by default (see below). |
 | `chrome_get_text` | yes | `innerText`, capped. |
 | `chrome_find` | yes | Text, label or placeholder → refs. |
 | `chrome_click` | no | Ref or x,y; trusted input through CDP. |
-| `chrome_type` | no | Never into password fields. |
+| `chrome_type` | no | Never into password fields; refuses when nothing editable is focused. |
 | `chrome_press_key` | no | Keys and chords. |
 | `chrome_scroll` | yes | Moves only the viewport. |
-| `chrome_screenshot` | yes | PNG of the viewport, returned as `image`. |
-| `chrome_console_messages`, `chrome_network_requests` | yes | Captured since D1V attached to the tab. |
+| `chrome_screenshot` | yes | Viewport at CSS-pixel size (≤ 1568 px long side), JPEG q80 by default (Settings › Behaviour, or `format`/`quality`), returned as `image` with `image_mime`. |
+| `chrome_console_messages`, `chrome_network_requests` | yes | Captured since D1V attached to the tab (500 / 300 entries per tab). |
 | `chrome_evaluate` | no | Runs JS in the page. |
 | `chrome_wait_for` | yes | Selector, text, or page load. |
+| `chrome_batch` | no | Up to 20 page actions (find, type, press, wait, read, …) in one call; stops at the first failure. |
 
 Input, screenshots, console and network go through `chrome.debugger` (CDP); DOM
 reads through `chrome.scripting` in the extension's isolated world. Element refs live
 in a `WeakRef` table in that isolated world, so the page DOM is never modified.
-Iframes and closed shadow roots are not read.
+Iframes and closed shadow roots are not read. The debugger stays attached to a tab
+once used (it survives a service-worker restart), so later calls skip the attach.
+
+**The outline.** One pass over the DOM collects every visible node with its role,
+name and distance from the viewport; hidden nodes (`display:none`, `aria-hidden`)
+are dropped, wrapper elements without a role add no line, and the text runs of a
+paragraph become one `text` line. A page that fits the budget is shown whole. A
+larger one keeps everything on or within one screen of the viewport, and away from
+it first only controls, headings and landmarks, then a map of headings and landmarks
+(at most 6,000 characters), with one `… N more item(s) not shown below the viewport`
+line per stretch left out. A 5,000-element page went from 30,441 bytes cut off after
+the first 117 items to 9,099 bytes covering the whole page.
+
+## Side panel and settings
+
+The toolbar icon opens Chrome's side panel (`side_panel.default_path`,
+`sidePanel.setPanelBehavior({ openPanelOnActionClick: true })`); the same page opens as
+a tab from chrome://extensions › Details › Extension options (`options.html`, which
+starts on the settings). No build step and no dependencies: `panel.js` renders plain
+DOM, and views are picked by the URL hash.
+
+- **Main view** (`#/`): bridge and daemon state, the session using the browser (its
+  emoji and title from the daemon), the tabs in the "D1V" group (click to switch),
+  sites the agent is asking for (Allow / Deny), a live list of recent tool calls with
+  their origin and time, and Stop / Resume agent control.
+- **Settings** (`#/settings`, the gear): Language, and sub-pages **Sites** (allowed
+  sites with Revoke, sites denied this session), **Behaviour** (screenshot format and
+  quality, whether tabs opened by a shared tab join the group, activity length),
+  **Connection** (bridge registration per browser, the install command to copy, the
+  daemon socket, extension id and versions) and **About and privacy** (the threat model
+  in plain words).
+- The panel talks to the service worker over a port; when the worker is suspended
+  the port closes, the panel reconnects (which wakes the worker) and asks for the
+  state again. The worker keeps pending and denied sites, the activity list and the
+  session in `chrome.storage.session`, so a restarted worker and a freshly opened
+  panel show the same state at once.
+- System light/dark scheme, keyboard reachable (real buttons and links, visible
+  focus), no remote resources.
+
+**Languages.** English, 简体中文, 繁體中文, 日本語, 한국어, Español, Français, Deutsch,
+Português (Brasil), Русский. "System default" follows `chrome.i18n.getUILanguage()`
+and `navigator.languages` (zh-HK → 繁體中文, pt-PT → Português (Brasil)), else English.
+`chrome.i18n.getMessage` cannot switch language at runtime, so `i18n.js` loads
+`_locales/<lang>/messages.json` itself and formats `{named}` placeholders; plural
+messages have one key per `Intl.PluralRules` category (`attachedCount_one`,
+`_few`, `_many`, `_other`); times and numbers go through `Intl`; `lang` and `dir` are
+set on the document. The choice is stored in `chrome.storage.local` and applies at
+once to every open page. The manifest keeps `default_locale` and `__MSG_extName__`,
+so chrome://extensions shows a localised name. Page titles, session titles and tool
+output are shown as they are, never translated.
+`node tests/browser/check-locales.mjs` fails on a missing or extra key, a wrong set of
+plural forms, mismatched placeholders, a key the pages use but English lacks, or an
+unused key.
 
 ## Threat model
 
 What is at stake is the user's signed-in browser: mail, banking, admin consoles.
 
 - **Scope: tabs.** The agent only sees and touches tabs in a tab group titled "D1V":
-  tabs it opened, or tabs the user dragged into the group (or shared from the popup).
+  tabs it opened, tabs the user dragged into the group (or shared from the side
+  panel), and, unless turned off in Settings › Behaviour, tabs a shared page opens.
   Every tool refuses other tabs, and `chrome_tabs_list` lists only shared ones.
 - **Scope: sites.** The extension has no host access at install time
   (`optional_host_permissions`, nothing in `host_permissions`). Every page tool checks
-  that the user allowed the tab's site in the popup (`chrome.permissions.request`,
-  which needs a click). When the agent hits an unallowed site the call fails with
-  "ask the user", and the popup shows the site with an Allow button.
+  that the user allowed the tab's site (`chrome.permissions.request`, which needs a
+  click). When the agent hits an unallowed site the call fails with "ask the user",
+  the badge shows `!`, and the side panel lists the site with Allow and Deny. Deny is
+  remembered until the browser restarts (Settings › Sites; Forget undoes it) and the
+  agent is told not to ask again.
   *Trade-off:* asking per site costs the user a click for each new site, and the
   `debugger` permission could technically reach any page anyway. We still chose
   runtime grants because the allow list is then enforced by Chrome for
@@ -90,10 +147,10 @@ What is at stake is the user's signed-in browser: mail, banking, admin consoles.
   password `autocomplete`); typing is also refused when focus is inside a frame, where
   the extension cannot check.
 - **Approval.** Tools that act (open, close, activate, navigate, click, type, press,
-  evaluate) are registered with `read_only: false`, so read-only subagents never get
-  them and the daemon's approval flow can gate them. See the gap below: today the
-  daemon does not gate provider tools yet.
-- **Stop.** "Stop agent control" in the popup detaches the debugger from every tab,
+  evaluate, batch) are registered with `read_only: false`: the daemon asks the user
+  first under the `ask` preset, refuses them in `read_only` sessions and runs them
+  under `full_access` (verified in a real browser by `tests/browser/run.mjs`).
+- **Stop.** "Stop agent control" in the side panel detaches the debugger from every tab,
   aborts calls in flight, refuses new ones, and re-registers the provider with an
   empty tool list so the model stops seeing the tools. Resume restores them.
 - **Page content is data.** Every result read from a page is wrapped as
@@ -103,53 +160,186 @@ What is at stake is the user's signed-in browser: mail, banking, admin consoles.
 - **Who may start the host.** Chrome passes the caller's origin as argv[1]; the bridge
   exits unless it is the D1V extension (or an id added at install time). The daemon
   socket is 0600 and checks the peer uid.
-- **Popup messages** are accepted only from the extension's own pages, never from a tab.
+- **Panel messages** are accepted only from the extension's own pages (side panel,
+  settings tab), checked by sender id and URL, never from a script in a web page.
 - **Not covered:** a malicious extension with `debugger` permission, a compromised
   local user account, or an approved action whose effect the user did not foresee.
 
-## Daemon gaps (other branches own the daemon)
+## Daemon notes (other branches own the daemon)
 
-1. **Provider tools skip approval.** `d1v-agent` runs `Action::External` calls
-   straight through `services.external.call` without the permission gate, whatever
-   `read_only` says. The test `an_acting_tool_asks_for_approval_first` is `#[ignore]`d
-   until this lands. Change: in `d1v-agent/src/agent.rs` `call_tool`, for
-   `Action::External` whose descriptor has `read_only == false`, build an
-   `Approval { tool, summary: "<tool> on <arguments>", subject: arguments JSON, .. }` and
-   call `services.approver.request(..)` first (as `d1v_tools::gate::authorize` does),
-   returning `gate::refusal` unless it allows. A grant pattern per tool and origin
-   (`chrome_click:https://example.com`) would make "always allow" useful.
+1. ~~Provider tools skip approval.~~ Fixed in the daemon: acting tools ask under
+   `ask`, are refused in `read_only`, run under `full_access` (browser harness checks
+   all three).
 2. **Reply vs close race.** `hub::Conn::request` selects on the reply and on
    `closed` without `biased;`, so a reply followed at once by a disconnect can turn
    into "the client did not answer". The bridge waits 300 ms after its last reply
    before closing. Change: add `biased;` with the `rx` branch first.
-3. **Images are dropped.** `ProviderResult.image` reaches the agent but the model only
-   gets "[An image was returned; images are not shown to the model yet.]".
-   Change: pass the PNG to the model as an image part (and store it in `blobs/`).
+3. **Images are dropped, and their type is implicit.** `ProviderResult.image` reaches
+   the agent but the model only gets "[An image was returned; …]". Screenshots are now
+   JPEG by default; the bridge adds `"image_mime": "image/jpeg"` next to `image` in its
+   `provider.call` reply (ignored by today's daemon). Change: add
+   `image_mime: Option<String>` to `ProviderResult` (doc: "Base64 PNG" is no longer
+   true) and pass the picture to the model as an image part with that type.
 4. **One fixed provider timeout (120 s).** The bridge uses 100 s per call (`wait_for`
    is shorter). Change: optional `timeout_ms` on `ToolDescriptor` or on
    `ProvidersRegisterParams`.
 5. **No explicit unregister.** Disconnect drops the provider, and re-registering with
    an empty list hides the tools, which is enough. A `providers.unregister` and a
    `providers.list` (for the app's status page and tests) would be cleaner.
+6. **Per-step overhead grows with the session.** Measured by the harness with a model
+   that answers instantly: five tool calls as separate steps took a median 48–62 ms in
+   a fresh session but about 500 ms in a session that already held a few hundred steps
+   (the time between a `tool_result` and the next model request grows), while the
+   tool calls themselves stayed at 1–3 ms. Worth profiling in `d1v-agent` (history
+   rebuild or event persistence per step).
+
+## Browser harness (real Chrome, opt-in)
+
+`tests/browser/` drives the real path — scripted model → `d1vd` → `d1v daemon
+chrome-bridge` (native messaging) → extension → page — in Chrome for Testing. It is
+plain Node (≥ 22, built-in `WebSocket`), no npm packages; it is not part of
+`cargo test`.
+
+```sh
+cargo build -p d1v-cli -p d1v-daemon               # target/debug/d1v and d1vd
+npx playwright install chromium                    # once, if Chrome for Testing is missing
+node d1v-chrome/tests/browser/run.mjs              # functional checks, headless (~15 s)
+D1V_HARNESS_MODE=headed node d1v-chrome/tests/browser/run.mjs   # a real window, off-screen
+node d1v-chrome/tests/browser/run.mjs --only panel # tests whose name contains "panel"
+node d1v-chrome/tests/browser/bench.mjs after      # latency and size table (~2 min)
+node d1v-chrome/tests/browser/check-locales.mjs    # translations only, no browser
+```
+
+Environment: `D1V_CHROME_BINARY` (default: newest `~/Library/Caches/ms-playwright/
+chromium-*`), `D1V_HARNESS_DIR` (scratch directory, default `$TMPDIR/d1v-chrome-harness`),
+`D1V_HARNESS_EXTENSION` (load another copy of the extension, e.g. an older one to
+compare in `bench.mjs`).
+
+How it is set up (`lib.mjs`):
+
+- Chrome for Testing runs with a fresh `--user-data-dir`, `--load-extension` (a copy
+  of `extension/`; the `key` and so the id are unchanged), `--remote-debugging-port=0`
+  for the harness's own checks, `--force-device-scale-factor=2`, and
+  `--host-resolver-rules` that leave only 127.0.0.1 and localhost resolvable: nothing
+  leaves the machine. It never touches another browser or profile.
+- The host manifest goes to `<user-data-dir>/NativeMessagingHosts/ai.d1v.chrome_bridge.json`:
+  with a custom user data dir, Chrome looks for per-user hosts there (not in
+  `~/Library/Application Support/Google/Chrome/…`). It points at a launcher that runs
+  `target/debug/d1v daemon chrome-bridge` with `D1V_LOCAL_HOME` (and `HOME`) set to the
+  run's temp directory.
+- `d1vd` runs with that `D1V_LOCAL_HOME` and a `providers.json` pointing at a local
+  OpenAI-compatible server that answers each model request with the tool call the
+  test asks for. Timings come from the daemon's own `tool_call` / `tool_result` events
+  and from a `d1v_chrome::timing` line the bridge logs per call (bridge time and the
+  `elapsed_ms` the extension reports).
+- The fixture site is served from 127.0.0.1 (allowed) and localhost (not allowed).
+
+What it checks (`run.mjs`, 27 tests, headless and headed): every tool (tab_open into a
+cyan "D1V" group, tabs_list, navigate url/back/forward/reload, read_page incl. stable
+refs and interactive_only, get_text, find by text/label/placeholder, click by ref and
+x,y, type with submit, refusal on `type=password` and `autocomplete=current-password`
+fields and on a page-moved focus, press_key incl. shift chords, scroll, wait_for
+selector/text/load/timeout, screenshot JPEG/PNG/WebP at CSS size, console incl.
+uncaught errors and level filter, network incl. 404 and filters, evaluate incl.
+exceptions, tab_activate, tab_close, batch); refusal of tabs outside the group, of
+`chrome://`, `javascript:`, `file:` and the Web Store; the site flow up to Chrome's
+prompt (refusal, pending site in the panel, badge `!`, Deny remembered, Forget, Allow
+calling `chrome.permissions.request` with the site pattern); "Stop agent control"
+(debugger detached, call refused, tools gone from the next model request, Resume);
+approvals under `ask` (allow once runs, reject does not act), `read_only` refusal;
+a forced service-worker stop (CDP `ServiceWorker.stopWorker`) followed by a call and
+a re-synced panel; Chrome quitting during a 30 s `wait_for` (the call reports it, the
+daemon is fine, a relaunch reconnects); the panel's views, settings, language switch
+(Chinese and Russian, remembered, options page); the real side panel opening from a
+click.
+
+What only a human can check:
+
+- **Allow in Chrome's prompt.** `chrome.permissions.request` shows a browser dialog
+  that CDP cannot reach. The harness loads its copy of the extension with
+  `host_permissions: ["http://127.0.0.1/*"]` to start from the state that clicking
+  Allow leaves, and checks everything up to the prompt for localhost. By hand: side
+  panel → "The agent is asking for" → Allow → Chrome's "Allow" button; the next call
+  works and the site appears under Settings › Sites.
+- **Toolbar click.** The harness checks `openPanelOnActionClick` and opens the real
+  side panel with `chrome.sidePanel.open` from a click in an extension page; clicking
+  the toolbar icon itself needs a person.
+- **Branded Chrome and the default profile.** Chrome 137+ ignores `--load-extension`
+  in branded builds, so the harness needs Chrome for Testing; installing the host with
+  `d1v daemon chrome install` into the real per-user directories, loading unpacked in
+  the user's own Chrome, Web Store installs, and Edge/Brave/Arc are manual (checklist).
+- **A worker that idles out by itself.** Chrome keeps the worker alive while the
+  native port is open; the harness forces a stop instead of waiting.
+
+## Performance
+
+Measured with `bench.mjs` (30 calls each, median / p95 in ms; "daemon" from
+`tool_call` to `tool_result` as stamped by d1vd, 1 ms steps; "extension" is the time
+inside the extension). Chrome for Testing 145 headless, device scale factor 2,
+viewport 1280×657, Apple Silicon with 10 cores under heavy unrelated load (load
+average 21–31 during both runs, so treat small differences as noise). "Before" is the
+extension as it was before this work, with only the timing report added.
+
+| Call | daemon before | daemon after | extension before | extension after |
+|---|---|---|---|---|
+| read_page, small page | 4 / 9 | 3 / 5 | 2.5 / 7.1 | 1.6 / 3.1 |
+| read_page, 5,000 elements | 15 / 43 | 21 / 26 | 6.9 / 18.8 | 17.6 / 23.1 |
+| find, small page | 4 / 5 | 2 / 3 | 2.0 / 2.7 | 1.3 / 1.9 |
+| click (ref) | 10 / 17 | 3 / 4 | 8.0 / 14.3 | 1.7 / 2.5 |
+| type 200 characters | 7 / 30 | 3 / 6 | 4.3 / 27.1 | 2.1 / 4.0 |
+| evaluate | 5 / 8 | 2 / 4 | 2.3 / 6.8 | 1.0 / 1.8 |
+| screenshot, viewport | 89 / 137 | 44 / 58 | 83.9 / 131.1 | 42.0 / 56.4 |
+| screenshot, 5,000-element page | 78 / 86 | 45 / 60 | 70.7 / 79.2 | 41.7 / 56.3 |
+| read_page after a worker restart | 5 / 37 | 5 / 11 | 3.5 / 32.6 | 2.8 / 8.7 |
+| read_page, warm | 4 / 8 | 3 / 4 | 2.0 / 6.3 | 1.7 / 2.6 |
+
+| Size | before | after |
+|---|---|---|
+| read_page, 5,000 elements | 30,441 B (~7,600 tokens), first 117 items only | 9,099 B (~2,300 tokens), whole page mapped |
+| screenshot, small page | 48.7 KB PNG at device pixels | 20.2 KB JPEG, 1280×657 |
+| screenshot, large page | 93.8 KB PNG at device pixels | 32.6 KB JPEG, 1280×657 |
+
+`chrome_batch`: the same five actions (find, type, Enter, wait for the result, get
+text) took a median 61.8 ms (p95 138) as five model steps and 16.5 ms (p95 38) as one
+batch, with an instant scripted model; with a real model each saved step also saves a
+model round trip and the re-sent context.
+
+What changed, and why:
+
+- Screenshots at CSS-pixel size as JPEG (q80) instead of device-pixel PNG: half the
+  time and a third of the bytes; the model gets coordinates that work for
+  `chrome_click` as they are. Images never come near the native-messaging limit
+  (extension → host allows 64 MiB per message; only host → extension is 1 MiB), so
+  no chunking is involved.
+- Click sends the three mouse events in one go (CDP keeps their order) instead of
+  waiting for each: 8.0 → 1.7 ms.
+- The outline: whole-page pass with viewport-first elision (above). Slower on the
+  5,000-element page (it now looks at every node instead of stopping at the cap),
+  but 70% smaller and covering the whole page.
+- Not changed, because the numbers do not justify it: the debugger already stays
+  attached between calls (and across worker restarts); injecting the page function
+  per call costs well under a millisecond (`find` 1.3 ms in total); console and
+  network buffers were already bounded.
 
 ## Manual test checklist (needs a real Chrome)
 
-The extension could not be loaded into a real browser where this was built; the Rust
-side is tested end to end against a real daemon with a fake extension, and the page
-script was exercised in a Chromium page. Check by hand:
+Most of this is automated by the browser harness above; what remains needs a person,
+the user's own Chrome or other browsers:
 
-1. `d1v daemon chrome install`, load unpacked, open the popup: "Bridge connected",
-   daemon "not running"; start `d1v daemon run`: "daemon connected".
+1. `d1v daemon chrome install`, load unpacked, click the toolbar icon: the side panel
+   opens with "Bridge connected", daemon "not running"; start `d1v daemon run`:
+   "daemon connected". Settings › Connection lists the browser as registered.
 2. Remove the manifest (`d1v daemon chrome uninstall`) and press Retry: "Bridge not
    installed" with the install hint; reinstall, Retry: connected.
 3. In a session, ask the agent to open `https://example.com`: approval (once the
    daemon gap is fixed), a new tab in a cyan "D1V" group.
-4. Ask it to read the page: fails with "not allowed"; popup badge shows `!` and the
-   site under "The agent is asking for"; Allow; retry works and the output is wrapped.
+4. Ask it to read the page: fails with "not allowed"; the badge shows `!` and the
+   side panel lists the site under "The agent is asking for"; Allow, then Allow in
+   Chrome's prompt; retry works and the output is wrapped.
 5. Click, type into a search field, press Enter; type into a password field is refused.
 6. Screenshot returns an image; console and network show entries after a reload.
-7. A tab outside the group: tools refuse it; drag it into the group (or "Share with
-   agent" in the popup): now listed and usable.
+7. A tab outside the group: tools refuse it; drag it into the group (or "Share this
+   tab with the agent" in the side panel): now listed and usable.
 8. `chrome://settings` and the Web Store in a shared tab: refused.
 9. "Stop agent control": debugger banner disappears, the next call is refused and the
    tools vanish from the next model request; Resume brings them back.

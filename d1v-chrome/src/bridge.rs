@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use d1v_core::CancellationToken;
@@ -32,7 +32,7 @@ use tracing::instrument::WithSubscriber;
 
 use crate::{
     framing::{MAX_FROM_CHROME, MAX_TO_CHROME, MessageReader, MessageWriter},
-    protocol::{DaemonState, FromExtension, ToExtension, wrap_output},
+    protocol::{BrowserState, DaemonState, FromExtension, ToExtension, wrap_output},
     tools,
 };
 
@@ -50,6 +50,8 @@ pub struct BridgeConfig {
     pub max_in_flight: usize,
     /// Capacity of the queues towards Chrome and towards the daemon.
     pub queue: usize,
+    /// Registration per browser, shown on the extension's Connection page.
+    pub browsers: Vec<BrowserState>,
 }
 
 impl BridgeConfig {
@@ -62,6 +64,7 @@ impl BridgeConfig {
             reconnect_max: Duration::from_secs(10),
             max_in_flight: 16,
             queue: 256,
+            browsers: Vec::new(),
         }
     }
 }
@@ -70,7 +73,9 @@ struct ExtReply {
     ok: bool,
     output: String,
     image: Option<String>,
+    image_mime: Option<String>,
     origin: Option<String>,
+    elapsed_ms: Option<f64>,
 }
 
 struct Shared {
@@ -127,6 +132,8 @@ where
         .send(ToExtension::Welcome {
             version: shared.config.client_version.clone(),
             tools: tools::descriptors().into_iter().map(|t| t.name).collect(),
+            socket: Some(shared.config.socket.display().to_string()),
+            browsers: shared.config.browsers.clone(),
         })
         .await;
 
@@ -192,14 +199,18 @@ async fn ext_reader<R: AsyncRead + Unpin>(reader: R, shared: Arc<Shared>) {
                 ok,
                 output,
                 image,
+                image_mime,
                 origin,
+                elapsed_ms,
             }) => {
                 if let Some(tx) = shared.pending.lock().unwrap().remove(&id) {
                     let _ = tx.send(ExtReply {
                         ok,
                         output,
                         image,
+                        image_mime,
                         origin,
+                        elapsed_ms,
                     });
                 }
             }
@@ -502,14 +513,21 @@ fn on_line(line: &str, conn: &Arc<DaemonConn>, shared: &Arc<Shared>, calls: &mut
             calls.spawn(
                 async move {
                     let id = request.id;
-                    let reply = match serde_json::from_value::<ProviderCall>(request.params) {
+                    let (reply, mime) = match serde_json::from_value::<ProviderCall>(request.params)
+                    {
                         Ok(call) => match call_extension(&conn, &shared, call).await {
                             Some(reply) => reply,
                             None => return,
                         },
-                        Err(error) => failure(format!("invalid provider.call: {error}")),
+                        Err(error) => (failure(format!("invalid provider.call: {error}")), None),
                     };
-                    conn.respond(id, Ok(json!(reply)));
+                    let mut value = json!(reply);
+                    // Not in ProviderResult yet (the daemon reads `image` as PNG); an
+                    // extra field the daemon ignores until it learns about it.
+                    if let (Some(mime), true) = (mime, reply.image.is_some()) {
+                        value["image_mime"] = json!(mime);
+                    }
+                    conn.respond(id, Ok(value));
                 }
                 .with_current_subscriber(),
             );
@@ -546,6 +564,7 @@ fn announce_session(conn: &Arc<DaemonConn>, shared: &Arc<Shared>, session_id: &s
     let _ = shared.to_ext.try_send(ToExtension::Session {
         session_id: session_id.to_string(),
         title: None,
+        emoji: None,
     });
     let (conn, shared, session_id) = (conn.clone(), shared.clone(), session_id.to_string());
     tokio::spawn(
@@ -557,32 +576,39 @@ fn announce_session(conn: &Arc<DaemonConn>, shared: &Arc<Shared>, session_id: &s
             else {
                 return;
             };
-            let title = reply["session"]["title"].as_str().map(str::to_string);
-            if title.is_some() {
-                let _ = shared
-                    .to_ext
-                    .try_send(ToExtension::Session { session_id, title });
+            let field = |name: &str| reply["session"][name].as_str().map(str::to_string);
+            let (title, emoji) = (field("title"), field("emoji"));
+            if title.is_some() || emoji.is_some() {
+                let _ = shared.to_ext.try_send(ToExtension::Session {
+                    session_id,
+                    title,
+                    emoji,
+                });
             }
         }
         .with_current_subscriber(),
     );
 }
 
-/// Forwards one call to the extension. `None` when the daemon connection dropped and
-/// there is nobody left to answer.
+/// Forwards one call to the extension: its result and the image's MIME type. `None`
+/// when the daemon connection dropped and there is nobody left to answer.
 async fn call_extension(
     conn: &Arc<DaemonConn>,
     shared: &Arc<Shared>,
     call: ProviderCall,
-) -> Option<ProviderResult> {
+) -> Option<(ProviderResult, Option<String>)> {
+    let started = Instant::now();
     if !tools::is_known(&call.tool) {
-        return Some(failure(format!("unknown tool {}", call.tool)));
+        return Some((failure(format!("unknown tool {}", call.tool)), None));
     }
     if !shared.control.load(Ordering::SeqCst) {
-        return Some(failure(
-            "The user stopped agent control in Chrome. Do not retry; ask the user to press \
-             Resume in the D1V extension if they want you to continue."
-                .to_string(),
+        return Some((
+            failure(
+                "The user stopped agent control in Chrome. Do not retry; ask the user to \
+                 press Resume in the D1V extension if they want you to continue."
+                    .to_string(),
+            ),
+            None,
         ));
     }
     announce_session(conn, shared, &call.session_id);
@@ -631,19 +657,33 @@ async fn call_extension(
         }
     };
     shared.pending.lock().unwrap().remove(&id);
-    Some(match outcome? {
+    let outcome = outcome?;
+    // One line per call, for latency measurements (tests/browser/bench.mjs).
+    tracing::info!(
+        target: "d1v_chrome::timing",
+        tool = %call.tool,
+        ok = outcome.as_ref().is_ok_and(|reply| reply.ok),
+        bridge_ms = started.elapsed().as_secs_f64() * 1000.0,
+        extension_ms = outcome.as_ref().ok().and_then(|reply| reply.elapsed_ms).unwrap_or(-1.0),
+        image_bytes = outcome.as_ref().ok().and_then(|reply| reply.image.as_ref()).map_or(0, String::len),
+        "call finished"
+    );
+    Some(match outcome {
         Ok(reply) => {
             let output = if reply.ok || reply.origin.is_some() {
                 wrap_output(&call.tool, reply.origin.as_deref(), &reply.output)
             } else {
                 reply.output
             };
-            ProviderResult {
-                ok: reply.ok,
-                output,
-                image: reply.image,
-            }
+            (
+                ProviderResult {
+                    ok: reply.ok,
+                    output,
+                    image: reply.image,
+                },
+                reply.image_mime,
+            )
         }
-        Err(message) => failure(message),
+        Err(message) => (failure(message), None),
     })
 }

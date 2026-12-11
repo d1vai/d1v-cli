@@ -168,52 +168,148 @@ export function d1vPage(op, args) {
     return line;
   }
 
-  function snapshot({ max_chars = 30000, interactive_only = false }) {
-    const limit = Math.max(1000, Math.min(100000, Number(max_chars) || 30000));
-    const lines = [];
-    let size = 0;
-    let truncated = false;
-    const push = (depth, text) => {
-      if (truncated) return;
-      const line = '  '.repeat(Math.min(depth, 24)) + text;
-      size += line.length + 1;
-      if (size > limit) {
-        truncated = true;
+  // The outline: one pass over the DOM collects entries (depth, line, importance,
+  // distance from the viewport); rendering then fits them into the budget. A page
+  // that fits is shown whole. A page that does not keeps what is on or near the
+  // screen in full and, further away, first only controls and headings, then only
+  // headings and landmarks; the rest becomes "… N items above/below" lines, so the
+  // model still sees the page's structure and can scroll or use chrome_find.
+  const FAR_MAP = 6000;
+  const LANDMARK = new Set(['banner', 'navigation', 'main', 'contentinfo', 'complementary', 'form', 'dialog', 'region', 'search']);
+  const INLINE_TAGS = new Set(['B', 'I', 'EM', 'STRONG', 'SPAN', 'SMALL', 'CODE', 'MARK', 'ABBR', 'SUB', 'SUP', 'U', 'S', 'TIME', 'Q', 'CITE', 'KBD', 'LABEL', 'BR', 'WBR']);
+
+  function snapshot({ max_chars = 20000, interactive_only = false }) {
+    const limit = Math.max(1000, Math.min(100000, Number(max_chars) || 20000));
+    const vh = innerHeight;
+    const entries = [];
+    let pendingText = null;
+    const flushText = () => {
+      if (pendingText) {
+        entries.push(pendingText);
+        pendingText = null;
+      }
+    };
+    // Rank 0: on screen or within one screen of it. 1: further away.
+    const rank = (rect) => (rect.bottom >= -vh && rect.top <= 2 * vh ? 0 : 1);
+    const where = (rect) => (rect.bottom < -vh ? -1 : rect.top > 2 * vh ? 1 : 0);
+    const addText = (depth, value, rect) => {
+      if (pendingText && pendingText.depth === depth) {
+        pendingText.text += (/^[.,;:!?)]/.test(value) ? '' : ' ') + value;
         return;
       }
-      lines.push(line);
+      flushText();
+      pendingText = { depth, text: value, kind: 'text', near: rank(rect), side: where(rect) };
     };
-    const walk = (node, depth) => {
+    const walk = (node, depth, parentRect) => {
       for (const child of node.childNodes) {
-        if (truncated) return;
         if (child.nodeType === Node.TEXT_NODE) {
           if (interactive_only) continue;
-          const text = clean(child.textContent);
-          if (text) push(depth, `- text "${quote(cut(text, 300))}"`);
+          const value = clean(child.textContent);
+          // Lone punctuation between elements ("." after a link) says nothing.
+          if (value && !/^[\p{P}\p{S}]{1,3}$/u.test(value)) addText(depth, value, parentRect);
           continue;
         }
         if (child.nodeType !== Node.ELEMENT_NODE || SKIP.has(child.tagName)) continue;
         if (!visible(child)) continue;
         const r = role(child);
         const show = r && (!interactive_only || INTERACTIVE.has(r));
-        if (show) push(depth, describe(child, r));
+        const rect = child.getBoundingClientRect();
+        if (show) {
+          flushText();
+          entries.push({
+            depth,
+            line: describe(child, r),
+            kind: INTERACTIVE.has(r) ? 'control' : r === 'heading' ? 'heading' : LANDMARK.has(r) ? 'landmark' : 'other',
+            near: rank(rect),
+            side: where(rect),
+          });
+        } else if (!INLINE_TAGS.has(child.tagName)) {
+          // A block boundary ends the running text line.
+          flushText();
+        }
         const next = depth + (show ? 1 : 0);
-        if (child.shadowRoot) walk(child.shadowRoot, next);
-        if (!(r && LEAF.has(r))) walk(child, next);
+        if (child.shadowRoot) walk(child.shadowRoot, next, rect);
+        if (!(r && LEAF.has(r))) walk(child, next, rect);
+        if (show) flushText();
       }
     };
-    const scrollMax = Math.max(0, document.documentElement.scrollHeight - innerHeight);
-    lines.push(
+    const root = document.body || document.documentElement;
+    walk(root, 0, root.getBoundingClientRect());
+    flushText();
+
+    const lineOf = (entry) => '  '.repeat(Math.min(entry.depth, 24)) +
+      (entry.kind === 'text' ? `- text "${quote(cut(entry.text, 300))}"` : entry.line);
+    for (const entry of entries) entry.out = lineOf(entry);
+    const total = entries.reduce((sum, entry) => sum + entry.out.length + 1, 0);
+
+    // Levels of detail away from the viewport: everything; controls, headings and
+    // landmarks; then headings and landmarks for as long as the budget lasts.
+    const nearSize = entries.reduce((sum, entry) => sum + (entry.near === 0 ? entry.out.length + 1 : 0), 0);
+    // Far away, a compact map is enough: at most FAR_MAP characters of headings.
+    const farBudget = Math.min(FAR_MAP, limit - nearSize - 400);
+    const keepFar = [
+      () => true,
+      (entry) => entry.kind !== 'text' && entry.kind !== 'other',
+      (entry) => entry.kind === 'heading' || entry.kind === 'landmark',
+    ];
+    let lines = [];
+    let level = 0;
+    for (; level < keepFar.length; level += 1) {
+      const last = level === keepFar.length - 1;
+      lines = [];
+      let size = 0;
+      let farUsed = 0;
+      let skipped = 0;
+      let skippedSide = 0;
+      const flushSkipped = () => {
+        if (skipped) {
+          const line = `- … ${skipped} more item(s) not shown ${skippedSide < 0 ? 'above' : 'below'} the viewport`;
+          lines.push(line);
+          size += line.length + 1;
+          farUsed += line.length + 1;
+        }
+        skipped = 0;
+      };
+      for (const entry of entries) {
+        const far = entry.near !== 0;
+        if (!far || (keepFar[level](entry) && (!last || farUsed + entry.out.length + 1 <= farBudget))) {
+          // One summary line per stretch away from the viewport, not one per gap.
+          if (!far || skippedSide !== entry.side) flushSkipped();
+          lines.push(entry.out);
+          size += entry.out.length + 1;
+          if (far) farUsed += entry.out.length + 1;
+        } else {
+          if (skipped && skippedSide !== entry.side) flushSkipped();
+          skipped += 1;
+          skippedSide = entry.side;
+        }
+      }
+      flushSkipped();
+      if (size <= limit) break;
+    }
+    let truncated = false;
+    let size = 0;
+    const shown = [];
+    for (const line of lines) {
+      size += line.length + 1;
+      if (size > limit) {
+        truncated = true;
+        break;
+      }
+      shown.push(line);
+    }
+    const scrollMax = Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight));
+    const head = [
       `Page: ${document.title}`,
       `URL: ${location.href}`,
-      `Scroll: ${Math.round(scrollY)} of ${scrollMax} px; viewport ${innerWidth}x${innerHeight}`,
-      '',
-    );
-    walk(document.body || document.documentElement, 0);
-    if (truncated) {
-      lines.push(`[truncated at ${limit} characters: use chrome_find, interactive_only, or scroll]`);
+      `Scroll: ${Math.min(Math.round(scrollY), scrollMax)} of ${scrollMax} px; viewport ${innerWidth}x${innerHeight}`,
+    ];
+    if (level > 0) {
+      head.push(`[The full outline is ${total} characters: away from the viewport it is ${level === 1 ? 'reduced to controls, headings and landmarks' : 'reduced to headings and landmarks, as far as the budget allows'}. Scroll, use chrome_find, or pass a larger max_chars.]`);
     }
-    return { output: lines.join('\n') };
+    head.push('');
+    if (truncated) shown.push(`[truncated at ${limit} characters: use chrome_find, interactive_only, or scroll]`);
+    return { output: head.concat(shown).join('\n') };
   }
 
   function text({ max_chars = 50000 }) {
@@ -236,7 +332,8 @@ export function d1vPage(op, args) {
       if (SKIP.has(el.tagName)) continue;
       const r = role(el);
       const own = name(el, r || null);
-      const hay = own ||
+      const hint = clean(el.getAttribute('placeholder') || el.getAttribute('aria-placeholder') || '');
+      const hay = (own && hint && !own.includes(hint) ? `${own} (${hint})` : own || hint) ||
         clean([...el.childNodes].filter((n) => n.nodeType === Node.TEXT_NODE).map((n) => n.textContent).join(' '));
       if (!hay || !hay.toLowerCase().includes(needle)) continue;
       if (hits.some((hit) => hit.el.contains(el))) continue;
@@ -270,10 +367,14 @@ export function d1vPage(op, args) {
 
   function activeInfo() {
     const el = deepActive();
+    const textual = el instanceof HTMLInputElement &&
+      !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'image', 'range', 'color', 'hidden'].includes(el.type);
     return {
       tag: el ? el.tagName.toLowerCase() : null,
       password: !!el && isPassword(el),
       frame: !!el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME'),
+      editable: !!el && !el.disabled && !el.readOnly &&
+        (textual || el instanceof HTMLTextAreaElement || el.isContentEditable),
     };
   }
 
@@ -328,8 +429,8 @@ export function d1vPage(op, args) {
         el = el.parentElement;
       }
     }
-    const max = Math.max(0, document.documentElement.scrollHeight - innerHeight);
-    return { output: `Scrolled${moved ? '' : ' (nothing moved)'}; window at ${Math.round(scrollY)} of ${max} px.` };
+    const max = Math.max(0, Math.round(document.documentElement.scrollHeight - innerHeight));
+    return { output: `Scrolled${moved ? '' : ' (nothing moved)'}; window at ${Math.min(Math.round(scrollY), max)} of ${max} px.` };
   }
 
   function wait({ selector, text: needle }) {

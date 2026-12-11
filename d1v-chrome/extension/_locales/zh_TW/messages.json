@@ -1,0 +1,354 @@
+{
+  "extName": {
+    "message": "D1V 瀏覽器橋接",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "讓本機的 D1V 代理程式在你的 Chrome 中，使用你分享給它的分頁。",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "開啟 D1V 側邊面板",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "D1V 瀏覽器橋接",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "正在連線至擴充功能…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "返回",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "設定",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "連線",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "橋接程式、常駐程式、版本",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "橋接程式",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "橋接程式已連線",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "橋接程式已中斷連線",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "尚未安裝橋接程式",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "請在終端機中安裝，然後按「重試」：",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "重試",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "D1V 常駐程式",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "D1V 常駐程式已連線",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "正在連線至 D1V 常駐程式…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "D1V 常駐程式未執行",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "D1V 常駐程式：狀態不明",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "請啟動 D1V 應用程式，或在終端機中執行「d1v daemon run」。",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "工作階段",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "尚無工作階段使用過瀏覽器。",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "執行中…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "代理程式要求存取",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "允許網站後，代理程式就能讀取該網站並在上面操作。你隨時可以在「設定 › 網站」中撤銷。",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "允許",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "拒絕",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "D1V 群組中的分頁",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "尚未分享任何分頁。代理程式開啟的分頁，以及你拖進「D1V」群組的分頁，都會顯示在這裡。",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "目前",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "與代理程式分享這個分頁",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "活動",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "尚無瀏覽器操作。",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "失敗",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "代理程式控制",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "停止代理程式控制",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "恢復代理程式控制",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "代理程式只會在「D1V」分頁群組中、你允許的網站上運作。",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_other": {
+    "message": "正在偵錯 {count} 個分頁。",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "代理程式控制已停止：所有瀏覽器呼叫都會遭拒，代理程式也看不到相關工具。",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "語言",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "顯示語言",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "系統預設",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "網站",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "代理程式可運作的網站",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "已允許的網站",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "代理程式只能讀取這些網站並在上面操作，且僅限 D1V 群組中的分頁。",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "目前沒有。代理程式需要某個網站時會先詢問你。",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "撤銷",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "本次已拒絕",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "清除",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "行為",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "螢幕截圖、分頁、活動",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "螢幕截圖",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "格式",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "品質",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "JPEG 和 WebP 比 PNG 小得多，模型判讀效果卻一樣好。較大的螢幕截圖會等比例縮小，長邊最多 1568 像素。",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "分頁",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "將從分享分頁開啟的分頁加入 D1V 群組",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "分享的網頁開啟新分頁（連結或彈出式視窗）時，代理程式可以跟著過去。",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "活動清單保留的操作數",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "橋接程式是 Chrome 為這個擴充功能啟動的小程式。請在終端機中將它註冊到你的瀏覽器：",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "複製",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "已複製",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "瀏覽器",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "狀態",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "已註冊",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "未註冊",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "需要重新安裝",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "橋接程式連線後就會顯示。",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "通訊端：",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "擴充功能",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "擴充功能 ID",
+    "description": "Label."
+  },
+  "version": {
+    "message": "版本",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "橋接程式版本",
+    "description": "Label."
+  },
+  "about": {
+    "message": "關於與隱私權",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "代理程式能做與不能做的事",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "隱私權",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "這個擴充功能讓在你自己電腦上執行的代理程式使用你的 Chrome，而你在其中登入了郵件、網路銀行和工作工具。因此它的權限刻意設得很窄：",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "僅限「D1V」分頁群組中的分頁：也就是代理程式開啟的，或你放進去的分頁。它看不到你的其他分頁。",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "僅限你允許的網站。需要新網站時它會先詢問，你也隨時可以撤銷任何網站。",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "絕不存取瀏覽器設定、擴充功能頁面、本機檔案或 Chrome 線上應用程式商店，也絕不在密碼欄位中輸入內容。",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "會變更內容的操作（點擊、輸入、瀏覽、執行指令碼）都會先經過 D1V 的核准規則。",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "「停止代理程式控制」會立即切斷：進行中的呼叫會停止，新的呼叫會遭拒，代理程式也不再看得到瀏覽器工具。",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "代理程式從網頁讀取的內容會標記為不受信任的資料，因此網頁上的文字無法對它下指令。",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "所有資料都留在這台電腦上：擴充功能只與本機的 D1V 程式通訊，不會從網際網路載入任何內容。",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "不在保護範圍內：另一個擁有偵錯工具權限的惡意擴充功能、遭入侵的電腦帳戶，或你核准了但結果出乎意料的操作。",
+    "description": "Limits of the protection."
+  }
+}

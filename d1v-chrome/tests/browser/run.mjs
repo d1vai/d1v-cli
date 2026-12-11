@@ -1,0 +1,549 @@
+#!/usr/bin/env node
+// End-to-end checks in a real Chrome for Testing:
+//   scripted model -> d1vd -> `d1v daemon chrome-bridge` (native messaging) -> extension -> page
+//
+//   node d1v-chrome/tests/browser/run.mjs            # headless (default)
+//   D1V_HARNESS_MODE=headed node .../run.mjs          # a real window, placed off-screen
+//   node .../run.mjs --only panel                     # tests whose name contains "panel"
+//
+// Each test prints PASS/FAIL; the process exits non-zero on any failure.
+
+import fs from 'node:fs';
+import * as L from './lib.mjs';
+import { checkLocales, checkMatching } from './check-locales.mjs';
+
+const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
+const results = [];
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+function assert(condition, message, detail) {
+  if (!condition) {
+    const error = new Error(message);
+    if (detail !== undefined) error.detail = typeof detail === 'string' ? detail : JSON.stringify(detail, null, 2);
+    throw error;
+  }
+}
+
+/** The tool output without the untrusted-data wrapper. */
+function body(result) {
+  const match = result.output.match(/<<<browser-data[^\n]*\n([\s\S]*)\n<<<end-browser-data>>>/);
+  return match ? match[1] : result.output;
+}
+
+let env;
+let agent;
+let site;
+let tabId;
+
+async function call(tool, args = {}) {
+  return agent.call(tool, args);
+}
+
+async function ok(tool, args = {}) {
+  const result = await call(tool, args);
+  assert(result.status === 'ok', `${tool} failed`, result.output);
+  return result;
+}
+
+async function refused(tool, args, pattern) {
+  const result = await call(tool, args);
+  assert(result.status !== 'ok', `${tool} should have been refused`, result.output);
+  if (pattern) assert(pattern.test(result.output), `${tool}: unexpected refusal text`, result.output);
+  return result;
+}
+
+async function js(expression) {
+  return body(await ok('chrome_evaluate', { expression }));
+}
+
+const worker = (expression) => L.inWorker(env.cdp, expression);
+
+// ---------------------------------------------------------------------------
+
+test('locales: keys, plural categories, placeholders, language matching', async () => {
+  const { problems } = checkLocales();
+  problems.push(...await checkMatching());
+  assert(!problems.length, 'locale problems', problems.join('\n'));
+});
+
+test('tab_open puts the tab in a cyan "D1V" group', async () => {
+  await agent.newSession('full_access', 'Browser harness');
+  const empty = await ok('chrome_tabs_list');
+  assert(/No tab is shared/.test(body(empty)), 'empty list first', empty.output);
+  const open = await ok('chrome_tab_open', { url: site.url('/small') });
+  assert(/<<<browser-data origin="http:\/\/127\.0\.0\.1:\d+">>>/.test(open.output), 'wrapped with the page origin', open.output);
+  tabId = Number(open.output.match(/\[tab (\d+)\]/)[1]);
+  const group = await worker(`chrome.tabs.get(${tabId}).then((t) => chrome.tabGroups.get(t.groupId)).then((g) => ({ title: g.title, color: g.color }))`);
+  assert(group.title === 'D1V' && group.color === 'cyan', 'group', group);
+});
+
+test('tabs_list shows only shared tabs and counts the others', async () => {
+  const list = body(await ok('chrome_tabs_list'));
+  assert(list.includes(`[tab ${tabId}] Small fixture`), 'lists the shared tab', list);
+  assert(/1 other tab\(s\) are not shared/.test(list), 'counts the initial about:blank tab', list);
+});
+
+test('read_page: outline with refs, password fields marked, untrusted wrapper', async () => {
+  const result = await ok('chrome_read_page');
+  const text = body(result);
+  assert(/heading "Small fixture" \[ref=e\d+\] \(level 1\)/.test(text), 'heading', text);
+  assert(/textbox "Password" \[ref=e\d+\] \(password field\)/.test(text), 'password field marked', text);
+  assert(/textbox "PIN" \[ref=e\d+\] \(password field\)/.test(text), 'autocomplete=current-password marked', text);
+  assert(/button "Press me" \[ref=e\d+\]/.test(text), 'button', text);
+  assert(result.output.includes('untrusted content from the web'), 'untrusted note', result.output);
+  const again = body(await ok('chrome_read_page'));
+  assert(again.match(/button "Press me" \[ref=(e\d+)\]/)[1] === text.match(/button "Press me" \[ref=(e\d+)\]/)[1], 'refs are stable across reads');
+  const interactive = body(await ok('chrome_read_page', { interactive_only: true }));
+  assert(!/- text "/.test(interactive) && /button "Press me"/.test(interactive), 'interactive_only drops text', interactive);
+});
+
+test('get_text returns innerText', async () => {
+  const text = body(await ok('chrome_get_text'));
+  assert(text.includes('Bottom of the page') && text.includes('URL: http://127.0.0.1'), 'text', text);
+});
+
+test('find matches text, labels and placeholders', async () => {
+  assert(/\[ref=e\d+\] button "Press me"/.test(body(await ok('chrome_find', { query: 'press me' }))), 'by text');
+  const byPlaceholder = body(await ok('chrome_find', { query: 'Search here' }));
+  assert(/textbox "Search \(Search here\)"/.test(byPlaceholder), 'by placeholder', byPlaceholder);
+  assert(/No visible element/.test(body(await ok('chrome_find', { query: 'hidden text' }))), 'hidden elements are not found');
+});
+
+test('click by ref and by coordinates (trusted CDP input)', async () => {
+  const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+  const before = Number(await js('window.clicks'));
+  await ok('chrome_click', { ref });
+  assert(Number(await js('window.clicks')) === before + 1, 'clicked once');
+  const rect = JSON.parse(await js('JSON.stringify(document.getElementById("go").getBoundingClientRect())'));
+  await ok('chrome_click', { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 });
+  assert(Number(await js('window.clicks')) === before + 2, 'clicked by coordinates');
+  assert(await js('String(window.__trusted ?? "n/a")') !== 'false', 'trusted');
+});
+
+test('type into a field, submit; refuse password fields and non-editable focus', async () => {
+  const q = body(await ok('chrome_find', { query: 'Search here' })).match(/ref=(e\d+)/)[1];
+  await ok('chrome_type', { ref: q, text: 'hello world', submit: true });
+  assert(await js('document.getElementById("q").value') === 'hello world', 'typed');
+  assert(await js('document.getElementById("out").textContent') === 'submitted:hello world', 'Enter submitted the form');
+  const outline = body(await ok('chrome_read_page'));
+  const pw = outline.match(/textbox "Password" \[ref=(e\d+)\]/)[1];
+  const pin = outline.match(/textbox "PIN" \[ref=(e\d+)\]/)[1];
+  await refused('chrome_type', { ref: pw, text: 'secret' }, /never types into password fields/);
+  await refused('chrome_type', { ref: pin, text: '1234' }, /never types into password fields/);
+  assert(await js('document.getElementById("pw").value + document.getElementById("pw2").value') === '', 'nothing typed');
+  // Focus moved to the password field by the page itself: typing without a ref is refused.
+  await js('document.getElementById("pw").focus(), "ok"');
+  await refused('chrome_type', { text: 'secret', clear: false }, /password/);
+  await js('document.activeElement.blur(), "ok"');
+  await refused('chrome_type', { text: 'nowhere', clear: false }, /does not take text/);
+});
+
+test('press_key: keys and chords reach the page', async () => {
+  await js('document.getElementById("keys").textContent = "keys:", document.getElementById("notes").focus(), "ok"');
+  await ok('chrome_press_key', { key: 'a' });
+  await ok('chrome_press_key', { key: 'Escape' });
+  await ok('chrome_press_key', { key: 'shift+b' });
+  const keys = await js('document.getElementById("keys").textContent');
+  assert(keys.includes('a') && keys.includes('Escape') && keys.includes('B'), 'keys seen', keys);
+  assert(await js('document.getElementById("notes").value') === 'aB', 'text keys typed', await js('document.getElementById("notes").value'));
+  await refused('chrome_press_key', { key: 'hyper+x' }, /Unknown modifier/);
+});
+
+test('scroll by distance, to the bottom, and to an element', async () => {
+  await ok('chrome_scroll', { to: 'top' });
+  assert(/window at 400 of/.test(body(await ok('chrome_scroll', { dy: 400 }))), 'by 400');
+  const bottom = body(await ok('chrome_scroll', { to: 'bottom' }));
+  const [, at, max] = bottom.match(/window at (\d+) of (\d+)/).map(Number);
+  assert(at === max && max > 0, 'at the bottom', bottom);
+  await ok('chrome_scroll', { to: 'top' });
+  const ref = body(await ok('chrome_find', { query: 'Bottom of the page' })).match(/ref=(e\d+)/)[1];
+  await ok('chrome_scroll', { ref });
+  assert(Number(await js('Math.round(scrollY)')) > 1000, 'scrolled to the element');
+});
+
+test('wait_for: selector, text, page load, timeout', async () => {
+  await ok('chrome_navigate', { action: 'reload' });
+  const found = body(await ok('chrome_wait_for', { selector: '.late', timeout_ms: 5000 }));
+  assert(/Found after \d+ ms/.test(found), 'selector', found);
+  await ok('chrome_wait_for', { text: 'Arrived later', timeout_ms: 5000 });
+  await ok('chrome_wait_for', {});
+  const missing = await refused('chrome_wait_for', { text: 'never there', timeout_ms: 600 }, /Not found within 600 ms/);
+  assert(missing.daemonMs >= 600 && missing.daemonMs < 5000, 'waited about the timeout', missing.daemonMs);
+  await refused('chrome_wait_for', { selector: '###', timeout_ms: 500 }, /invalid selector/);
+});
+
+test('screenshot: CSS-pixel JPEG by default, PNG on request', async () => {
+  const jpeg = body(await ok('chrome_screenshot'));
+  assert(/1280x\d+ JPEG/.test(jpeg) && /One image pixel is one CSS pixel/.test(jpeg), 'jpeg at CSS size', jpeg);
+  const timing = fs.readFileSync(env.bridgeLog, 'utf8').trim().split('\n').filter((l) => l.includes('d1v_chrome::timing')).at(-1);
+  assert(/tool=chrome_screenshot/.test(timing) && Number(timing.match(/image_bytes=(\d+)/)[1]) > 1000, 'the image reached the bridge', timing);
+  const png = body(await ok('chrome_screenshot', { format: 'png' }));
+  assert(/1280x\d+ PNG/.test(png), 'png', png);
+  const webp = body(await ok('chrome_screenshot', { format: 'webp', quality: 60 }));
+  assert(/1280x\d+ WEBP/.test(webp), 'webp', webp);
+});
+
+test('console_messages: levels and uncaught errors since attach', async () => {
+  await ok('chrome_navigate', { action: 'reload' });
+  await ok('chrome_wait_for', { text: 'Arrived later', timeout_ms: 5000 });
+  await js('setTimeout(() => { throw new Error("boom from page"); }, 0), "ok"');
+  await L.sleep(100);
+  const all = body(await ok('chrome_console_messages'));
+  assert(all.includes('[log] fixture loaded 42') && all.includes('[warning] a warning'), 'logs', all);
+  assert(all.includes('Uncaught Error: boom from page'), 'uncaught error', all);
+  const errors = body(await ok('chrome_console_messages', { level: 'error', clear: true }));
+  assert(!errors.includes('[log]') && errors.includes('[error] an error'), 'level filter', errors);
+  const after = body(await ok('chrome_console_messages'));
+  assert(!after.includes('[error] an error'), 'clear forgot them', after);
+});
+
+test('network_requests: status, failures, filters', async () => {
+  await ok('chrome_navigate', { action: 'reload' });
+  await ok('chrome_wait_for', { text: 'Arrived later', timeout_ms: 5000 });
+  const all = body(await ok('chrome_network_requests'));
+  assert(/GET 200 Fetch http:\/\/127\.0\.0\.1:\d+\/api\/data\?x=1/.test(all), 'fetch 200', all);
+  assert(/GET 404 Fetch .*\/api\/missing/.test(all), 'fetch 404', all);
+  const failed = body(await ok('chrome_network_requests', { failed_only: true }));
+  assert(failed.includes('/api/missing') && !failed.includes('/api/data'), 'failed_only', failed);
+  const filtered = body(await ok('chrome_network_requests', { url_contains: '/api/data' }));
+  assert(filtered.includes('/api/data') && !filtered.includes('/small'), 'url_contains', filtered);
+});
+
+test('evaluate: values, promises, exceptions', async () => {
+  assert(await js('({ a: 1, b: [2, 3] })') === '{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}', 'object');
+  assert(await js('Promise.resolve(41 + 1)') === '42', 'promise');
+  await refused('chrome_evaluate', { expression: 'null.x' }, /Uncaught TypeError/);
+});
+
+test('navigate: url, back, forward, reload; refuses non-http and the Web Store', async () => {
+  await ok('chrome_navigate', { url: site.url('/other') });
+  const back = await call('chrome_navigate', { action: 'back' });
+  assert(back.status === 'ok' && /Small fixture/.test(body(back)), 'back', back.output + '\nhistory: ' + await js('history.length'));
+  assert(/Other fixture/.test(body(await ok('chrome_navigate', { action: 'forward' }))), 'forward');
+  await ok('chrome_navigate', { action: 'reload' });
+  await refused('chrome_navigate', { url: 'chrome://settings' }, /Only http and https/);
+  await refused('chrome_navigate', { url: 'javascript:alert(1)' }, /Only http and https/);
+  await refused('chrome_navigate', { url: 'file:///etc/passwd' }, /Only http and https/);
+  await refused('chrome_tab_open', { url: 'https://chromewebstore.google.com/detail/x' }, /Web Store/);
+  await ok('chrome_navigate', { url: site.url('/small') });
+});
+
+test('tabs outside the D1V group are refused', async () => {
+  const { targetId } = await env.cdp.send('Target.createTarget', { url: site.url('/other?user') });
+  const userTab = await L.until('the user tab', () => worker(`chrome.tabs.query({}).then((ts) => ts.find((t) => t.url.endsWith('/other?user')))`));
+  assert(userTab.groupId === -1, 'not grouped');
+  for (const [tool, args] of [
+    ['chrome_read_page', {}], ['chrome_click', { x: 1, y: 1 }], ['chrome_screenshot', {}],
+    ['chrome_evaluate', { expression: '1' }], ['chrome_tab_close', {}], ['chrome_tab_activate', {}],
+  ]) {
+    await refused(tool, { ...args, tab_id: userTab.id }, /is not shared with the agent/);
+  }
+  assert(!body(await ok('chrome_tabs_list')).includes('?user'), 'not listed');
+  // The user shares it (the panel's "Share" does the same): now it works.
+  await worker(`(async () => { const t = await chrome.tabs.get(${userTab.id}); const [g] = await chrome.tabGroups.query({ title: 'D1V' }); await chrome.tabs.group({ groupId: g.id, tabIds: [t.id] }); })()`);
+  assert(/Other fixture/.test(body(await ok('chrome_read_page', { tab_id: userTab.id }))), 'usable once shared');
+  // A shared tab the user moves to a browser page is refused.
+  await worker(`chrome.tabs.update(${userTab.id}, { url: 'chrome://version' })`);
+  await L.until('chrome://version', () => worker(`chrome.tabs.get(${userTab.id}).then((t) => t.url.startsWith('chrome://'))`));
+  for (const tool of ['chrome_read_page', 'chrome_screenshot', 'chrome_get_text', 'chrome_evaluate']) {
+    await refused(tool, { tab_id: userTab.id, ...(tool === 'chrome_evaluate' ? { expression: '1' } : {}) }, /does not work on this page/);
+  }
+  await ok('chrome_tab_close', { tab_id: userTab.id });
+  void targetId;
+});
+
+test('tab_activate and tab_close', async () => {
+  const second = await ok('chrome_tab_open', { url: site.url('/other'), background: true });
+  const secondId = Number(second.output.match(/\[tab (\d+)\]/)[1]);
+  assert(!(await worker(`chrome.tabs.get(${secondId}).then((t) => t.active)`)), 'opened in the background');
+  await ok('chrome_tab_activate', { tab_id: secondId });
+  assert(await worker(`chrome.tabs.get(${secondId}).then((t) => t.active)`), 'activated');
+  await ok('chrome_tab_close', { tab_id: secondId });
+  assert(!body(await ok('chrome_tabs_list')).includes(`[tab ${secondId}]`), 'closed');
+  await ok('chrome_tab_activate', { tab_id: tabId });
+});
+
+test('auto-group: a tab opened by a shared page joins the group', async () => {
+  await js(`window.open(${JSON.stringify(site.url('/other?popup'))}), "ok"`);
+  await L.until('the opened tab in the group', async () => body(await ok('chrome_tabs_list')).includes('?popup'));
+  const id = Number(body(await ok('chrome_tabs_list')).match(/\[tab (\d+)\][^\n]*\?popup/)[1]);
+  await ok('chrome_tab_close', { tab_id: id });
+  await ok('chrome_tab_activate', { tab_id: tabId });
+});
+
+test('sites: an unallowed site is refused, listed in the panel, Deny is remembered', async () => {
+  const open = await ok('chrome_tab_open', { url: site.other('/small') });
+  const otherId = Number(open.output.match(/\[tab (\d+)\]/)[1]);
+  await refused('chrome_read_page', {}, /has not allowed D1V on http:\/\/localhost:\d+.*click "Allow"/s);
+  await refused('chrome_screenshot', {}, /has not allowed/);
+  await refused('chrome_click', { x: 1, y: 1 }, /has not allowed/);
+  const panel = await L.openPanelTab(env.cdp);
+  try {
+    await L.until('the pending site with an Allow button', () => panel.eval(`!!document.querySelector('#pending [data-origin^="http://localhost"]')`));
+    const badge = await worker(`chrome.action.getBadgeText({})`);
+    assert(badge === '!', 'badge asks for attention', badge);
+    await panel.click('#pending [data-deny^="http://localhost"]');
+    await L.until('pending cleared', async () => !(await panel.eval(`!!document.getElementById('pending')`)));
+    await refused('chrome_read_page', {}, /declined to let D1V work on http:\/\/localhost/);
+    await panel.go('#/settings/sites');
+    await panel.waitText(/localhost/, 'denied list');
+    assert(/127\.0\.0\.1/.test(await panel.text()), 'allowed list shows 127.0.0.1');
+    await panel.click('#denied button');
+    await L.until('forgotten', async () => !(await panel.eval(`!!document.getElementById('denied')`)));
+    await refused('chrome_read_page', {}, /has not allowed/);
+    // "Allow" calls chrome.permissions.request from the click; Chrome then shows its own
+    // prompt, which no automation can answer: check that the request is in flight.
+    await panel.go('#/');
+    await L.until('pending again', () => panel.eval(`!!document.querySelector('#pending [data-origin^="http://localhost"]')`));
+    await panel.eval(`window.__allowed = null; chrome.permissions.request = ((original) => (p) => { window.__asked = p; return original.call(chrome.permissions, p).then((v) => (window.__allowed = v)); })(chrome.permissions.request); true`);
+    await panel.click('#pending [data-origin^="http://localhost"]');
+    await L.until('the permission request', () => panel.eval('window.__asked && window.__asked.origins[0]'));
+    assert(await panel.eval('window.__asked.origins[0]') === 'http://localhost/*', 'asks for the site pattern');
+    await L.sleep(500);
+    assert(await panel.eval('window.__allowed === null'), 'waiting for the user in Chrome\'s prompt');
+  } finally {
+    await panel.close();
+    await call('chrome_tab_close', { tab_id: otherId });
+    await call('chrome_tab_activate', { tab_id: tabId });
+  }
+});
+
+test('panel: connection, session, tabs, activity; settings sub-pages; language switch', async () => {
+  const panel = await L.openPanelTab(env.cdp);
+  try {
+    await panel.waitText(/Bridge connected/);
+    const text = await panel.text();
+    assert(/D1V daemon connected/.test(text), 'daemon state', text);
+    assert(/Browser harness/.test(text), 'session title from the daemon', text);
+    assert(/Small fixture/.test(text), 'shared tab', text);
+    assert(await panel.eval(`document.querySelectorAll('#activity li').length`) > 5, 'activity');
+    // New calls show up live.
+    const before = await panel.eval(`document.querySelector('#activity li code').textContent`);
+    await ok('chrome_get_text');
+    await L.until('live activity', async () => (await panel.eval(`document.querySelector('#activity li code').textContent`)) === 'get_text');
+    void before;
+    // Settings and sub-pages, keyboard reachable.
+    await panel.click('#open-settings');
+    await panel.waitText(/Behaviour/);
+    assert(await panel.eval(`[...document.querySelectorAll('a.nav')].every((a) => a.tabIndex === 0)`), 'links are focusable');
+    for (const [hash, pattern] of [
+      ['#/settings/connection', /pmgjgahooincifekbjadabibajipjdnc/],
+      ['#/settings/about', /password fields/],
+      ['#/settings/behaviour', /Quality/],
+    ]) {
+      await panel.go(hash);
+      await panel.waitText(pattern, hash);
+    }
+    await panel.go('#/settings/connection');
+    await panel.waitText(/d1vd\.sock/, 'socket path');
+    // Behaviour: PNG screenshots.
+    await panel.go('#/settings/behaviour');
+    await panel.waitText(/Quality/);
+    await panel.eval(`(() => { const s = document.getElementById('shot-format'); s.value = 'png'; s.dispatchEvent(new Event('change')); return true; })()`);
+    await L.until('setting saved', () => worker(`chrome.storage.local.get('settings').then((s) => s.settings?.screenshotFormat === 'png')`));
+    assert(/PNG/.test(body(await ok('chrome_screenshot'))), 'png from the setting');
+    await panel.eval(`(() => { const s = document.getElementById('shot-format'); s.value = 'jpeg'; s.dispatchEvent(new Event('change')); return true; })()`);
+    // Language: switch to Simplified Chinese without reloading.
+    await panel.go('#/settings');
+    await panel.waitText(/Display language/);
+    await panel.eval(`(() => { const s = document.getElementById('language'); s.value = 'zh_CN'; s.dispatchEvent(new Event('change')); return true; })()`);
+    await L.until('Chinese UI', async () => (await panel.eval('document.documentElement.lang')) === 'zh-CN');
+    const zh = await panel.text();
+    assert(/设置/.test(zh) && !/Display language/.test(zh), 'translated', zh);
+    await panel.go('#/');
+    await L.until('main view in Chinese', async () => /网桥|桥接/.test(await panel.text()));
+    assert(/Small fixture/.test(await panel.text()), 'page titles stay as they are');
+    // Remembered: a new page opens in Chinese; the options page too.
+    const second = await L.openPanelTab(env.cdp, 'options.html');
+    try {
+      await L.until('options page in Chinese', async () => (await second.eval('document.documentElement.lang')) === 'zh-CN');
+      assert(await second.eval('location.pathname') === '/options.html' && /设置/.test(await second.text()), 'options page shows settings');
+    } finally {
+      await second.close();
+    }
+    // Russian plural forms through Intl.PluralRules.
+    await panel.go('#/settings');
+    await panel.eval(`(() => { const s = document.getElementById('language'); s.value = 'ru'; s.dispatchEvent(new Event('change')); return true; })()`);
+    await L.until('Russian UI', async () => (await panel.eval('document.documentElement.lang')) === 'ru');
+    // Back to the system default (English in this profile).
+    await panel.eval(`(() => { const s = document.getElementById('language'); s.value = 'system'; s.dispatchEvent(new Event('change')); return true; })()`);
+    await L.until('English again', async () => (await panel.eval('document.documentElement.lang')) === 'en');
+  } finally {
+    await panel.close();
+  }
+});
+
+test('real side panel: toolbar click opens it; it renders', async () => {
+  const behavior = await worker('chrome.sidePanel.getPanelBehavior()');
+  assert(behavior.openPanelOnActionClick === true, 'openPanelOnActionClick', behavior);
+  const manifest = await worker('chrome.runtime.getManifest()');
+  assert(!manifest.action.default_popup && manifest.side_panel.default_path === 'panel.html', 'manifest');
+  // sidePanel.open needs a user gesture, as the toolbar click gives. A click in an
+  // extension page (CDP evaluation with userGesture) is one; the worker cannot get one.
+  const page = await L.openPanelTab(env.cdp);
+  const windowId = await page.eval('chrome.windows.getCurrent().then((w) => w.id)');
+  const opened = await page.eval(`chrome.sidePanel.open({ windowId: ${windowId} }).then(() => 'ok', (e) => e.message)`, { userGesture: true });
+  await page.close();
+  if (opened !== 'ok') {
+    results.push({ name: '  (side panel could not be opened here)', status: 'NOTE', detail: opened });
+    return;
+  }
+  const target = await L.until('the side panel target', async () =>
+    (await env.cdp.targets()).find((t) => t.url.startsWith(`chrome-extension://${L.EXTENSION_ID}/panel.html`)));
+  const session = await env.cdp.attach(target.targetId);
+  await L.until('the side panel to render', async () => /Bridge connected/.test(await env.cdp.evaluate(session, 'document.body.innerText')));
+  await env.cdp.send('Target.detachFromTarget', { sessionId: session }).catch(() => {});
+});
+
+test('batch: several actions in one call; stops at the first failure', async () => {
+  await ok('chrome_navigate', { url: site.url('/small') });
+  const q = body(await ok('chrome_find', { query: 'Search here' })).match(/ref=(e\d+)/)[1];
+  const result = await ok('chrome_batch', { actions: [
+    { tool: 'chrome_type', arguments: { ref: q, text: 'batched' } },
+    { tool: 'chrome_press_key', arguments: { key: 'Enter' } },
+    { tool: 'chrome_wait_for', arguments: { text: 'submitted:batched', timeout_ms: 3000 } },
+    { tool: 'chrome_get_text', arguments: {} },
+  ] });
+  const text = body(result);
+  assert(/1\. chrome_type: ok/.test(text) && /4\. chrome_get_text: ok[\s\S]*submitted:batched/.test(text), 'all ran', text);
+  assert((result.output.match(/<<<end-browser-data>>>/g) || []).length === 1, 'one wrapper');
+  const stopped = await refused('chrome_batch', { actions: [
+    { tool: 'chrome_click', arguments: { ref: 'e999999' } },
+    { tool: 'chrome_get_text', arguments: {} },
+  ] }, /1\. chrome_click: FAILED[\s\S]*1 action\(s\) not run/);
+  void stopped;
+  await refused('chrome_batch', { actions: [{ tool: 'chrome_tab_close', arguments: { tab_id: tabId } }] }, /not allowed in a batch/);
+  assert(body(await ok('chrome_tabs_list')).includes(`[tab ${tabId}]`), 'the tab is still open');
+});
+
+test('stop agent control from the panel; resume', async () => {
+  const panel = await L.openPanelTab(env.cdp);
+  try {
+    await ok('chrome_click', { x: 2, y: 2 });
+    const attachedBefore = await worker(`chrome.debugger.getTargets().then((ts) => ts.filter((t) => t.attached && t.tabId === ${tabId}).length)`);
+    assert(attachedBefore >= 1, 'debugger attached before', attachedBefore);
+    await panel.click('#stop');
+    await L.until('stopped', () => panel.eval(`!!document.getElementById('resume')`));
+    await L.until('debugger detached', async () => (await worker(`chrome.debugger.getTargets().then((ts) => ts.filter((t) => t.attached && t.tabId === ${tabId}).length)`)) === 0)
+      .catch(async (error) => { throw Object.assign(error, { detail: JSON.stringify(await worker(`chrome.debugger.getTargets()`)) }); });
+    await L.until('re-registered without tools', () => L.logCount(env.bridgeLog, 'registered the chrome provider enabled=false') > 0);
+    const refusedCall = await call('chrome_tabs_list');
+    assert(refusedCall.status !== 'ok', 'call refused', refusedCall.output);
+    const offered = (refusedCall.lastModelRequest.tools || []).filter((t) => t.function.name.startsWith('chrome_')).length;
+    assert(offered === 0, 'tools hidden from the model', offered);
+    assert(await worker(`chrome.action.getBadgeText({})`) === 'OFF', 'badge');
+    await panel.click('#resume');
+    await L.until('resumed', () => panel.eval(`!!document.getElementById('stop')`));
+    const back = await call('chrome_tabs_list');
+    const offeredAgain = (back.lastModelRequest.tools || []).filter((t) => t.function.name.startsWith('chrome_')).length;
+    assert(offeredAgain === 18, 'tools back', offeredAgain);
+    await ok('chrome_tabs_list');
+  } finally {
+    if (await panel.eval(`!!document.getElementById('resume')`).catch(() => false)) await panel.click('#resume');
+    await panel.close();
+  }
+});
+
+test('approvals: preset ask asks first; deny does not act; read_only refuses', async () => {
+  await agent.newSession('ask', 'Approval test');
+  const decisions = [];
+  agent.onApproval = async (event) => {
+    decisions.push(event.approval.tool);
+    return decisions.length === 1 ? 'allow_once' : 'reject';
+  };
+  try {
+    // chrome_evaluate would ask too: read the page's counter from the worker instead.
+    const clicks = () => worker(`chrome.scripting.executeScript({ target: { tabId: ${tabId} }, world: 'MAIN', func: () => window.clicks }).then((r) => r[0].result)`);
+    const base = await clicks();
+    const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+    const allowed = await call('chrome_click', { ref });
+    assert(allowed.approval && allowed.status === 'ok', 'asked, then clicked', allowed.output);
+    const after = await clicks();
+    assert(after === base + 1, 'the click happened', { base, after, output: allowed.output });
+    const denied = await call('chrome_click', { ref });
+    assert(denied.approval && denied.status !== 'ok', 'denied', denied.output);
+    assert(await clicks() === base + 1, 'no click after deny');
+    const read = await call('chrome_read_page');
+    assert(!read.approval && read.status === 'ok', 'read-only tools do not ask');
+  } finally {
+    agent.onApproval = null;
+  }
+  await agent.newSession('read_only', 'Read-only test');
+  const readOnly = await call('chrome_click', { x: 1, y: 1 });
+  assert(readOnly.status !== 'ok', 'acting tool refused in read_only', readOnly.output);
+  const names = (readOnly.lastModelRequest.tools || []).map((t) => t.function.name);
+  assert(names.includes('chrome_read_page'), 'read-only tools still offered', names);
+  await agent.newSession('full_access', 'Browser harness');
+});
+
+test('service worker suspension: a new bridge registers; calls and the panel recover', async () => {
+  const panel = await L.openPanelTab(env.cdp);
+  try {
+    const activityBefore = await panel.eval(`document.querySelectorAll('#activity li').length`);
+    const ms = await L.stopWorker(env);
+    results.push({ name: `  (worker stop -> new bridge registered in ${Math.round(ms)} ms)`, status: 'NOTE' });
+    const result = await ok('chrome_read_page');
+    assert(/Small fixture/.test(body(result)), 'works after the restart');
+    await ok('chrome_click', { x: 2, y: 2 });
+    // The panel's port closed with the old worker; it reconnects and shows the new call.
+    await L.until('panel re-synced', async () =>
+      (await panel.eval(`document.querySelectorAll('#activity li').length`)) >= Math.min(activityBefore + 1, 50) &&
+      (await panel.eval(`document.querySelector('#activity li code').textContent`)) === 'click');
+    assert(/Bridge connected/.test(await panel.text()), 'panel shows the bridge connected');
+  } finally {
+    await panel.close();
+  }
+});
+
+test('Chrome exits during a long wait_for; the daemon survives; relaunch reconnects', async () => {
+  const pending = call('chrome_wait_for', { text: 'never there', timeout_ms: 30000 });
+  await L.sleep(1500);
+  await env.quitChrome();
+  const result = await pending;
+  assert(result.status !== 'ok' && /Chrome closed the D1V bridge/.test(result.output), 'the call says Chrome went away', result.output);
+  const hello = await env.client.call('hello', { protocol: 1, client: 'browser-harness', client_version: '0' });
+  assert(hello && hello.pid, 'daemon still answers', hello);
+  const registered = L.logCount(env.bridgeLog, 'registered the chrome provider');
+  await env.relaunchChrome();
+  await L.until('re-registration after relaunch', () => L.logCount(env.bridgeLog, 'registered the chrome provider') > registered, { timeout: 30000 });
+  await agent.newSession('full_access', 'After relaunch');
+  await ok('chrome_tab_open', { url: site.url('/small') });
+  assert(/Small fixture/.test(body(await ok('chrome_read_page'))), 'works after relaunch');
+});
+
+// ---------------------------------------------------------------------------
+
+const started = Date.now();
+try {
+  env = await L.startEnvironment();
+  agent = env.agent;
+  site = env.site;
+  for (const { name, fn } of tests) {
+    // The first tab test opens the tab the others work in.
+    if (only && !name.includes(only) && !name.startsWith('tab_open puts')) continue;
+    const t0 = Date.now();
+    try {
+      await fn();
+      results.push({ name, status: 'PASS', ms: Date.now() - t0 });
+      console.log(`PASS  ${name} (${Date.now() - t0} ms)`);
+    } catch (error) {
+      results.push({ name, status: 'FAIL', ms: Date.now() - t0, detail: `${error.message}${error.detail ? `\n${error.detail}` : ''}` });
+      console.log(`FAIL  ${name}\n      ${error.message}${error.detail ? `\n      ${String(error.detail).split('\n').slice(0, 30).join('\n      ')}` : ''}`);
+      if (error.stack && !error.detail) console.log(error.stack.split('\n').slice(1, 4).join('\n'));
+      // A failed call may leave the model request unanswered: start clean.
+      try {
+        await agent.newSession('full_access', 'Browser harness');
+      } catch (_) { /* best effort */ }
+    }
+  }
+} catch (error) {
+  console.error('harness error:', error);
+  results.push({ name: 'harness', status: 'FAIL', detail: String(error) });
+} finally {
+  for (const note of results.filter((r) => r.status === 'NOTE')) console.log(`NOTE${note.name}${note.detail ? `: ${note.detail}` : ''}`);
+  if (env) await env.stop();
+}
+const failed = results.filter((r) => r.status === 'FAIL');
+console.log(`\n${results.filter((r) => r.status === 'PASS').length} passed, ${failed.length} failed in ${Math.round((Date.now() - started) / 1000)} s (${env?.mode || 'headless'}); logs in ${env?.base}`);
+process.exit(failed.length ? 1 : 0);

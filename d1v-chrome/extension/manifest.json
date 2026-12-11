@@ -1,8 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "D1V Browser Bridge",
+  "name": "__MSG_extName__",
+  "short_name": "D1V",
   "version": "0.1.0",
-  "description": "Lets your local D1V agent work in the tabs you share with it, in your own Chrome.",
+  "description": "__MSG_extDescription__",
+  "default_locale": "en",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApbj+D3Fny5FV1fJahKCc6H9SzW8fXhu2F5v0llzeElVKFRalDlDuOr+nwo3t9gjDJyJ0/J7HmJF8A4VU0h5qTMBSWoXujA+hCeQjvwnGD6jefKNJnKtAuR9axieko7wN8LrTQL5KejGZL5NtOsV+S880fywqmdsbcoPg/mIgWRWKA59hBPlNToPNRd4TYD1NR+uoOSIqnxHrkzSA9ECU6niri8auy/lJsH1DPlCDfl1XwT3Zi7oBawwT5fy5bPN4/YhvFd3ludLbqRcBntt/JBEJnUhu5ZSoWoWI1/Z/SixLyZmfO6+k7ww6orZYoxLKfXTkgcXUHFL6ZyTCorcXcwIDAQAB",
   "minimum_chrome_version": "118",
   "background": {
@@ -17,12 +19,22 @@
     "debugger",
     "activeTab",
     "storage",
-    "alarms"
+    "alarms",
+    "sidePanel"
   ],
-  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
   "action": {
-    "default_title": "D1V Browser Bridge",
-    "default_popup": "popup.html"
+    "default_title": "__MSG_actionTitle__"
+  },
+  "side_panel": {
+    "default_path": "panel.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "content_security_policy": {
     "extension_pages": "script-src 'self'; object-src 'self'"

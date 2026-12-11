@@ -13,14 +13,6 @@ pub const PROVIDER: &str = "chrome";
 
 const TAB_ID: &str = "Id of a tab shared with the agent (see chrome_tabs_list). Defaults to the tab the agent used last.";
 
-fn tab_only() -> Value {
-    json!({
-        "type": "object",
-        "properties": { "tab_id": { "type": "integer", "description": TAB_ID } },
-        "additionalProperties": false
-    })
-}
-
 fn tool(name: &str, description: &str, parameters: Value, read_only: bool) -> ToolDescriptor {
     ToolDescriptor {
         name: name.to_string(),
@@ -91,13 +83,13 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             "chrome_read_page",
-            "Read the page as an accessibility-tree-like outline. Interactive elements carry refs such as [ref=e12] for chrome_click and chrome_type. Output is capped; use chrome_find to locate something specific.",
+            "Read the page as an accessibility-tree-like outline. Interactive elements carry refs such as [ref=e12] for chrome_click and chrome_type; refs stay valid while the element is on the page. A page longer than the cap keeps what is on and near the screen in full and summarises the rest (controls and headings, then headings only); scroll or use chrome_find for the rest.",
             json!({
                 "type": "object",
                 "properties": {
                     "tab_id": { "type": "integer", "description": TAB_ID },
                     "interactive_only": { "type": "boolean", "description": "Only list links, buttons, fields and other controls." },
-                    "max_chars": { "type": "integer", "minimum": 1000, "maximum": 100000, "description": "Cap on the outline length. Default 30000." }
+                    "max_chars": { "type": "integer", "minimum": 1000, "maximum": 100000, "description": "Cap on the outline length. Default 20000." }
                 },
                 "additionalProperties": false
             }),
@@ -197,8 +189,16 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             "chrome_screenshot",
-            "Take a PNG screenshot of the visible part of a shared tab.",
-            tab_only(),
+            "Take a screenshot of the visible part of a shared tab, at CSS-pixel size (at most 1568 px on the long side), as JPEG unless the user chose another format. The text result gives the size and how image coordinates map to chrome_click x,y.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer", "description": TAB_ID },
+                    "format": { "type": "string", "enum": ["jpeg", "webp", "png"], "description": "Override the user's setting; png only when exact pixels matter." },
+                    "quality": { "type": "integer", "minimum": 10, "maximum": 100, "description": "JPEG/WebP quality. Default from the user's setting (80)." }
+                },
+                "additionalProperties": false
+            }),
             true,
         ),
         tool(
@@ -261,6 +261,38 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             }),
             true,
         ),
+        tool(
+            "chrome_batch",
+            "Run several page actions on shared tabs in one call, in order, e.g. find a field, type, press Enter, wait for a result, read the page. Saves a round trip per action. Stops at the first failure unless stop_on_error is false. Not for tab_open/close/activate or screenshots.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "tool": { "type": "string", "enum": [
+                                    "chrome_navigate", "chrome_read_page", "chrome_get_text", "chrome_find",
+                                    "chrome_click", "chrome_type", "chrome_press_key", "chrome_scroll",
+                                    "chrome_wait_for", "chrome_evaluate", "chrome_console_messages",
+                                    "chrome_network_requests"
+                                ] },
+                                "arguments": { "type": "object", "description": "The arguments that tool takes on its own." }
+                            },
+                            "required": ["tool"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "stop_on_error": { "type": "boolean", "description": "Default true." }
+                },
+                "required": ["actions"],
+                "additionalProperties": false
+            }),
+            false,
+        ),
     ]
 }
 
@@ -294,7 +326,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), tools.len());
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 18);
         for tool in &tools {
             assert!(tool.name.starts_with("chrome_"), "{}", tool.name);
             assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
@@ -319,6 +351,7 @@ mod tests {
             "chrome_type",
             "chrome_press_key",
             "chrome_evaluate",
+            "chrome_batch",
         ] {
             assert!(!read_only(name), "{name} must ask");
         }

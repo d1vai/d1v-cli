@@ -1,0 +1,362 @@
+{
+  "extName": {
+    "message": "Passerelle de navigateur D1V",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "Permet à votre agent D1V local de travailler dans les onglets que vous partagez avec lui, dans votre propre Chrome.",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "Ouvrir le panneau latéral D1V",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "Passerelle de navigateur D1V",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "Connexion à l’extension…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "Retour",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "Paramètres",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "Connexion",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "Passerelle, daemon, version",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "Passerelle",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "Passerelle connectée",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "Passerelle déconnectée",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "Passerelle non installée",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "Installez-la dans un terminal, puis cliquez sur Réessayer :",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "Réessayer",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "Daemon D1V",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "Daemon D1V connecté",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "Connexion au daemon D1V…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "Le daemon D1V n’est pas lancé",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "Daemon D1V : état inconnu",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "Lancez l’app D1V ou exécutez « d1v daemon run » dans un terminal.",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "Session",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "Aucune session n’a encore utilisé le navigateur.",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "en cours…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "L’agent demande l’accès à",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "Autorisez un site pour que l’agent puisse le lire et y agir. Vous pouvez révoquer l’accès à tout moment dans Paramètres › Sites.",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "Autoriser",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "Refuser",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "Onglets du groupe D1V",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "Aucun onglet partagé pour l’instant. Les onglets ouverts par l’agent et ceux que vous faites glisser dans le groupe « D1V » apparaissent ici.",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "actif",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "Partager cet onglet avec l’agent",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "Activité",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "Aucune action dans le navigateur pour l’instant.",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "échec",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "Contrôle de l’agent",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "Arrêter le contrôle de l’agent",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "Réactiver le contrôle de l’agent",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "L’agent travaille uniquement dans le groupe d’onglets « D1V », sur les sites que vous avez autorisés.",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_one": {
+    "message": "Débogage de {count} onglet.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_many": {
+    "message": "Débogage de {count} d’onglets.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_other": {
+    "message": "Débogage de {count} onglets.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "Le contrôle de l’agent est arrêté : tous les appels au navigateur sont refusés et les outils sont masqués pour l’agent.",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "Langue",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "Langue d’affichage",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "Langue du système",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "Sites",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "Où l’agent peut travailler",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "Sites autorisés",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "L’agent ne peut lire et agir que sur ces sites, et seulement dans les onglets du groupe D1V.",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "Aucun pour l’instant. L’agent vous demandera quand il aura besoin d’un site.",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "Révoquer",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "Refusés pour cette session",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "Oublier",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "Comportement",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "Captures, onglets, activité",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "Captures d’écran",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "Format",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "Qualité",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "Les formats JPEG et WebP sont bien plus légers que PNG, et le modèle les lit tout aussi bien. Les grandes captures sont réduites à 1568 pixels maximum sur le plus grand côté.",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "Onglets",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "Ajouter au groupe D1V les onglets ouverts depuis des onglets partagés",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "Quand une page partagée ouvre un nouvel onglet (lien ou pop-up), l’agent peut le suivre.",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "Nombre d’actions conservées dans l’activité",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "La passerelle est un petit programme que Chrome lance pour l’extension. Enregistrez-la auprès de vos navigateurs depuis un terminal :",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "Copier",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "Copié",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "Navigateur",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "État",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "enregistrée",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "non enregistrée",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "à réinstaller",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "Affiché une fois la passerelle connectée.",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "Socket :",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "Extension",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "ID de l’extension",
+    "description": "Label."
+  },
+  "version": {
+    "message": "Version",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "Version de la passerelle",
+    "description": "Label."
+  },
+  "about": {
+    "message": "À propos et confidentialité",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "Ce que l’agent peut faire ou non",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "Confidentialité",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "Cette extension permet à un agent exécuté sur votre propre ordinateur d’utiliser votre Chrome, où vous êtes connecté à votre messagerie, votre banque et vos outils de travail. Son périmètre est donc volontairement restreint :",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "Uniquement les onglets du groupe « D1V » : ceux que l’agent a ouverts ou que vous y avez placés. Il ne voit pas vos autres onglets.",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "Uniquement les sites que vous avez autorisés. S’il a besoin d’un nouveau site, il vous le demande, et vous pouvez révoquer un site à tout moment.",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "Jamais les paramètres du navigateur, les pages d’extensions, les fichiers locaux ni le Chrome Web Store, et il ne saisit jamais rien dans un champ de mot de passe.",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "Les actions qui modifient quelque chose (clic, saisie, navigation, exécution de script) passent d’abord par les règles d’approbation de D1V.",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "« Arrêter le contrôle de l’agent » le coupe immédiatement : les appels en cours s’arrêtent, les nouveaux sont refusés et l’agent ne voit plus les outils du navigateur.",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "Ce que l’agent lit sur une page est marqué comme données non fiables : le texte d’une page ne peut donc pas lui donner d’instructions.",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "Tout reste sur cet ordinateur : l’extension communique uniquement avec le programme D1V local et ne charge rien depuis Internet.",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "Non couvert : une autre extension malveillante ayant accès au débogueur, un compte d’ordinateur compromis, ou une action que vous avez approuvée et dont l’effet vous a surpris.",
+    "description": "Limits of the protection."
+  }
+}

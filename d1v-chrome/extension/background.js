@@ -1,11 +1,12 @@
 // Service worker: keeps the native messaging connection to the D1V bridge, runs the
-// tools it asks for, and answers the popup.
+// tools it asks for, and serves the side panel (panel.js) and the settings page.
 //
 // MV3 lifetime: an open native messaging port keeps the worker alive (Chrome 105+),
 // and so does an attached debugger (Chrome 118+). When the bridge is not installed
 // the port closes at once; a one-minute alarm wakes the worker to try again.
 
-import { runTool, ToolError, detachAll, sharedTabs, addToGroup, attachedCount, sitePattern } from './tools.js';
+import { runTool, ToolError, detachAll, sharedTabs, addToGroup, attachedCount, sitePattern, isShared } from './tools.js';
+import * as Settings from './settings.js';
 
 const HOST = 'ai.d1v.chrome_bridge';
 const MAX_MESSAGE_BYTES = 48 * 1024 * 1024; // Chrome's limit towards the host is 64 MiB
@@ -17,12 +18,17 @@ const state = {
   bridgeError: '',
   daemon: 'unknown', // connecting | connected | unavailable | unknown
   daemonDetail: '',
-  session: null, // { id, title }
+  session: null, // { id, title, emoji }
   controlEnabled: true,
   pendingSites: [], // [{ origin, pattern }]
+  deniedSites: [], // origins the user denied until the browser restarts
   activeCalls: new Map(), // call id -> AbortController
-  lastTool: null,
+  activity: [], // [{ tool, origin, ok, at, ms }], oldest first
+  host: null, // { version, socket, browsers } from the bridge's welcome
 };
+
+let settings = Settings.DEFAULTS;
+const panels = new Set();
 
 let backoff = 1000;
 let reconnectTimer = null;
@@ -106,11 +112,11 @@ function connect() {
     state.bridgeError = error || 'the bridge exited';
     state.daemon = 'unknown';
     abortAll('the bridge disconnected');
-    updateBadge();
+    changed();
     scheduleReconnect();
   });
   post({ type: 'hello', version: chrome.runtime.getManifest().version, control: state.controlEnabled });
-  updateBadge();
+  changed();
 }
 
 function scheduleReconnect() {
@@ -127,6 +133,7 @@ function onHostMessage(message) {
   switch (message.type) {
     case 'welcome':
       backoff = 1000;
+      state.host = { version: message.version, socket: message.socket || null, browsers: message.browsers || [] };
       break;
     case 'status':
       state.daemon = message.daemon;
@@ -134,9 +141,10 @@ function onHostMessage(message) {
       break;
     case 'session':
       if (!state.session || state.session.id !== message.session_id) {
-        state.session = { id: message.session_id, title: message.title || null };
-      } else if (message.title) {
-        state.session.title = message.title;
+        state.session = { id: message.session_id, title: message.title || null, emoji: message.emoji || null };
+      } else {
+        if (message.title) state.session.title = message.title;
+        if (message.emoji) state.session.emoji = message.emoji;
       }
       break;
     case 'call':
@@ -150,18 +158,19 @@ function onHostMessage(message) {
     default:
       break;
   }
-  updateBadge();
+  changed();
 }
 
 async function handleCall(message) {
+  const started = performance.now();
   const controller = new AbortController();
   state.activeCalls.set(message.id, controller);
-  state.lastTool = { tool: message.tool, at: Date.now() };
   if (message.session_id && (!state.session || state.session.id !== message.session_id)) {
-    state.session = { id: message.session_id, title: null };
+    state.session = { id: message.session_id, title: null, emoji: null };
   }
-  updateBadge();
+  changed();
   let reply;
+  let needsSite = null;
   try {
     if (!state.controlEnabled) {
       throw new ToolError('The user stopped agent control in Chrome. Do not retry; ask the user to press Resume in the D1V extension.');
@@ -169,10 +178,16 @@ async function handleCall(message) {
     const result = await runTool(message.tool, message.arguments || {}, {
       signal: controller.signal,
       onNeedSite: addPendingSite,
+      isDenied: (origin) => state.deniedSites.includes(origin),
+      settings,
     });
-    reply = { type: 'result', id: message.id, ok: true, output: String(result.output ?? ''), image: result.image, origin: result.origin };
+    reply = {
+      type: 'result', id: message.id, ok: true, output: String(result.output ?? ''),
+      image: result.image, image_mime: result.image ? result.mime || 'image/png' : undefined, origin: result.origin,
+    };
   } catch (error) {
     const known = error instanceof ToolError;
+    needsSite = known ? error.needsSite || null : null;
     reply = {
       type: 'result',
       id: message.id,
@@ -184,7 +199,16 @@ async function handleCall(message) {
     state.activeCalls.delete(message.id);
     updateBadge();
   }
+  reply.elapsed_ms = Math.round((performance.now() - started) * 100) / 100;
   if (!controller.signal.aborted) post(reply);
+  remember({ tool: message.tool, origin: reply.origin || needsSite || null, ok: reply.ok, at: Date.now(), ms: reply.elapsed_ms });
+}
+
+function remember(entry) {
+  state.activity.push(entry);
+  const extra = state.activity.length - settings.activityLimit;
+  if (extra > 0) state.activity.splice(0, extra);
+  changed();
 }
 
 function abortAll(reason) {
@@ -198,9 +222,8 @@ function abortAll(reason) {
 async function addPendingSite(origin, pattern) {
   if (!state.pendingSites.some((site) => site.origin === origin)) {
     state.pendingSites.push({ origin, pattern });
-    await chrome.storage.session.set({ pendingSites: state.pendingSites }).catch(() => {});
   }
-  updateBadge();
+  changed();
 }
 
 async function dropGrantedSites() {
@@ -209,8 +232,18 @@ async function dropGrantedSites() {
     if (!(await chrome.permissions.contains({ origins: [site.pattern] }))) kept.push(site);
   }
   state.pendingSites = kept;
-  await chrome.storage.session.set({ pendingSites: kept }).catch(() => {});
-  updateBadge();
+  changed();
+}
+
+function deny(origin) {
+  state.pendingSites = state.pendingSites.filter((site) => site.origin !== origin);
+  if (!state.deniedSites.includes(origin)) state.deniedSites.push(origin);
+  changed();
+}
+
+function undeny(origin) {
+  state.deniedSites = state.deniedSites.filter((other) => other !== origin);
+  changed();
 }
 
 async function setControl(enabled) {
@@ -221,7 +254,7 @@ async function setControl(enabled) {
     await detachAll();
   }
   post({ type: 'control', enabled });
-  updateBadge();
+  changed();
 }
 
 function updateBadge() {
@@ -241,7 +274,7 @@ function updateBadge() {
 }
 
 // ---------------------------------------------------------------------------
-// Popup
+// Side panel and settings page
 
 async function snapshot() {
   const granted = await chrome.permissions.getAll();
@@ -254,63 +287,165 @@ async function snapshot() {
     session: state.session,
     controlEnabled: state.controlEnabled,
     pendingSites: state.pendingSites,
+    deniedSites: state.deniedSites,
     allowedSites: (granted.origins || []).filter((origin) => /^https?:\/\//.test(origin)),
-    sharedTabIds: shared.map((tab) => tab.id),
+    sharedTabs: shared.map((tab) => ({ id: tab.id, title: tab.title || '', url: tab.url || tab.pendingUrl || '', active: tab.active })),
     attached: attachedCount(),
     activeCalls: state.activeCalls.size,
-    lastTool: state.lastTool,
+    activity: state.activity,
+    host: state.host,
   };
 }
 
-async function onPopup(message) {
+let changeTimer = null;
+
+/**
+ * Something the panel shows changed: refresh the badge, then (coalesced) persist the
+ * state for a restarted worker and push it to open panels.
+ */
+function changed() {
+  updateBadge();
+  if (changeTimer) return;
+  changeTimer = setTimeout(async () => {
+    changeTimer = null;
+    const view = await snapshot().catch(() => null);
+    if (!view) return;
+    await chrome.storage.session.set({
+      panelState: view,
+      pendingSites: state.pendingSites,
+      deniedSites: state.deniedSites,
+      activity: state.activity,
+      session: state.session,
+    }).catch(() => {});
+    for (const port of panels) {
+      try {
+        port.postMessage({ type: 'state', state: view });
+      } catch (_) {
+        panels.delete(port);
+      }
+    }
+  }, 50);
+}
+
+function fromOwnPage(sender) {
+  // Our own pages only (side panel, settings tab); never a script running in a web page.
+  return sender && sender.id === chrome.runtime.id && String(sender.url || '').startsWith(chrome.runtime.getURL(''));
+}
+
+async function onPanel(message) {
   switch (message.type) {
     case 'state':
-      return snapshot();
+      break;
     case 'stop':
       await setControl(false);
-      return snapshot();
+      break;
     case 'resume':
       await setControl(true);
-      return snapshot();
+      break;
     case 'reconnect':
       backoff = 1000;
       connect();
-      return snapshot();
+      break;
     case 'share': {
       const tab = await chrome.tabs.get(Number(message.tabId));
       await addToGroup(tab);
-      return snapshot();
+      break;
+    }
+    case 'activate': {
+      const tabId = Number(message.tabId);
+      if (await isShared(tabId)) {
+        const tab = await chrome.tabs.update(tabId, { active: true });
+        await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      break;
     }
     case 'sitesChanged':
       await dropGrantedSites();
-      return snapshot();
+      break;
+    case 'deny':
+      deny(String(message.origin || ''));
+      break;
+    case 'undeny':
+      undeny(String(message.origin || ''));
+      break;
     case 'pattern':
       return { pattern: sitePattern(new URL(message.url)) };
     default:
       return { error: 'unknown request' };
   }
+  return { state: await snapshot() };
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  // Only our own pages (the popup); never content running in a tab.
-  if (sender.id !== chrome.runtime.id || sender.tab || !String(sender.url || '').startsWith(chrome.runtime.getURL(''))) {
-    return false;
-  }
-  onPopup(message || {}).then(sendResponse, (error) => sendResponse({ error: String(error.message || error) }));
+  if (!fromOwnPage(sender)) return false;
+  ready
+    .then(() => onPanel(message || {}))
+    .then(sendResponse, (error) => sendResponse({ error: String(error.message || error) }));
   return true;
 });
 
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'panel' || !fromOwnPage(port.sender)) {
+    port.disconnect();
+    return;
+  }
+  panels.add(port);
+  port.onDisconnect.addListener(() => panels.delete(port));
+  port.onMessage.addListener(async (message) => {
+    if (message && message.type === 'sync') {
+      await ready;
+      port.postMessage({ type: 'state', state: await snapshot() });
+    }
+  });
+});
+
 chrome.permissions.onAdded.addListener(() => dropGrantedSites());
-chrome.permissions.onRemoved.addListener(() => updateBadge());
+chrome.permissions.onRemoved.addListener(() => changed());
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (panels.size && (info.title || info.url || info.groupId !== undefined || info.status === 'complete')) changed();
+});
+chrome.tabs.onActivated.addListener(() => panels.size && changed());
+chrome.tabs.onRemoved.addListener(() => panels.size && changed());
+
+// Tabs a shared tab opens (links with target=_blank, window.open) join the group.
+chrome.tabs.onCreated.addListener(async (tab) => {
+  if (!settings.autoGroup || tab.openerTabId === undefined) return;
+  await ready;
+  if (await isShared(tab.openerTabId)) {
+    await addToGroup(tab).catch(() => {});
+    changed();
+  }
+});
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.settings) {
+    settings = Settings.normalize(changes.settings.newValue);
+    if (state.activity.length > settings.activityLimit) {
+      state.activity.splice(0, state.activity.length - settings.activityLimit);
+      changed();
+    }
+  }
+});
+
+// The toolbar icon opens the side panel.
+function panelOnClick() {
+  chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+}
 
 async function init() {
+  panelOnClick();
+  settings = await Settings.load();
   const stored = await chrome.storage.local.get('controlEnabled').catch(() => ({}));
   if (stored.controlEnabled === false) state.controlEnabled = false;
-  const session = await chrome.storage.session.get('pendingSites').catch(() => ({}));
-  if (Array.isArray(session.pendingSites)) state.pendingSites = session.pendingSites;
+  // A restarted worker picks up where the previous one stopped.
+  const saved = await chrome.storage.session.get(['pendingSites', 'deniedSites', 'activity', 'session']).catch(() => ({}));
+  if (Array.isArray(saved.pendingSites)) state.pendingSites = saved.pendingSites;
+  if (Array.isArray(saved.deniedSites)) state.deniedSites = saved.deniedSites;
+  if (Array.isArray(saved.activity)) state.activity = saved.activity;
+  if (saved.session && saved.session.id) state.session = saved.session;
   chrome.alarms.create('d1v-reconnect', { periodInMinutes: 1 });
   connect();
-  updateBadge();
+  changed();
 }
 
 // Listeners are registered synchronously so events that woke the worker are not lost.
@@ -320,4 +455,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'd1v-reconnect') ready.then(() => !state.port && connect());
 });
 chrome.runtime.onStartup.addListener(() => ready.then(connect));
-chrome.runtime.onInstalled.addListener(() => ready.then(connect));
+chrome.runtime.onInstalled.addListener(() => ready.then(() => {
+  panelOnClick();
+  connect();
+}));

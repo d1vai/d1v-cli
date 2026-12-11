@@ -1,0 +1,362 @@
+{
+  "extName": {
+    "message": "Puente de navegador D1V",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "Permite que tu agente local de D1V trabaje en las pestañas que compartas con él, en tu propio Chrome.",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "Abrir el panel lateral de D1V",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "Puente de navegador D1V",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "Conectando con la extensión…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "Atrás",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "Configuración",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "Conexión",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "Puente, daemon, versión",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "Puente",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "Puente conectado",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "Puente desconectado",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "Puente no instalado",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "Instálalo desde una terminal y luego pulsa Reintentar:",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "Reintentar",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "Daemon de D1V",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "Daemon de D1V conectado",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "Conectando con el daemon de D1V…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "El daemon de D1V no está en ejecución",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "Daemon de D1V: desconocido",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "Abre la app de D1V o ejecuta «d1v daemon run» en una terminal.",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "Sesión",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "Ninguna sesión ha usado el navegador todavía.",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "trabajando…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "El agente solicita acceso a",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "Permite un sitio para que el agente pueda leerlo y actuar en él. Puedes revocarlo cuando quieras en Configuración › Sitios.",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "Permitir",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "Denegar",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "Pestañas del grupo D1V",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "Todavía no hay pestañas compartidas. Aquí aparecen las pestañas que abre el agente y las que arrastras al grupo «D1V».",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "activa",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "Compartir esta pestaña con el agente",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "Actividad",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "Todavía no hay acciones en el navegador.",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "error",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "Control del agente",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "Detener el control del agente",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "Reanudar el control del agente",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "El agente solo trabaja en el grupo de pestañas «D1V», en los sitios que hayas permitido.",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_one": {
+    "message": "Depurando {count} pestaña.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_many": {
+    "message": "Depurando {count} de pestañas.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "attachedCount_other": {
+    "message": "Depurando {count} pestañas.",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "El control del agente está detenido: se rechaza cualquier llamada al navegador y el agente no ve las herramientas.",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "Idioma",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "Idioma de la interfaz",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "Predeterminado del sistema",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "Sitios",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "Dónde puede trabajar el agente",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "Sitios permitidos",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "El agente solo puede leer estos sitios y actuar en ellos, y solo en pestañas del grupo D1V.",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "Ninguno todavía. El agente te preguntará cuando necesite un sitio.",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "Revocar",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "Denegados en esta sesión",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "Olvidar",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "Comportamiento",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "Capturas, pestañas, actividad",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "Capturas de pantalla",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "Formato",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "Calidad",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "JPEG y WebP ocupan mucho menos que PNG y el modelo los lee igual de bien. Las capturas grandes se reducen a un máximo de 1568 píxeles en el lado más largo.",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "Pestañas",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "Añadir al grupo D1V las pestañas abiertas desde pestañas compartidas",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "Cuando una página compartida abre una pestaña nueva (un enlace o una ventana emergente), el agente puede seguirla.",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "Acciones que se guardan en la actividad",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "El puente es un pequeño programa que Chrome inicia para la extensión. Regístralo en tus navegadores desde una terminal:",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "Copiar",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "Copiado",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "Navegador",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "Estado",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "registrado",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "no registrado",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "hay que reinstalar",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "Se mostrará cuando el puente se conecte.",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "Socket:",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "Extensión",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "ID de la extensión",
+    "description": "Label."
+  },
+  "version": {
+    "message": "Versión",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "Versión del puente",
+    "description": "Label."
+  },
+  "about": {
+    "message": "Información y privacidad",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "Qué puede hacer el agente y qué no",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "Privacidad",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "Esta extensión permite que un agente que se ejecuta en tu ordenador use tu Chrome, donde tienes sesión iniciada en el correo, el banco y tus herramientas de trabajo. Por eso su alcance es deliberadamente limitado:",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "Solo pestañas del grupo «D1V»: las que abrió el agente o las que pusiste tú. No puede ver el resto de tus pestañas.",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "Solo sitios que hayas permitido. Cuando necesita uno nuevo, te pregunta, y puedes revocar cualquier sitio en cualquier momento.",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "Nunca la configuración del navegador, las páginas de extensiones, los archivos locales ni Chrome Web Store, y nunca escribe en campos de contraseña.",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "Las acciones que cambian algo (hacer clic, escribir, navegar, ejecutar scripts) pasan primero por las reglas de aprobación de D1V.",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "«Detener el control del agente» lo corta al instante: las llamadas en curso se detienen, las nuevas se rechazan y el agente deja de ver las herramientas del navegador.",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "Lo que el agente lee de una página se marca como datos no fiables, así que el texto de una página no puede darle instrucciones.",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "Todo se queda en este ordenador: la extensión solo se comunica con el programa local de D1V y no carga nada de internet.",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "Fuera de la protección: otra extensión maliciosa con acceso al depurador, una cuenta del ordenador comprometida o una acción que aprobaste y cuyo efecto no esperabas.",
+    "description": "Limits of the protection."
+  }
+}

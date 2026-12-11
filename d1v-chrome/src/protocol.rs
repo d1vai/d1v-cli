@@ -19,7 +19,16 @@ pub enum DaemonState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToExtension {
     /// Sent once when the bridge starts.
-    Welcome { version: String, tools: Vec<String> },
+    Welcome {
+        version: String,
+        tools: Vec<String>,
+        /// The daemon socket the bridge connects to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket: Option<String>,
+        /// Where the bridge is registered, per browser (for the settings page).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        browsers: Vec<BrowserState>,
+    },
     Status {
         daemon: DaemonState,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -30,6 +39,8 @@ pub enum ToExtension {
         session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emoji: Option<String>,
     },
     Call {
         id: u64,
@@ -39,6 +50,16 @@ pub enum ToExtension {
     },
     /// The daemon stopped waiting for this call; abandon it.
     Cancel { id: u64, reason: String },
+}
+
+/// Whether one browser knows the bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserState {
+    pub browser: String,
+    pub name: String,
+    pub detected: bool,
+    pub installed: bool,
+    pub ok: bool,
 }
 
 /// Extension → bridge.
@@ -57,12 +78,17 @@ pub enum FromExtension {
         ok: bool,
         #[serde(default)]
         output: String,
-        /// Base64 PNG.
+        /// Base64 image (PNG, JPEG or WebP: see `image_mime`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         image: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_mime: Option<String>,
         /// Origin of the page the output was read from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         origin: Option<String>,
+        /// Time the extension spent on the call, from receiving it to replying.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elapsed_ms: Option<f64>,
     },
     /// The user pressed "Stop agent control" (false) or resumed it (true).
     Control {
@@ -138,6 +164,29 @@ mod tests {
                 ..
             }
         ));
+        let shot: FromExtension = serde_json::from_value(json!({"type": "result", "id": 4,
+            "ok": true, "image": "AAAA", "image_mime": "image/jpeg", "elapsed_ms": 12.5}))
+        .unwrap();
+        assert!(matches!(
+            shot,
+            FromExtension::Result { image_mime: Some(ref mime), elapsed_ms: Some(ms), .. }
+                if mime == "image/jpeg" && ms == 12.5
+        ));
+        let welcome = serde_json::to_value(ToExtension::Welcome {
+            version: "1".into(),
+            tools: vec![],
+            socket: Some("/tmp/d1vd.sock".into()),
+            browsers: vec![BrowserState {
+                browser: "chrome".into(),
+                name: "Google Chrome".into(),
+                detected: true,
+                installed: true,
+                ok: true,
+            }],
+        })
+        .unwrap();
+        assert_eq!(welcome["browsers"][0]["ok"], true);
+        assert_eq!(welcome["socket"], "/tmp/d1vd.sock");
         let hello: FromExtension = serde_json::from_value(json!({"type": "hello"})).unwrap();
         assert_eq!(
             hello,

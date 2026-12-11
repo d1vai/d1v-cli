@@ -1,0 +1,354 @@
+{
+  "extName": {
+    "message": "D1V ブラウザブリッジ",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "ローカルの D1V エージェントが、あなたの Chrome で共有したタブを操作できるようにします。",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "D1V サイドパネルを開く",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "D1V ブラウザブリッジ",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "拡張機能に接続しています…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "戻る",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "設定",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "接続",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "ブリッジ、デーモン、バージョン",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "ブリッジ",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "ブリッジ接続済み",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "ブリッジ切断",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "ブリッジ未インストール",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "ターミナルでインストールしてから「再試行」を押してください：",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "再試行",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "D1V デーモン",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "D1V デーモン接続済み",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "D1V デーモンに接続しています…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "D1V デーモンが起動していません",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "D1V デーモン：不明",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "D1V アプリを起動するか、ターミナルで「d1v daemon run」を実行してください。",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "セッション",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "まだブラウザを使用したセッションはありません。",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "実行中…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "エージェントからのリクエスト",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "サイトを許可すると、エージェントはそのサイトを読み取って操作できます。許可は「設定 › サイト」でいつでも取り消せます。",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "許可",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "拒否",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "D1V グループのタブ",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "共有中のタブはまだありません。エージェントが開いたタブや、「D1V」グループにドラッグしたタブがここに表示されます。",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "アクティブ",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "このタブをエージェントと共有",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "アクティビティ",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "ブラウザ操作はまだありません。",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "失敗",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "エージェントの操作",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "エージェントの操作を停止",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "エージェントの操作を再開",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "エージェントは「D1V」タブグループ内の、許可したサイトでのみ動作します。",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_other": {
+    "message": "{count} 個のタブをデバッグ中です。",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "エージェントの操作は停止中です。ブラウザへの呼び出しはすべて拒否され、ツールもエージェントから見えなくなっています。",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "言語",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "表示言語",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "システムのデフォルト",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "サイト",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "エージェントが動作できる場所",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "許可したサイト",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "エージェントが読み取り・操作できるのはこれらのサイトだけで、それも D1V グループのタブ内に限られます。",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "まだありません。サイトが必要になるとエージェントが確認します。",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "取り消す",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "このセッションで拒否",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "削除",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "動作",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "スクリーンショット、タブ、アクティビティ",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "スクリーンショット",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "形式",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "画質",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "JPEG と WebP は PNG よりはるかに小さく、モデルの読み取り精度も変わりません。大きなスクリーンショットは長辺が最大 1568 ピクセルになるよう縮小されます。",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "タブ",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "共有タブから開いたタブを D1V グループに追加",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "共有中のページが新しいタブ（リンクやポップアップ）を開いたとき、エージェントがそれを追えるようにします。",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "アクティビティに残す操作の件数",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "ブリッジは、Chrome がこの拡張機能のために起動する小さなプログラムです。ターミナルからブラウザに登録してください：",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "コピー",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "コピーしました",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "ブラウザ",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "状態",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "登録済み",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "未登録",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "再インストールが必要",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "ブリッジが接続されると表示されます。",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "ソケット：",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "拡張機能",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "拡張機能 ID",
+    "description": "Label."
+  },
+  "version": {
+    "message": "バージョン",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "ブリッジのバージョン",
+    "description": "Label."
+  },
+  "about": {
+    "message": "概要とプライバシー",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "エージェントにできること・できないこと",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "プライバシー",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "この拡張機能は、あなたのコンピュータで動くエージェントに、メールや銀行、仕事のツールにログインしている Chrome を使わせます。そのため、あえて権限を狭くしています：",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "対象は「D1V」タブグループ内のタブだけです。エージェントが開いたタブか、あなたが入れたタブです。それ以外のタブは見えません。",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "対象は許可したサイトだけです。新しいサイトが必要なときは確認を求め、許可はいつでも取り消せます。",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "ブラウザの設定、拡張機能のページ、ローカルファイル、Chrome ウェブストアには一切アクセスせず、パスワード欄に入力することもありません。",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "何かを変更する操作（クリック、入力、ページ移動、スクリプトの実行）は、まず D1V の承認ルールを通ります。",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "「エージェントの操作を停止」を押すとすぐに遮断されます。実行中の呼び出しは止まり、新しい呼び出しは拒否され、エージェントからブラウザツールが見えなくなります。",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "エージェントがページから読み取った内容は信頼できないデータとして扱われるため、ページ上のテキストがエージェントに指示を与えることはできません。",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "すべてはこのコンピュータ内で完結します。拡張機能はローカルの D1V プログラムとだけ通信し、インターネットから何も読み込みません。",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "対象外：デバッガ権限を持つ別の悪意ある拡張機能、乗っ取られたコンピュータのアカウント、承認したものの予想外の結果になった操作。",
+    "description": "Limits of the protection."
+  }
+}

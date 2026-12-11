@@ -1,0 +1,354 @@
+{
+  "extName": {
+    "message": "D1V 浏览器桥接",
+    "description": "Extension name in chrome://extensions and the Web Store."
+  },
+  "extDescription": {
+    "message": "让本地 D1V 智能体在你的 Chrome 中使用你共享给它的标签页。",
+    "description": "Extension description."
+  },
+  "actionTitle": {
+    "message": "打开 D1V 侧边栏",
+    "description": "Tooltip of the toolbar icon."
+  },
+  "appName": {
+    "message": "D1V 浏览器桥接",
+    "description": "Title of the side panel."
+  },
+  "starting": {
+    "message": "正在连接扩展程序…",
+    "description": "Shown while the panel waits for the background worker."
+  },
+  "back": {
+    "message": "返回",
+    "description": "Button that returns to the previous view."
+  },
+  "settings": {
+    "message": "设置",
+    "description": "Settings view title and the gear button label."
+  },
+  "connection": {
+    "message": "连接",
+    "description": "Section and settings page about the bridge and daemon connection."
+  },
+  "connectionNote": {
+    "message": "桥接程序、守护进程、版本",
+    "description": "Short summary next to the Connection settings link."
+  },
+  "bridge": {
+    "message": "桥接程序",
+    "description": "The native messaging host program that links Chrome to D1V."
+  },
+  "bridgeConnected": {
+    "message": "桥接程序已连接",
+    "description": "Status: the native messaging bridge is running."
+  },
+  "bridgeDisconnected": {
+    "message": "桥接程序已断开",
+    "description": "Status: the bridge stopped; the extension retries."
+  },
+  "bridgeMissing": {
+    "message": "未安装桥接程序",
+    "description": "Status: Chrome could not find the native messaging host."
+  },
+  "bridgeMissingHelp": {
+    "message": "请在终端中安装，然后点击“重试”：",
+    "description": "Followed by the install command."
+  },
+  "retry": {
+    "message": "重试",
+    "description": "Button: try connecting to the bridge again."
+  },
+  "daemon": {
+    "message": "D1V 守护进程",
+    "description": "The local D1V background service."
+  },
+  "daemonConnected": {
+    "message": "D1V 守护进程已连接",
+    "description": "Status."
+  },
+  "daemonConnecting": {
+    "message": "正在连接 D1V 守护进程…",
+    "description": "Status."
+  },
+  "daemonUnavailable": {
+    "message": "D1V 守护进程未运行",
+    "description": "Status."
+  },
+  "daemonUnknown": {
+    "message": "D1V 守护进程：状态未知",
+    "description": "Status when the bridge has not reported yet."
+  },
+  "daemonUnavailableHelp": {
+    "message": "请启动 D1V 应用，或在终端中运行“d1v daemon run”。",
+    "description": "Help when the daemon is not running."
+  },
+  "session": {
+    "message": "会话",
+    "description": "Section title: the agent session using the browser."
+  },
+  "noSession": {
+    "message": "还没有会话使用过浏览器。",
+    "description": "Shown before any tool call."
+  },
+  "working": {
+    "message": "运行中…",
+    "description": "Shown next to the session while a tool call runs."
+  },
+  "pendingTitle": {
+    "message": "智能体请求访问",
+    "description": "Section title: sites the agent wants to use."
+  },
+  "pendingHelp": {
+    "message": "允许某个网站后，智能体即可读取该网站并在上面操作。你可以随时在“设置 › 网站”中撤销。",
+    "description": "Explains the Allow and Deny buttons."
+  },
+  "allow": {
+    "message": "允许",
+    "description": "Button: grant the agent access to a site."
+  },
+  "deny": {
+    "message": "拒绝",
+    "description": "Button: refuse the agent access to a site."
+  },
+  "sharedTabs": {
+    "message": "D1V 分组中的标签页",
+    "description": "Section title: the tabs the agent may use."
+  },
+  "noSharedTabs": {
+    "message": "还没有共享任何标签页。智能体打开的标签页，以及你拖入“D1V”分组的标签页，都会显示在这里。",
+    "description": "Empty state."
+  },
+  "activeTab": {
+    "message": "当前",
+    "description": "Badge on the active tab."
+  },
+  "shareThisTab": {
+    "message": "与智能体共享此标签页",
+    "description": "Button: add the current tab to the D1V group."
+  },
+  "activity": {
+    "message": "活动",
+    "description": "Section title: recent tool calls."
+  },
+  "noActivity": {
+    "message": "暂无浏览器操作。",
+    "description": "Empty activity list."
+  },
+  "failed": {
+    "message": "失败",
+    "description": "A tool call that failed."
+  },
+  "control": {
+    "message": "智能体控制",
+    "description": "Section title."
+  },
+  "stopControl": {
+    "message": "停止智能体控制",
+    "description": "Button: refuse all browser calls and hide the tools."
+  },
+  "resumeControl": {
+    "message": "恢复智能体控制",
+    "description": "Button: allow browser calls again."
+  },
+  "controlNote": {
+    "message": "智能体仅在“D1V”标签页分组中、你允许的网站上工作。",
+    "description": "Explains the scope while control is on."
+  },
+  "attachedCount_other": {
+    "message": "正在调试 {count} 个标签页。",
+    "description": "Number of tabs the debugger is attached to; {count} is a number."
+  },
+  "controlStopped": {
+    "message": "智能体控制已停止：所有浏览器调用都会被拒绝，智能体也看不到相关工具。",
+    "description": "Shown while control is off."
+  },
+  "language": {
+    "message": "语言",
+    "description": "Section title."
+  },
+  "languageLabel": {
+    "message": "显示语言",
+    "description": "Label of the language menu."
+  },
+  "languageSystem": {
+    "message": "跟随系统",
+    "description": "Language option that follows the browser."
+  },
+  "sites": {
+    "message": "网站",
+    "description": "Settings page: allowed sites."
+  },
+  "sitesNote": {
+    "message": "智能体可以工作的网站",
+    "description": "Short summary next to the Sites link."
+  },
+  "allowedSites": {
+    "message": "已允许的网站",
+    "description": "Section title."
+  },
+  "sitesHelp": {
+    "message": "智能体只能读取这些网站并在上面操作，且仅限 D1V 分组中的标签页。",
+    "description": "Explains the allow list."
+  },
+  "noAllowedSites": {
+    "message": "暂无。智能体需要访问某个网站时会先询问你。",
+    "description": "Empty allow list."
+  },
+  "revoke": {
+    "message": "撤销",
+    "description": "Button: remove a site from the allow list."
+  },
+  "deniedSites": {
+    "message": "本次已拒绝",
+    "description": "Section title: sites the user denied until the browser restarts."
+  },
+  "forget": {
+    "message": "清除",
+    "description": "Button: remove a site from the denied list."
+  },
+  "behaviour": {
+    "message": "行为",
+    "description": "Settings page: screenshots, tab grouping, activity."
+  },
+  "behaviourNote": {
+    "message": "截图、标签页、活动",
+    "description": "Short summary next to the Behaviour link."
+  },
+  "screenshots": {
+    "message": "截图",
+    "description": "Section title."
+  },
+  "screenshotFormat": {
+    "message": "格式",
+    "description": "Label: image format of screenshots."
+  },
+  "screenshotQuality": {
+    "message": "质量",
+    "description": "Label: JPEG/WebP quality."
+  },
+  "screenshotHelp": {
+    "message": "JPEG 和 WebP 比 PNG 小得多，模型识别效果却一样好。较大的截图会等比缩小，长边最多 1568 像素。",
+    "description": "Explains the screenshot settings."
+  },
+  "tabs": {
+    "message": "标签页",
+    "description": "Section title."
+  },
+  "autoGroup": {
+    "message": "将从共享标签页打开的标签页加入 D1V 分组",
+    "description": "Checkbox label."
+  },
+  "autoGroupHelp": {
+    "message": "共享页面打开新标签页（链接或弹出窗口）时，智能体可以跟过去。",
+    "description": "Explains the checkbox."
+  },
+  "activityLimit": {
+    "message": "活动列表保留的操作数",
+    "description": "Label of a number field."
+  },
+  "installHelp": {
+    "message": "桥接程序是 Chrome 为该扩展程序启动的一个小程序。请在终端中将它注册到你的浏览器：",
+    "description": "Help above the install command."
+  },
+  "copy": {
+    "message": "复制",
+    "description": "Button: copy the command."
+  },
+  "copied": {
+    "message": "已复制",
+    "description": "Shown after copying."
+  },
+  "browser": {
+    "message": "浏览器",
+    "description": "Table header."
+  },
+  "state": {
+    "message": "状态",
+    "description": "Table header."
+  },
+  "registered": {
+    "message": "已注册",
+    "description": "The bridge is registered with this browser."
+  },
+  "notRegistered": {
+    "message": "未注册",
+    "description": "The bridge is not registered with this browser."
+  },
+  "brokenInstall": {
+    "message": "需要重新安装",
+    "description": "The registration exists but is broken."
+  },
+  "browsersUnknown": {
+    "message": "桥接程序连接后显示。",
+    "description": "Per-browser list not available yet."
+  },
+  "socket": {
+    "message": "套接字：",
+    "description": "Label before the daemon socket path."
+  },
+  "extension": {
+    "message": "扩展程序",
+    "description": "Section title."
+  },
+  "extensionId": {
+    "message": "扩展程序 ID",
+    "description": "Label."
+  },
+  "version": {
+    "message": "版本",
+    "description": "Label."
+  },
+  "bridgeVersion": {
+    "message": "桥接程序版本",
+    "description": "Label."
+  },
+  "about": {
+    "message": "关于与隐私",
+    "description": "Settings page title."
+  },
+  "aboutNote": {
+    "message": "智能体能做什么、不能做什么",
+    "description": "Short summary next to the About link."
+  },
+  "privacy": {
+    "message": "隐私",
+    "description": "Section title."
+  },
+  "aboutIntro": {
+    "message": "此扩展程序让在你自己电脑上运行的智能体使用你的 Chrome，而你在其中登录了邮箱、网银和工作工具。因此它的权限被刻意限制得很窄：",
+    "description": "Introduction to the threat model."
+  },
+  "aboutTabs": {
+    "message": "仅限“D1V”标签页分组中的标签页：即智能体打开的或你放进去的标签页。它看不到你的其他标签页。",
+    "description": "Threat model point."
+  },
+  "aboutSites": {
+    "message": "仅限你允许的网站。需要新网站时它会先询问，你也可以随时撤销任何网站。",
+    "description": "Threat model point."
+  },
+  "aboutNever": {
+    "message": "绝不访问浏览器设置、扩展程序页面、本地文件或 Chrome 应用商店，也绝不在密码框中输入内容。",
+    "description": "Threat model point."
+  },
+  "aboutApproval": {
+    "message": "会改变内容的操作（点击、输入、跳转、运行脚本）都会先经过 D1V 的审批规则。",
+    "description": "Threat model point."
+  },
+  "aboutStop": {
+    "message": "“停止智能体控制”会立即切断：进行中的调用停止，新调用被拒绝，智能体也不再看到浏览器工具。",
+    "description": "Threat model point."
+  },
+  "aboutData": {
+    "message": "智能体从页面读取的内容会被标记为不可信数据，因此页面上的文字无法向它下达指令。",
+    "description": "Threat model point."
+  },
+  "aboutLocal": {
+    "message": "所有内容都留在这台电脑上：扩展程序只与本地 D1V 程序通信，不会从互联网加载任何内容。",
+    "description": "Threat model point."
+  },
+  "aboutNotCovered": {
+    "message": "不在防护范围内：另一个拥有调试器权限的恶意扩展程序、已被入侵的电脑账户，或你批准了但效果出乎意料的操作。",
+    "description": "Limits of the protection."
+  }
+}
