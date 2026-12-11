@@ -467,6 +467,48 @@ mod tests {
     }
 
     #[test]
+    fn the_extension_key_gives_the_pinned_id_and_asks_for_sites_at_runtime() {
+        use base64::Engine;
+        use sha2::Digest;
+
+        let manifest: Value =
+            serde_json::from_str(include_str!("../extension/manifest.json")).unwrap();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(manifest["key"].as_str().unwrap())
+            .unwrap();
+        let hash = sha2::Sha256::digest(&der);
+        let id: String = hash[..16]
+            .iter()
+            .flat_map(|byte| [byte >> 4, byte & 0xf])
+            .map(|nibble| (b'a' + nibble) as char)
+            .collect();
+        assert_eq!(id, EXTENSION_ID);
+
+        assert_eq!(manifest["manifest_version"], 3);
+        let permissions: Vec<&str> = manifest["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for needed in [
+            "nativeMessaging",
+            "tabs",
+            "tabGroups",
+            "scripting",
+            "debugger",
+            "activeTab",
+        ] {
+            assert!(permissions.contains(&needed), "{needed}");
+        }
+        assert!(
+            manifest.get("host_permissions").is_none(),
+            "no host access up front"
+        );
+        assert!(!include_str!("../extension/manifest.json").contains("<all_urls>"));
+    }
+
+    #[test]
     fn only_the_d1v_extension_origin_is_accepted() {
         assert!(origin_allowed(
             &format!("chrome-extension://{EXTENSION_ID}/"),
