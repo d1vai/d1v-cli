@@ -42,7 +42,7 @@ impl SessionStore for MemStore {
     fn create_session(&self, new: NewSession) -> Result<SessionInfo> {
         let now = now_ms();
         let info = SessionInfo {
-            id: new_id("ses"),
+            id: new.id.unwrap_or_else(|| new_id("ses")),
             title: new.title,
             cwd: new.cwd,
             parent_id: new.parent_id,
@@ -51,6 +51,8 @@ impl SessionStore for MemStore {
             engine: new.engine,
             provider: new.provider,
             model: new.model,
+            effort: new.effort,
+            worktree: new.worktree,
             color: 0,
             last_seq: 0,
             created_at: now,
@@ -103,6 +105,9 @@ impl SessionStore for MemStore {
         }
         if let Some(model) = patch.model {
             session.model = model;
+        }
+        if let Some(effort) = patch.effort {
+            session.effort = effort;
         }
         session.updated_at = now_ms();
         Ok(session.clone())

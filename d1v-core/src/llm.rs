@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use d1v_proto::{StreamChannel, ToolDescriptor, Usage};
+use d1v_proto::{Effort, StreamChannel, ToolDescriptor, Usage};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::CancellationToken;
@@ -71,6 +71,9 @@ pub struct ChatRequest {
     pub max_output_tokens: u32,
     /// Only sent when tools are listed and the choice is not [`ToolChoice::Auto`].
     pub tool_choice: ToolChoice,
+    /// Reasoning effort. Each client maps it to its protocol's field and sends nothing
+    /// when the model does not support it.
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

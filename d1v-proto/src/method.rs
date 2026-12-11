@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    Decision, Delivery, Engine, Event, Grant, PermissionPreset, SessionId, SessionInfo, TaskId,
-    TaskInfo, TaskKind, TaskState,
+    Decision, Delivery, Effort, Engine, Event, Grant, PermissionPreset, SessionId, SessionInfo,
+    TaskId, TaskInfo, TaskKind, TaskState,
 };
 
 pub mod methods {
@@ -33,6 +33,9 @@ pub mod methods {
     pub const GRANTS_LIST: &str = "grants.list";
     pub const GRANTS_REVOKE: &str = "grants.revoke";
     pub const PROVIDERS_REGISTER: &str = "providers.register";
+    pub const MODELS_LIST: &str = "models.list";
+    pub const ENV_STATUS: &str = "env.status";
+    pub const ENV_MERGE: &str = "env.merge";
 }
 
 pub mod notifications {
@@ -85,6 +88,12 @@ pub struct SessionsCreateParams {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// Work in a new git worktree of the repository containing `cwd`, on a branch of
+    /// its own. `cwd` must be inside a git repository.
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -123,6 +132,8 @@ pub struct SessionsUpdateParams {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
 }
 
 /// Subscribes this connection. Durable events after `after_seq` are replayed first,
@@ -253,4 +264,113 @@ pub struct SessionsListResult {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TasksListResult {
     pub tasks: Vec<TaskInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelsListParams {
+    /// Folder whose project environment (`.env` with a PAI key) is offered; `None` when
+    /// no folder is chosen yet.
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+/// Where a provider entry comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// The project's PAI key in the folder's `.env`.
+    Pai,
+    /// A profile in `providers.json`.
+    Profile,
+}
+
+/// The wire protocol a provider is spoken with.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProtocol {
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelEntry {
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The model accepts a reasoning effort (`low`, `medium`, `high`).
+    #[serde(default)]
+    pub supports_effort: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderModels {
+    /// Profile id; `None` for the project's PAI key.
+    pub id: Option<String>,
+    pub name: String,
+    pub kind: ProviderKind,
+    pub available: bool,
+    /// Why the provider is unavailable.
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub protocol: ModelProtocol,
+    pub models: Vec<ModelEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DefaultModel {
+    pub provider: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelsListResult {
+    pub providers: Vec<ProviderModels>,
+    pub default: DefaultModel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvStatusParams {
+    pub cwd: String,
+}
+
+/// The project environment of a folder. Key names only, never values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvStatusResult {
+    pub env_file: bool,
+    pub project_id: Option<String>,
+    pub has_pai_key: bool,
+    pub keys: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvVariable {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvMergeMode {
+    /// Adds missing keys and fills empty ones; never overwrites a non-empty value.
+    #[default]
+    Fill,
+    /// Also overwrites existing keys with the given (cloud-provisioned) values.
+    Replace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EnvMergeParams {
+    pub cwd: String,
+    pub variables: Vec<EnvVariable>,
+    #[serde(default)]
+    pub mode: EnvMergeMode,
+}
+
+/// Key names only.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct EnvMergeResult {
+    pub added: Vec<String>,
+    pub replaced: Vec<String>,
+    pub kept: Vec<String>,
 }

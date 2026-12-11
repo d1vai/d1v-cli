@@ -6,7 +6,9 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod catalog;
 pub mod compaction;
+pub mod effort;
 pub mod history;
 pub mod openai;
 pub mod prompt;
@@ -18,6 +20,7 @@ pub mod wrap_up;
 
 pub use agent::{Agent, AgentConfig};
 pub use anthropic::{AnthropicAuth, AnthropicClient, AnthropicOptions};
+pub use effort::{ClaudeThinking, claude_thinking, supports_effort};
 pub use openai::{MaxTokensField, OpenAiClient, OpenAiOptions};
 pub use responses::{ResponsesClient, ResponsesOptions};
 

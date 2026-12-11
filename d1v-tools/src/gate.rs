@@ -187,10 +187,11 @@ pub fn journal(
         .map(|error| format!("\n(warning: the change could not be journaled for undo: {error})"))
 }
 
-/// The preset that applies to this call: read-only agents act as `ReadOnly`.
+/// The preset that applies to this call: read-only agents act as `ReadOnly`. Read from
+/// the session at every call, so a preset the user changes mid-turn applies at once.
 pub fn effective_preset(ctx: &ToolContext) -> PermissionPreset {
     if ctx.may_write {
-        ctx.preset
+        ctx.current_preset()
     } else {
         PermissionPreset::ReadOnly
     }

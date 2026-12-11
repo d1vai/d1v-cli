@@ -33,12 +33,38 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     pub model: String,
+    /// Reasoning effort for models that support it; `None` leaves the provider default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+    /// True when `cwd` is a git worktree the daemon created for this session.
+    #[serde(default)]
+    pub worktree: bool,
     /// Stable index into the client's tag palette, so a session keeps its colour.
     pub color: u8,
     /// Last event sequence number in this session.
     pub last_seq: u64,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+/// How hard a reasoning model thinks before it answers.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// The wire word every provider uses: `low`, `medium` or `high`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+        }
+    }
 }
 
 /// Who wrote a session's title.
@@ -164,6 +190,8 @@ mod tests {
             engine: Engine::Native,
             provider: None,
             model: "kimi-k2.6".into(),
+            effort: Some(Effort::High),
+            worktree: true,
             color: 3,
             last_seq: 12,
             created_at: 1,
@@ -178,6 +206,8 @@ mod tests {
         assert_eq!(value["title_source"], "auto");
         assert_eq!(value["project_root"], "/Users/me/app");
         assert_eq!(value["branch"], "main");
+        assert_eq!(value["effort"], "high");
+        assert_eq!(value["worktree"], true);
         let back: SessionInfo = serde_json::from_value(value).unwrap();
         assert_eq!(back, sample());
 
@@ -186,12 +216,16 @@ mod tests {
             project_root: None,
             branch: None,
             title_source: TitleSource::Placeholder,
+            effort: None,
+            worktree: false,
             ..sample()
         };
         let value = serde_json::to_value(&bare).unwrap();
         assert!(value.get("emoji").is_none());
         assert!(value.get("project_root").is_none());
         assert!(value.get("branch").is_none());
+        assert!(value.get("effort").is_none());
+        assert_eq!(value["worktree"], false);
         assert_eq!(value["title_source"], "placeholder");
     }
 
@@ -205,6 +239,8 @@ mod tests {
         let info: SessionInfo = serde_json::from_value(old).unwrap();
         assert_eq!(info.title_source, TitleSource::Placeholder);
         assert_eq!(info.emoji, None);
+        assert_eq!(info.effort, None);
+        assert!(!info.worktree);
         assert_eq!(
             serde_json::from_str::<TitleSource>("\"user\"").unwrap(),
             TitleSource::User

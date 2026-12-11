@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::thread;
 
 use d1v_proto::{
-    Decision, Engine, Lifetime, Origin, PermissionPreset, TaskKind, ToolStatus, Usage, Wake,
+    Decision, Effort, Engine, Lifetime, Origin, PermissionPreset, TaskKind, ToolStatus, Usage, Wake,
 };
 
 use super::*;
@@ -1246,8 +1246,11 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 3);
+    assert_eq!(MIGRATIONS.len(), 4);
     let old = store.session("ses_old").unwrap();
+    // Version 4: no effort and no worktree for sessions from before.
+    assert_eq!(old.effort, None);
+    assert!(!old.worktree);
     assert_eq!(old.title, "project-dir");
     // Titles from before generated titles are kept as the user's.
     assert_eq!(old.title_source, TitleSource::User);
@@ -1273,4 +1276,57 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
         )
         .unwrap();
     assert_eq!(after.title, "project-dir");
+}
+
+#[test]
+fn stores_effort_and_worktree_sessions() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let id = d1v_core::new_id("ses");
+    let created = store
+        .create_session(NewSession {
+            id: Some(id.clone()),
+            title: "Isolated".into(),
+            cwd: "/data/worktrees/x".into(),
+            project_root: Some("/work/repo".into()),
+            branch: Some("d1v/isolated".into()),
+            model: "m".into(),
+            effort: Some(Effort::Medium),
+            worktree: true,
+            worktree_base: Some("abc123".into()),
+            ..NewSession::default()
+        })
+        .unwrap();
+    assert_eq!(created.id, id);
+    assert_eq!(created.effort, Some(Effort::Medium));
+    assert!(created.worktree);
+    assert_eq!(store.session(&id).unwrap(), created);
+    assert_eq!(store.worktree_base(&id).unwrap().as_deref(), Some("abc123"));
+
+    let high = store
+        .update_session(
+            &id,
+            SessionPatch {
+                effort: Some(Some(Effort::High)),
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(high.effort, Some(Effort::High));
+    let cleared = store
+        .update_session(
+            &id,
+            SessionPatch {
+                effort: Some(None),
+                ..SessionPatch::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cleared.effort, None);
+    assert!(cleared.worktree);
+
+    let plain = new_session(&store, "plain");
+    assert!(!plain.worktree);
+    assert_eq!(plain.effort, None);
+    assert_eq!(store.worktree_base(&plain.id).unwrap(), None);
+    assert!(store.worktree_base("ses_missing").is_err());
 }

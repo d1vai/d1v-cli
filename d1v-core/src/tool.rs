@@ -21,6 +21,19 @@ pub struct ToolContext {
     pub services: Services,
 }
 
+impl ToolContext {
+    /// The session's permission preset as stored now, so a change the user makes during
+    /// a turn applies to the next tool call. Falls back to the preset the call started
+    /// with when the session cannot be read.
+    pub fn current_preset(&self) -> PermissionPreset {
+        self.services
+            .store
+            .session(&self.session_id)
+            .map(|session| session.preset)
+            .unwrap_or(self.preset)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolOutput {
     pub status: ToolStatus,

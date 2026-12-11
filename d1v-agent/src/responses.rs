@@ -204,6 +204,9 @@ pub(crate) fn build_body(
         body["include"] = json!(["reasoning.encrypted_content"]);
         body["reasoning"] = json!({ "summary": "auto" });
     }
+    if let Some(effort) = crate::effort::effort_for(&request.model, request.effort) {
+        body["reasoning"]["effort"] = json!(effort.as_str());
+    }
     if request.max_output_tokens > 0 {
         body["max_output_tokens"] = json!(request.max_output_tokens);
     }
@@ -856,6 +859,7 @@ mod tests {
             tools: tools(),
             max_output_tokens: 500,
             tool_choice: ToolChoice::Tool("read".into()),
+            effort: None,
         };
         let body = build_body(
             &request,
@@ -1074,5 +1078,47 @@ mod tests {
             errors[4]
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn effort_maps_to_reasoning_effort() {
+        let request = |model: &str, effort| ChatRequest {
+            model: model.into(),
+            messages: vec![ChatMessage::User { text: "u".into() }],
+            effort,
+            ..ChatRequest::default()
+        };
+        let body = build_body(
+            &request("gpt-5", Some(d1v_proto::Effort::Medium)),
+            &ResponsesOptions::default(),
+            &ReplayMemo::default(),
+        );
+        assert_eq!(
+            body["reasoning"],
+            json!({"summary": "auto", "effort": "medium"})
+        );
+        // Without summaries the effort still goes in `reasoning`.
+        let options = ResponsesOptions {
+            reasoning: false,
+            ..ResponsesOptions::default()
+        };
+        let body = build_body(
+            &request("o3", Some(d1v_proto::Effort::Low)),
+            &options,
+            &ReplayMemo::default(),
+        );
+        assert_eq!(body["reasoning"], json!({"effort": "low"}));
+        let body = build_body(
+            &request("gpt-4.1", Some(d1v_proto::Effort::High)),
+            &options,
+            &ReplayMemo::default(),
+        );
+        assert!(body.get("reasoning").is_none(), "{body}");
+        let body = build_body(
+            &request("gpt-5", None),
+            &ResponsesOptions::default(),
+            &ReplayMemo::default(),
+        );
+        assert_eq!(body["reasoning"], json!({"summary": "auto"}));
     }
 }

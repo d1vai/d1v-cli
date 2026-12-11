@@ -1,6 +1,7 @@
 //! The d1v local daemon. See `docs/local-daemon/ARCHITECTURE.md`.
 
 pub mod approvals;
+pub mod env;
 pub mod external;
 pub mod hub;
 pub mod models;
@@ -8,6 +9,7 @@ pub mod rpc;
 pub mod runner;
 pub mod server;
 pub mod titles;
+pub mod worktree;
 
 use std::{
     sync::{Arc, OnceLock, Weak},
@@ -168,6 +170,8 @@ impl Daemon {
             approvals,
             externals,
             control: runner.clone(),
+            models: models.clone(),
+            paths: paths.clone(),
             default_model: String::new(),
         });
         let listener = server::bind(&paths.socket())?;

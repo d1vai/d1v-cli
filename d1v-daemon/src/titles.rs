@@ -119,7 +119,12 @@ impl Titles {
         let Ok(session) = self.store.session(session_id) else {
             return;
         };
-        let meta = git_meta(Path::new(&session.cwd));
+        let mut meta = git_meta(Path::new(&session.cwd));
+        // A worktree session belongs to the repository it was made from, not to the
+        // worktree's own top directory.
+        if session.worktree {
+            meta.project_root = session.project_root.clone();
+        }
         if meta.project_root != session.project_root || meta.branch != session.branch {
             let patch = SessionPatch {
                 project_root: Some(meta.project_root),
@@ -285,6 +290,7 @@ impl Titles {
             tools: Vec::new(),
             max_output_tokens: MAX_OUTPUT_TOKENS.min(model.max_output_tokens.max(1)),
             tool_choice: Default::default(),
+            effort: None,
         };
         // Deltas are not shown anywhere; the receiver is dropped at once.
         let (deltas, _) = tokio::sync::mpsc::unbounded_channel();

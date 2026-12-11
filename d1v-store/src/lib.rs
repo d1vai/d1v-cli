@@ -176,6 +176,14 @@ const MIGRATIONS: &[&str] = &[
     -- keep them as they are.
     UPDATE sessions SET title_source = 'user';
     "#,
+    // 4: reasoning effort, and sessions working in a worktree the daemon created.
+    r#"
+    ALTER TABLE sessions ADD COLUMN effort TEXT;
+    ALTER TABLE sessions ADD COLUMN worktree INTEGER NOT NULL DEFAULT 0;
+    -- The commit the worktree's branch started from: archive removes the worktree only
+    -- when nothing was committed on top of it.
+    ALTER TABLE sessions ADD COLUMN worktree_base TEXT;
+    "#,
 ];
 
 /// Per-connection tuning, for the writer and every reader. Each is safe for a desktop
@@ -423,7 +431,7 @@ macro_rules! session_columns {
     () => {
         "id, title, cwd, parent_id, state, preset, engine, provider, \
          model, color, last_seq, created_at, updated_at, \
-         emoji, title_source, project_root, branch"
+         emoji, title_source, project_root, branch, effort, worktree"
     };
 }
 macro_rules! inbox_columns {
@@ -461,6 +469,14 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         title_source: text_col(row, 14)?,
         project_root: row.get(15)?,
         branch: row.get(16)?,
+        effort: row
+            .get::<_, Option<String>>(17)?
+            .map(|text| {
+                serde_json::from_value(serde_json::Value::String(text))
+                    .map_err(|e| column_err(17, e))
+            })
+            .transpose()?,
+        worktree: row.get(18)?,
     })
 }
 
@@ -522,7 +538,7 @@ const SQL_CHILD_SESSIONS: &str = concat!(
 const SQL_INSERT_SESSION: &str = concat!(
     "INSERT INTO sessions(",
     session_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
 );
 
 /// Reserves `?1` sequence numbers and returns the last one.
@@ -865,7 +881,7 @@ impl SessionStore for SqliteStore {
             .map_err(db)?;
             let now = now_ms();
             let info = SessionInfo {
-                id: new_id("ses"),
+                id: new.id.unwrap_or_else(|| new_id("ses")),
                 title: new.title,
                 emoji: new.emoji,
                 title_source: new.title_source,
@@ -878,6 +894,8 @@ impl SessionStore for SqliteStore {
                 engine: new.engine,
                 provider: new.provider,
                 model: new.model,
+                effort: new.effort,
+                worktree: new.worktree,
                 color: (created % PALETTE_SIZE) as u8,
                 last_seq: 0,
                 created_at: now,
@@ -903,8 +921,16 @@ impl SessionStore for SqliteStore {
                     to_text(&info.title_source)?,
                     info.project_root,
                     info.branch,
+                    info.effort.map(|effort| effort.as_str()),
+                    info.worktree,
                 ])
                 .map_err(db)?;
+            if let Some(base) = &new.worktree_base {
+                tx.prepare_cached("UPDATE sessions SET worktree_base = ?1 WHERE id = ?2")
+                    .map_err(db)?
+                    .execute(params![base, info.id])
+                    .map_err(db)?;
+            }
             Ok(info)
         })
     }
@@ -972,12 +998,15 @@ impl SessionStore for SqliteStore {
             if let Some(model) = patch.model {
                 info.model = model;
             }
+            if let Some(effort) = patch.effort {
+                info.effort = effort;
+            }
             info.updated_at = now_ms();
             tx.prepare_cached(
                 "UPDATE sessions SET title = ?1, cwd = ?2, state = ?3, preset = ?4,
                      provider = ?5, model = ?6, updated_at = ?7, emoji = ?9,
                      title_source = ?10, emoji_by_user = ?11, project_root = ?12,
-                     branch = ?13
+                     branch = ?13, effort = ?14
                  WHERE id = ?8",
             )
             .map_err(db)?
@@ -995,6 +1024,7 @@ impl SessionStore for SqliteStore {
                 emoji_by_user,
                 info.project_root,
                 info.branch,
+                info.effort.map(|effort| effort.as_str()),
             ])
             .map_err(db)?;
             Ok(info)
@@ -1003,6 +1033,17 @@ impl SessionStore for SqliteStore {
 
     fn child_sessions(&self, id: &str) -> Result<Vec<SessionInfo>> {
         self.read(|conn| sessions_in(conn, SQL_CHILD_SESSIONS, &[id]))
+    }
+
+    fn worktree_base(&self, id: &str) -> Result<Option<String>> {
+        self.read(|conn| {
+            conn.prepare_cached("SELECT worktree_base FROM sessions WHERE id = ?1")
+                .map_err(db)?
+                .query_row([id], |row| row.get(0))
+                .optional()
+                .map_err(db)?
+                .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+        })
     }
 }
 

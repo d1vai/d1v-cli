@@ -201,6 +201,9 @@ pub(crate) fn build_body(
         };
         body[field] = json!(request.max_output_tokens);
     }
+    if let Some(effort) = crate::effort::effort_for(&request.model, request.effort) {
+        body["reasoning_effort"] = json!(effort.as_str());
+    }
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
             .tools
@@ -878,6 +881,7 @@ mod tests {
             }],
             max_output_tokens: 1000,
             tool_choice: ToolChoice::Auto,
+            effort: None,
         };
         let body = build_body(&request, &OpenAiOptions::default(), false);
         assert_eq!(body["stream"], json!(true));
@@ -974,6 +978,7 @@ mod tests {
             tools: vec![],
             max_output_tokens: 64,
             tool_choice: ToolChoice::Auto,
+            effort: None,
         };
         let response = client
             .chat(request, tx, CancellationToken::new())
@@ -1035,6 +1040,7 @@ mod tests {
                     tools: vec![],
                     max_output_tokens: 0,
                     tool_choice: ToolChoice::Auto,
+                    effort: None,
                 },
                 tx,
                 CancellationToken::new(),
@@ -1095,6 +1101,7 @@ mod tests {
             }],
             max_output_tokens: 0,
             tool_choice: ToolChoice::Tool("shot".into()),
+            effort: None,
         };
         let body = build_body(&request, &OpenAiOptions::default(), false);
         let messages = body["messages"].as_array().unwrap();
@@ -1183,5 +1190,35 @@ mod tests {
         assert!(matches!(error, LlmError::Transport(_)), "{error:?}");
         assert!(error.is_retryable());
         server.await.unwrap();
+    }
+
+    #[test]
+    fn effort_maps_to_reasoning_effort() {
+        let request = |model: &str, effort| ChatRequest {
+            model: model.into(),
+            messages: vec![ChatMessage::User { text: "u".into() }],
+            effort,
+            ..ChatRequest::default()
+        };
+        let body = build_body(
+            &request("o4-mini", Some(d1v_proto::Effort::High)),
+            &OpenAiOptions::default(),
+            false,
+        );
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        let body = build_body(
+            &request("gpt-5", Some(d1v_proto::Effort::Low)),
+            &OpenAiOptions::default(),
+            false,
+        );
+        assert_eq!(body["reasoning_effort"], json!("low"));
+        // A model without reasoning, or no effort chosen: nothing is sent.
+        for request in [
+            request("kimi-k2.6", Some(d1v_proto::Effort::High)),
+            request("o4-mini", None),
+        ] {
+            let body = build_body(&request, &OpenAiOptions::default(), false);
+            assert!(body.get("reasoning_effort").is_none(), "{body}");
+        }
     }
 }

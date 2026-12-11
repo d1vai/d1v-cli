@@ -1,0 +1,750 @@
+//! Session options of the "new session" bar over the socket: worktrees, model and
+//! effort, permission presets changed mid-turn, `models.list`, and the project
+//! environment (`env.status`, `env.merge`). A scripted model behind a local HTTP server
+//! answers chat requests and `GET /models`.
+
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use d1v_core::Paths;
+use d1v_daemon::{Daemon, DaemonConfig};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    sync::mpsc,
+};
+
+// ---------------------------------------------------------------------------------------
+// The fake model
+
+struct FakeModel {
+    port: u16,
+    /// Bodies of chat requests, in order.
+    requests: Arc<Mutex<Vec<Value>>>,
+    /// Request lines of `GET .../models`.
+    listings: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeModel {
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}/v1", self.port)
+    }
+}
+
+fn sse(chunks: &[Value]) -> String {
+    let mut body = String::new();
+    for chunk in chunks {
+        body.push_str(&format!("data: {chunk}\n\n"));
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
+fn text_reply(text: &str) -> String {
+    sse(&[
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","content":text}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+               "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+    ])
+}
+
+fn tool_reply(call_id: &str, name: &str, arguments: Value) -> String {
+    sse(&[
+        json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{
+            "index":0,"id":call_id,"type":"function",
+            "function":{"name":name,"arguments":arguments.to_string()}}]}}]}),
+        json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
+               "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+    ])
+}
+
+const MODEL_LIST: &str = r#"{"object":"list","data":[{"id":"fake-model"},{"id":"o4-mini","name":"o4 mini"},{"id":"kimi-k2.6"}]}"#;
+
+async fn fake_model(replies: Vec<String>) -> FakeModel {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listings = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let seen_listings = listings.clone();
+    tokio::spawn(async move {
+        let mut replies = replies.into_iter();
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buffer = Vec::new();
+            let (head, body) = loop {
+                let mut chunk = [0u8; 8192];
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break (String::new(), Vec::new());
+                }
+                buffer.extend_from_slice(&chunk[..n]);
+                let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+                let length: usize = head
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse().ok())
+                    .unwrap_or(0);
+                if buffer.len() >= end + 4 + length {
+                    break (head, buffer[end + 4..end + 4 + length].to_vec());
+                }
+            };
+            let request_line = head.lines().next().unwrap_or_default().to_string();
+            let response = if request_line.starts_with("GET ") {
+                let ok = request_line.contains("/models ")
+                    && head.to_lowercase().contains("authorization: bearer");
+                seen_listings.lock().unwrap().push(request_line);
+                if ok {
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{MODEL_LIST}",
+                        MODEL_LIST.len()
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        .to_string()
+                }
+            } else {
+                let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                seen.lock().unwrap().push(body);
+                let reply = replies
+                    .next()
+                    .unwrap_or_else(|| text_reply("(script exhausted)"));
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
+                )
+            };
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    FakeModel {
+        port,
+        requests,
+        listings,
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The client
+
+struct Client {
+    write: OwnedWriteHalf,
+    responses: mpsc::UnboundedReceiver<Value>,
+    notes: mpsc::UnboundedReceiver<Value>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn connect(socket: &Path) -> Self {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (read, write) = stream.into_split();
+        let (response_tx, responses) = mpsc::unbounded_channel();
+        let (note_tx, notes) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let frame: Value = serde_json::from_str(&line).unwrap();
+                if frame.get("method").is_some() {
+                    let _ = note_tx.send(frame);
+                } else {
+                    let _ = response_tx.send(frame);
+                }
+            }
+        });
+        let mut client = Self {
+            write,
+            responses,
+            notes,
+            next_id: 1,
+        };
+        client
+            .call(
+                "hello",
+                json!({"protocol": 1, "client": "test", "client_version": "0"}),
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string();
+        self.write
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(20), self.responses.recv())
+            .await
+            .expect("response in time")
+            .expect("connection open");
+        assert_eq!(frame["id"], id);
+        match frame.get("error") {
+            Some(error) if !error.is_null() => Err(error.clone()),
+            _ => Ok(frame["result"].clone()),
+        }
+    }
+
+    /// Every notification up to and including the first one that satisfies `done`.
+    async fn notes_until(&mut self, mut done: impl FnMut(&Value) -> bool) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(20), self.notes.recv())
+                .await
+                .unwrap_or_else(|_| panic!("condition not met in time; saw {seen:#?}"))
+                .expect("connection open");
+            let finished = done(&frame);
+            seen.push(frame);
+            if finished {
+                return seen;
+            }
+        }
+    }
+
+    async fn event(&mut self, kind: &str) -> Value {
+        let frames = self
+            .notes_until(|frame| frame["method"] == "event" && frame["params"]["type"] == kind)
+            .await;
+        frames.last().unwrap()["params"].clone()
+    }
+}
+
+fn is_event(frame: &Value, kind: &str) -> bool {
+    frame["method"] == "event" && frame["params"]["type"] == kind
+}
+
+// ---------------------------------------------------------------------------------------
+// The fixture
+
+struct Fixture {
+    daemon: Daemon,
+    client: Client,
+    model: FakeModel,
+    home: PathBuf,
+    project: PathBuf,
+    _home: tempfile::TempDir,
+    _project: tempfile::TempDir,
+}
+
+/// A daemon whose default profile `fake` speaks Chat Completions to the fake model. A
+/// second profile `listed` has no model list, so `models.list` asks the endpoint.
+async fn fixture(replies: Vec<String>) -> Fixture {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let model = fake_model(replies).await;
+    std::fs::write(
+        home.path().join("providers.json"),
+        json!({"default":"fake","profiles":[
+            {"id":"fake","name":"Fake","base_url": model.base(),"protocol":"chat",
+             "api_key":"k","models":["fake-model","o4-mini"]},
+            {"id":"listed","name":"Listed","base_url": model.base(),"protocol":"chat",
+             "api_key":"k2"},
+            {"id":"nokey","name":"No key","base_url": model.base(),
+             "api_key_env":"D1V_TEST_UNSET_KEY_VARIABLE"},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let config = DaemonConfig {
+        paths: Paths::new(home.path()),
+        default_model: "fake-model".into(),
+        ..DaemonConfig::default()
+    };
+    let daemon = Daemon::start(config).await.unwrap();
+    let client = Client::connect(&daemon.paths.socket()).await;
+    Fixture {
+        daemon,
+        client,
+        model,
+        home: home.path().canonicalize().unwrap(),
+        project: project.path().canonicalize().unwrap(),
+        _home: home,
+        _project: project,
+    }
+}
+
+async fn create_and_subscribe(client: &mut Client, params: Value) -> (Value, String) {
+    let session = client.call("sessions.create", params).await.unwrap();
+    let id = session["id"].as_str().unwrap().to_string();
+    client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    (session, id)
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// A repository with one commit and a `web` subdirectory.
+fn init_repo(dir: &Path) {
+    git(dir, &["init", "--quiet", "-b", "main"]);
+    std::fs::create_dir_all(dir.join("web")).unwrap();
+    std::fs::write(dir.join("web/index.html"), "<p>hi</p>\n").unwrap();
+    git(dir, &["add", "."]);
+    git(dir, &["commit", "--quiet", "-m", "init"]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests
+
+#[tokio::test(flavor = "multi_thread")]
+async fn worktree_sessions_run_inside_their_worktree_and_archive_safely() {
+    let mut fx = fixture(vec![
+        tool_reply("call_w1", "shell", json!({"command": "pwd > where.txt"})),
+        text_reply("Done."),
+    ])
+    .await;
+    init_repo(&fx.project);
+    let web = fx.project.join("web");
+
+    let (session, id) = create_and_subscribe(
+        &mut fx.client,
+        json!({"cwd": web, "title": "Isolated work", "worktree": true,
+               "preset": "full_access"}),
+    )
+    .await;
+    let top = fx.home.join("worktrees").join(&id);
+    println!("SessionInfo example: {session:#}");
+    assert_eq!(session["worktree"], true);
+    assert_eq!(session["cwd"], json!(top.join("web")));
+    assert_eq!(session["project_root"], json!(fx.project));
+    assert_eq!(session["branch"], "d1v/isolated-work");
+    assert!(
+        top.join("web/index.html").is_file(),
+        "the worktree is checked out"
+    );
+    assert_eq!(
+        git(&top, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "d1v/isolated-work"
+    );
+
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "where are you?"}),
+        )
+        .await
+        .unwrap();
+    let result = fx.client.event("tool_result").await;
+    assert_eq!(result["status"], "ok", "{result}");
+    fx.client.event("turn_finished").await;
+    let written = std::fs::read_to_string(top.join("web/where.txt")).unwrap();
+    assert_eq!(
+        PathBuf::from(written.trim()).canonicalize().unwrap(),
+        top.join("web").canonicalize().unwrap()
+    );
+    assert!(
+        !web.join("where.txt").exists(),
+        "the original checkout is untouched"
+    );
+
+    // After the turn the git metadata refresh keeps the original project root.
+    let got = fx
+        .client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(got["session"]["project_root"], json!(fx.project));
+    assert_eq!(got["session"]["branch"], "d1v/isolated-work");
+
+    // Dirty (an untracked file): archived, but the worktree stays.
+    let archived = fx
+        .client
+        .call("sessions.archive", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(archived["state"], "archived");
+    assert_eq!(archived["worktree_kept"], true);
+    assert_eq!(archived["path"], json!(top));
+    assert!(top.join("web/where.txt").is_file());
+
+    // A clean worktree is removed, and its branch with it.
+    let clean = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "title": "Clean one", "worktree": true}),
+        )
+        .await
+        .unwrap();
+    let clean_id = clean["id"].as_str().unwrap().to_string();
+    let clean_top = fx.home.join("worktrees").join(&clean_id);
+    assert_eq!(clean["cwd"], json!(clean_top));
+    assert!(clean_top.is_dir());
+    let archived = fx
+        .client
+        .call("sessions.archive", json!({"session_id": clean_id}))
+        .await
+        .unwrap();
+    assert_eq!(archived["worktree_kept"], false);
+    assert!(archived.get("path").is_none());
+    assert!(!clean_top.exists());
+    assert!(
+        !git(&fx.project, &["branch", "--list", "d1v/clean-one"]).contains("clean-one"),
+        "the branch without commits is deleted"
+    );
+
+    // A worktree with a commit of its own is kept.
+    let committed = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "title": "Committed", "worktree": true}),
+        )
+        .await
+        .unwrap();
+    let committed_id = committed["id"].as_str().unwrap().to_string();
+    let committed_top = fx.home.join("worktrees").join(&committed_id);
+    std::fs::write(committed_top.join("new.txt"), "x").unwrap();
+    git(&committed_top, &["add", "."]);
+    git(&committed_top, &["commit", "--quiet", "-m", "work"]);
+    let archived = fx
+        .client
+        .call("sessions.archive", json!({"session_id": committed_id}))
+        .await
+        .unwrap();
+    assert_eq!(archived["worktree_kept"], true);
+    assert!(committed_top.join("new.txt").is_file());
+
+    // Not a git repository: refused.
+    let plain = tempfile::tempdir().unwrap();
+    let error = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": plain.path().canonicalize().unwrap(), "title": "x", "worktree": true}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "invalid_params", "{error}");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not inside a git repository")
+    );
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preset_model_and_effort_changes_apply_inside_a_running_turn() {
+    let mut fx = fixture(vec![
+        tool_reply("call_p1", "shell", json!({"command": "echo one > one.txt"})),
+        tool_reply("call_p2", "shell", json!({"command": "echo two > two.txt"})),
+        text_reply("Both written."),
+    ])
+    .await;
+    let (session, id) = create_and_subscribe(
+        &mut fx.client,
+        json!({"cwd": fx.project, "title": "Preset switch", "preset": "ask",
+               "provider": "fake", "model": "fake-model"}),
+    )
+    .await;
+    assert!(session.get("effort").is_none());
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "write both"}),
+        )
+        .await
+        .unwrap();
+
+    let asked = fx.client.event("approval_requested").await;
+    // While the first call waits: full access, another model, high effort.
+    let updated = fx
+        .client
+        .call(
+            "sessions.update",
+            json!({"session_id": id, "preset": "full_access", "model": "o4-mini",
+                   "effort": "high"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["preset"], "full_access");
+    assert_eq!(updated["model"], "o4-mini");
+    assert_eq!(updated["effort"], "high");
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": asked["approval"]["id"],
+                   "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+
+    let frames = fx
+        .client
+        .notes_until(|frame| is_event(frame, "turn_finished"))
+        .await;
+    let changed: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| frame["method"] == "session.changed" && frame["params"]["id"] == id)
+        .collect();
+    assert!(
+        changed
+            .iter()
+            .any(|frame| frame["params"]["preset"] == "full_access"
+                && frame["params"]["effort"] == "high"),
+        "session.changed carries the new options: {changed:#?}"
+    );
+    assert!(
+        !frames
+            .iter()
+            .any(|frame| is_event(frame, "approval_requested")),
+        "the second command ran without asking"
+    );
+    let results: Vec<&Value> = frames
+        .iter()
+        .filter(|frame| is_event(frame, "tool_result"))
+        .collect();
+    assert_eq!(results.len(), 2);
+    assert!(
+        results
+            .iter()
+            .all(|frame| frame["params"]["status"] == "ok")
+    );
+    assert!(fx.project.join("one.txt").is_file());
+    assert!(fx.project.join("two.txt").is_file());
+
+    let requests = fx.model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["model"], "fake-model");
+    assert!(requests[0].get("reasoning_effort").is_none());
+    assert_eq!(requests[1]["model"], "o4-mini");
+    assert_eq!(requests[1]["reasoning_effort"], "high");
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn effort_from_creation_reaches_the_request_and_unsupported_models_get_none() {
+    let mut fx = fixture(vec![text_reply("Hi."), text_reply("Hi again.")]).await;
+    let (session, id) = create_and_subscribe(
+        &mut fx.client,
+        json!({"cwd": fx.project, "title": "Effort", "provider": "fake",
+               "model": "o4-mini", "effort": "low"}),
+    )
+    .await;
+    assert_eq!(session["effort"], "low");
+    assert_eq!(session["worktree"], false);
+    fx.client
+        .call("sessions.send", json!({"session_id": id, "text": "hi"}))
+        .await
+        .unwrap();
+    fx.client.event("turn_finished").await;
+
+    // A model without reasoning: the effort stays on the session but is not sent.
+    fx.client
+        .call(
+            "sessions.update",
+            json!({"session_id": id, "model": "fake-model"}),
+        )
+        .await
+        .unwrap();
+    fx.client
+        .call("sessions.send", json!({"session_id": id, "text": "again"}))
+        .await
+        .unwrap();
+    fx.client.event("turn_finished").await;
+    let requests = fx.model.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["model"], "o4-mini");
+    assert_eq!(requests[0]["reasoning_effort"], "low");
+    assert_eq!(requests[1]["model"], "fake-model");
+    assert!(requests[1].get("reasoning_effort").is_none());
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn models_list_and_the_project_environment() {
+    let mut fx = fixture(vec![]).await;
+    let cwd = fx.project.to_string_lossy().into_owned();
+
+    // No .env yet: PAI is listed but unavailable, profiles are listed.
+    let listed = fx
+        .client
+        .call("models.list", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    let providers = listed["providers"].as_array().unwrap();
+    assert_eq!(providers.len(), 4);
+    let pai = &providers[0];
+    assert_eq!(pai["id"], Value::Null);
+    assert_eq!(pai["kind"], "pai");
+    assert_eq!(pai["available"], false);
+    assert!(pai["reason"].as_str().unwrap().contains("D1V_PAI_API_KEY"));
+    assert!(!pai["models"].as_array().unwrap().is_empty());
+    let fake = &providers[1];
+    assert_eq!(fake["id"], "fake");
+    assert_eq!(fake["kind"], "profile");
+    assert_eq!(fake["available"], true);
+    assert_eq!(fake["reason"], Value::Null);
+    assert_eq!(fake["protocol"], "chat");
+    assert_eq!(
+        fake["models"],
+        json!([
+            {"id":"fake-model","name":null,"supports_effort":false},
+            {"id":"o4-mini","name":null,"supports_effort":true},
+        ])
+    );
+    // A profile without a model list asks the endpoint.
+    let from_endpoint = &providers[2];
+    assert_eq!(from_endpoint["id"], "listed");
+    assert_eq!(
+        from_endpoint["models"],
+        json!([
+            {"id":"fake-model","name":null,"supports_effort":false},
+            {"id":"o4-mini","name":"o4 mini","supports_effort":true},
+            {"id":"kimi-k2.6","name":null,"supports_effort":false},
+        ])
+    );
+    let missing = &providers[3];
+    assert_eq!(missing["available"], false);
+    assert!(
+        missing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("D1V_TEST_UNSET_KEY_VARIABLE")
+    );
+    // Without PAI the default is the default profile.
+    assert_eq!(
+        listed["default"],
+        json!({"provider": "fake", "model": "fake-model"})
+    );
+    assert_eq!(fx.model.listings.lock().unwrap().len(), 1);
+
+    // env.status / env.merge round trip.
+    let status = fx
+        .client
+        .call("env.status", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        json!({"env_file": false, "project_id": null, "has_pai_key": false, "keys": []})
+    );
+    std::fs::write(
+        fx.project.join(".env"),
+        "# mine\nLOCAL=1\nD1V_PROJECT_ID=old\n",
+    )
+    .unwrap();
+    let merged = fx
+        .client
+        .call(
+            "env.merge",
+            json!({"cwd": cwd, "mode": "fill", "variables": [
+                {"key": "D1V_PAI_API_KEY", "value": "pai-test-key"},
+                {"key": "D1V_PAI_BASE_URL", "value": fx.model.base()},
+                {"key": "D1V_PROJECT_ID", "value": "prj_new"},
+            ]}),
+        )
+        .await
+        .unwrap();
+    println!("env.merge example: {merged:#}");
+    assert_eq!(
+        merged,
+        json!({"added": ["D1V_PAI_API_KEY", "D1V_PAI_BASE_URL"], "replaced": [],
+               "kept": ["D1V_PROJECT_ID"]})
+    );
+    let merged = fx
+        .client
+        .call(
+            "env.merge",
+            json!({"cwd": cwd, "mode": "replace", "variables": [
+                {"key": "D1V_PROJECT_ID", "value": "prj_new"},
+            ]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        merged,
+        json!({"added": [], "replaced": ["D1V_PROJECT_ID"], "kept": []})
+    );
+    let status = fx
+        .client
+        .call("env.status", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        json!({"env_file": true, "project_id": "prj_new", "has_pai_key": true,
+               "keys": ["LOCAL", "D1V_PROJECT_ID", "D1V_PAI_API_KEY", "D1V_PAI_BASE_URL"]})
+    );
+    assert!(!status.to_string().contains("pai-test-key"));
+    let text = std::fs::read_to_string(fx.project.join(".env")).unwrap();
+    assert!(
+        text.starts_with("# mine\nLOCAL=1\nD1V_PROJECT_ID=prj_new\n"),
+        "{text}"
+    );
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(
+        std::fs::metadata(fx.project.join(".env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Now PAI is available, lists the endpoint's models and is the default.
+    let listed = fx
+        .client
+        .call("models.list", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    println!("models.list example (with PAI): {listed:#}");
+    let pai = &listed["providers"][0];
+    assert_eq!(pai["available"], true);
+    assert_eq!(pai["reason"], Value::Null);
+    assert_eq!(pai["models"][1]["id"], "o4-mini");
+    assert_eq!(
+        listed["default"],
+        json!({"provider": null, "model": "fake-model"})
+    );
+    // The PAI key is new, so one more listing; the profile's came from the cache.
+    assert_eq!(fx.model.listings.lock().unwrap().len(), 2);
+    fx.client
+        .call("models.list", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    assert_eq!(fx.model.listings.lock().unwrap().len(), 2);
+
+    // No folder: PAI unavailable with its own reason.
+    let listed = fx
+        .client
+        .call("models.list", json!({"cwd": null}))
+        .await
+        .unwrap();
+    assert_eq!(listed["providers"][0]["available"], false);
+    println!("models.list example: {listed:#}");
+    println!("env.status example: {status:#}");
+    fx.daemon.shutdown(true).await;
+}

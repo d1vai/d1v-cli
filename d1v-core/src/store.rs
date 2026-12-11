@@ -2,8 +2,9 @@
 //! themselves, so every trait here is `Send + Sync` and takes `&self`.
 
 use d1v_proto::{
-    Delivery, Engine, Event, EventBody, Grant, MessageSource, Millis, PermissionPreset, SessionId,
-    SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TitleSource, TurnId,
+    Delivery, Effort, Engine, Event, EventBody, Grant, MessageSource, Millis, PermissionPreset,
+    SessionId, SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState, TitleSource,
+    TurnId,
 };
 
 use crate::Result;
@@ -20,6 +21,9 @@ impl<T> Store for T where
 
 #[derive(Debug, Clone, Default)]
 pub struct NewSession {
+    /// A pre-assigned id (from [`crate::new_id`] with prefix `ses`), for callers that
+    /// must prepare something named after the session first. `None` assigns one.
+    pub id: Option<SessionId>,
     pub title: String,
     pub title_source: TitleSource,
     pub emoji: Option<String>,
@@ -31,6 +35,11 @@ pub struct NewSession {
     pub engine: Engine,
     pub provider: Option<String>,
     pub model: String,
+    pub effort: Option<Effort>,
+    /// `cwd` is a git worktree the daemon created for this session.
+    pub worktree: bool,
+    /// Commit the worktree's branch started from; kept in the store only.
+    pub worktree_base: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -55,6 +64,8 @@ pub struct SessionPatch {
     /// `Some(None)` switches back to the project's PAI key.
     pub provider: Option<Option<String>>,
     pub model: Option<String>,
+    /// `Some(None)` goes back to the provider default.
+    pub effort: Option<Option<Effort>>,
 }
 
 pub trait SessionStore {
@@ -65,6 +76,10 @@ pub trait SessionStore {
     fn update_session(&self, id: &str, patch: SessionPatch) -> Result<SessionInfo>;
     /// Sessions directly started by `id`.
     fn child_sessions(&self, id: &str) -> Result<Vec<SessionInfo>>;
+    /// The commit a session's worktree branch started from, when the daemon created one.
+    fn worktree_base(&self, _id: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 pub trait EventLog {

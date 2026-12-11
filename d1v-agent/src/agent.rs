@@ -577,6 +577,8 @@ impl Agent {
                         model.context_window,
                         estimate,
                     ),
+                    // Read with the session at this step, so a change applies at once.
+                    effort: session.effort,
                     ..ChatRequest::default()
                 };
                 match self.chat(&run, &model, request, true).await {
@@ -948,7 +950,7 @@ impl Agent {
                 call.name
             )));
         }
-        match ctx.preset {
+        match ctx.current_preset() {
             PermissionPreset::FullAccess => return Ok(()),
             PermissionPreset::ReadOnly => {
                 return Err(ToolOutput::denied(format!(

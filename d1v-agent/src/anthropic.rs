@@ -299,6 +299,7 @@ pub(crate) fn build_body(
     if !system.is_empty() {
         body["system"] = Value::Array(system);
     }
+    apply_effort(&mut body, request, max_tokens);
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
         match &request.tool_choice {
@@ -311,6 +312,38 @@ pub(crate) fn build_body(
         }
     }
     body
+}
+
+/// Maps the effort to extended thinking. Claude 4.6 and later: adaptive thinking with
+/// `output_config.effort`. Claude 3.7 and 4.0–4.5: `thinking.budget_tokens` per level,
+/// below `max_tokens` and at least 1,024, else no thinking. Forcing a tool is not
+/// allowed together with thinking, so such requests carry only the effort (adaptive
+/// models) or nothing (budget models). Other models get nothing.
+fn apply_effort(body: &mut Value, request: &ChatRequest, max_tokens: u32) {
+    use crate::effort::{ClaudeThinking, MIN_THINKING_BUDGET, claude_thinking, thinking_budget};
+    let Some(effort) = crate::effort::effort_for(&request.model, request.effort) else {
+        return;
+    };
+    let forced = !request.tools.is_empty()
+        && matches!(
+            request.tool_choice,
+            ToolChoice::Required | ToolChoice::Tool(_)
+        );
+    match claude_thinking(&request.model) {
+        Some(ClaudeThinking::Adaptive) => {
+            if !forced {
+                body["thinking"] = json!({ "type": "adaptive" });
+            }
+            body["output_config"] = json!({ "effort": effort.as_str() });
+        }
+        Some(ClaudeThinking::Budget) if !forced => {
+            let budget = thinking_budget(effort).min(max_tokens.saturating_sub(1));
+            if budget >= MIN_THINKING_BUDGET {
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The API rejects empty text blocks.
@@ -946,6 +979,7 @@ mod tests {
             tools: tools(),
             max_output_tokens: 0,
             tool_choice: ToolChoice::Required,
+            effort: None,
         };
         let body = build_body(
             &request,
@@ -1242,5 +1276,82 @@ mod tests {
             r#"{"type":"error","error":{"type":"rate_limit_error","message":"cap","details":{"error_code":"enforced_spend_limit_reached"}}}"#,
         );
         assert!(matches!(spend, LlmError::Http { status: 429, .. }) && !spend.is_retryable());
+    }
+
+    #[test]
+    fn effort_maps_to_thinking_per_model() {
+        use d1v_proto::Effort;
+        let options = AnthropicOptions::default();
+        let memo = ReplayMemo::default();
+        let request = |model: &str, effort, max_output_tokens| ChatRequest {
+            model: model.into(),
+            messages: vec![ChatMessage::User { text: "u".into() }],
+            max_output_tokens,
+            effort,
+            ..ChatRequest::default()
+        };
+
+        // Claude 4.6 and later: adaptive thinking with output_config.effort.
+        let body = build_body(
+            &request("claude-opus-4-6", Some(Effort::High), 32_000),
+            &options,
+            &memo,
+        );
+        assert_eq!(body["thinking"], json!({"type": "adaptive"}));
+        assert_eq!(body["output_config"], json!({"effort": "high"}));
+
+        // Claude 4.5 and older: a budget per level, below max_tokens.
+        let body = build_body(
+            &request("claude-sonnet-4-5", Some(Effort::Medium), 32_000),
+            &options,
+            &memo,
+        );
+        assert_eq!(
+            body["thinking"],
+            json!({"type": "enabled", "budget_tokens": 8192})
+        );
+        assert!(body.get("output_config").is_none());
+        let body = build_body(
+            &request("claude-sonnet-4-5", Some(Effort::High), 10_000),
+            &options,
+            &memo,
+        );
+        assert_eq!(body["thinking"]["budget_tokens"], json!(9_999));
+        // No room for the minimum budget: no thinking.
+        let body = build_body(
+            &request("claude-sonnet-4-5", Some(Effort::Low), 1_000),
+            &options,
+            &memo,
+        );
+        assert!(body.get("thinking").is_none());
+
+        // Forcing a tool: no thinking; adaptive models keep the effort.
+        let forced = |model: &str| ChatRequest {
+            tools: vec![ToolDescriptor {
+                name: "read".into(),
+                description: "R".into(),
+                parameters: json!({"type": "object"}),
+                read_only: true,
+            }],
+            tool_choice: ToolChoice::Required,
+            ..request(model, Some(Effort::Low), 32_000)
+        };
+        let body = build_body(&forced("claude-sonnet-4-6"), &options, &memo);
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["output_config"], json!({"effort": "low"}));
+        let body = build_body(&forced("claude-haiku-4-5"), &options, &memo);
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+
+        // Models without extended thinking, or no effort: nothing.
+        for request in [
+            request("deepseek-chat", Some(Effort::High), 32_000),
+            request("claude-3-5-haiku", Some(Effort::High), 32_000),
+            request("claude-opus-4-6", None, 32_000),
+        ] {
+            let body = build_body(&request, &options, &memo);
+            assert!(body.get("thinking").is_none(), "{body}");
+            assert!(body.get("output_config").is_none(), "{body}");
+        }
     }
 }

@@ -3,19 +3,27 @@
 use std::{path::Path, sync::Arc};
 
 use d1v_agent::title::PLACEHOLDER_TITLE;
-use d1v_core::{CoreError, NewSession, Result, Services, SessionPatch, TaskFilter};
+use d1v_core::{CoreError, NewSession, Paths, Result, Services, SessionPatch, TaskFilter, new_id};
 use d1v_proto::{
-    ApprovalsRespondParams, Delivery, EventsListParams, EventsListResult, EventsSubscribeParams,
-    GrantsListResult, GrantsRevokeParams, HelloParams, HelloResult, MessageSource,
-    PROTOCOL_VERSION, ProvidersRegisterParams, SessionRef, SessionState, SessionsCreateParams,
-    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
-    SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
-    TasksTailParams, TitleSource, methods, notifications,
+    ApprovalsRespondParams, Delivery, EnvMergeParams, EnvStatusParams, EventsListParams,
+    EventsListResult, EventsSubscribeParams, GrantsListResult, GrantsRevokeParams, HelloParams,
+    HelloResult, MessageSource, ModelsListParams, PROTOCOL_VERSION, ProvidersRegisterParams,
+    SessionRef, SessionState, SessionsCreateParams, SessionsGetResult, SessionsListParams,
+    SessionsListResult, SessionsSendParams, SessionsUpdateParams, TaskRef, TasksListParams,
+    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::{approvals::Approvals, external::Externals, hub::Conn, titles::git_meta};
+use crate::{
+    approvals::Approvals,
+    env,
+    external::Externals,
+    hub::Conn,
+    models::Models,
+    titles::git_meta,
+    worktree::{self, Removal},
+};
 
 /// What the request handlers need from the session runner.
 pub trait SessionControl: Send + Sync {
@@ -37,8 +45,29 @@ pub struct Rpc {
     pub approvals: Arc<Approvals>,
     pub externals: Arc<Externals>,
     pub control: Arc<dyn SessionControl>,
+    pub models: Arc<Models>,
+    pub paths: Paths,
     /// Model used when a session does not name one.
     pub default_model: String,
+}
+
+impl Rpc {
+    /// Where session worktrees live: `<local root>/worktrees`.
+    /// Resolved through symlinks (`/var` → `/private/var`) once it exists, so session
+    /// directories are the paths tools and git report.
+    pub fn worktrees_dir(&self) -> std::path::PathBuf {
+        let dir = self.paths.root.join("worktrees");
+        dir.canonicalize().unwrap_or(dir)
+    }
+}
+
+/// Runs blocking work (git, file writes) off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| CoreError::Other(format!("background work failed: {error}")))?
 }
 
 fn parse<T: DeserializeOwned>(params: Value) -> Result<T> {
@@ -96,20 +125,74 @@ impl Rpc {
                     }
                     _ => (PLACEHOLDER_TITLE.to_string(), TitleSource::Placeholder),
                 };
-                let meta = git_meta(cwd);
-                let session = store.create_session(NewSession {
+                let mut meta = git_meta(cwd);
+                let session_id = new_id("ses");
+                let mut session_cwd = params.cwd.clone();
+                let mut worktree_base = None;
+                if params.worktree {
+                    let Some(root) = meta.project_root.clone() else {
+                        return Err(CoreError::Invalid(format!(
+                            "{} is not inside a git repository, so it cannot get a worktree",
+                            params.cwd
+                        )));
+                    };
+                    let worktrees = self.worktrees_dir();
+                    let id = session_id.clone();
+                    let branch_title = (title_source == TitleSource::User).then(|| title.clone());
+                    let original = cwd.to_path_buf();
+                    let created = blocking(move || {
+                        worktree::create(
+                            &worktrees,
+                            &id,
+                            branch_title.as_deref(),
+                            Path::new(&root),
+                            &original,
+                        )
+                    })
+                    .await?;
+                    session_cwd = created.cwd.to_string_lossy().into_owned();
+                    // `project_root` stays the original repository, so the app groups the
+                    // session with its project.
+                    meta.branch = Some(created.branch);
+                    worktree_base = Some(created.base);
+                }
+                let created = store.create_session(NewSession {
+                    id: Some(session_id.clone()),
                     title,
                     title_source,
                     emoji: None,
-                    project_root: meta.project_root,
-                    branch: meta.branch,
-                    cwd: params.cwd,
+                    project_root: meta.project_root.clone(),
+                    branch: meta.branch.clone(),
+                    cwd: session_cwd,
                     parent_id: None,
                     preset: params.preset,
                     engine: params.engine,
                     provider: params.provider,
                     model: params.model.unwrap_or_else(|| self.default_model.clone()),
-                })?;
+                    effort: params.effort,
+                    worktree: params.worktree,
+                    worktree_base: worktree_base.clone(),
+                });
+                let session = match created {
+                    Ok(session) => session,
+                    Err(error) => {
+                        // Do not leave an orphaned worktree behind (it holds no work yet).
+                        if let (Some(root), Some(base)) = (meta.project_root, worktree_base) {
+                            let top = worktree::top(&self.worktrees_dir(), &session_id);
+                            let branch = meta.branch;
+                            let _ = blocking(move || {
+                                Ok(worktree::remove_if_clean(
+                                    Path::new(&root),
+                                    &top,
+                                    branch.as_deref(),
+                                    Some(&base),
+                                ))
+                            })
+                            .await;
+                        }
+                        return Err(error);
+                    }
+                };
                 self.services.sink.session_changed(&session);
                 reply(session)
             }
@@ -154,7 +237,16 @@ impl Rpc {
                 };
                 let session = store.update_session(&params.session_id, patch)?;
                 self.services.sink.session_changed(&session);
-                reply(session)
+                let mut result = reply(&session)?;
+                if session.worktree {
+                    let removal = self.remove_worktree(&session).await;
+                    result["worktree_kept"] = json!(matches!(removal, Removal::Kept { .. }));
+                    if let Removal::Kept { path, reason } = removal {
+                        result["path"] = json!(path.to_string_lossy());
+                        result["reason"] = json!(reason);
+                    }
+                }
+                Ok(result)
             }
             methods::SESSIONS_UPDATE => {
                 let params: SessionsUpdateParams = parse(params)?;
@@ -178,6 +270,7 @@ impl Rpc {
                         .provider
                         .map(|name| (!name.is_empty()).then_some(name)),
                     model: params.model,
+                    effort: params.effort.map(Some),
                     ..SessionPatch::default()
                 };
                 let session = store.update_session(&params.session_id, patch)?;
@@ -263,8 +356,60 @@ impl Rpc {
                     .register(conn.id, params.provider, params.tools);
                 reply(json!({}))
             }
+            methods::MODELS_LIST => {
+                let params: ModelsListParams = parse(params)?;
+                reply(self.models.list(params.cwd.as_deref()).await)
+            }
+            methods::ENV_STATUS => {
+                let params: EnvStatusParams = parse(params)?;
+                reply(blocking(move || env::status(&params.cwd)).await?)
+            }
+            methods::ENV_MERGE => {
+                let params: EnvMergeParams = parse(params)?;
+                reply(
+                    blocking(move || env::merge(&params.cwd, &params.variables, params.mode))
+                        .await?,
+                )
+            }
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
+    }
+}
+
+impl Rpc {
+    /// Removes an archived session's worktree when nothing would be lost.
+    async fn remove_worktree(&self, session: &d1v_proto::SessionInfo) -> Removal {
+        let top = worktree::top(&self.worktrees_dir(), &session.id);
+        let Some(root) = session.project_root.clone() else {
+            return Removal::Kept {
+                path: top,
+                reason: "the repository it was made from is unknown".into(),
+            };
+        };
+        let base = match self.services.store.worktree_base(&session.id) {
+            Ok(base) => base,
+            Err(error) => {
+                return Removal::Kept {
+                    path: top,
+                    reason: format!("its base commit could not be read: {error}"),
+                };
+            }
+        };
+        let branch = session.branch.clone();
+        let path = top.clone();
+        let removal = blocking(move || {
+            Ok(worktree::remove_if_clean(
+                Path::new(&root),
+                &path,
+                branch.as_deref(),
+                base.as_deref(),
+            ))
+        })
+        .await;
+        removal.unwrap_or_else(|error| Removal::Kept {
+            path: top,
+            reason: error.to_string(),
+        })
     }
 }
 

@@ -9,26 +9,53 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use d1v_agent::{
     AnthropicAuth, AnthropicClient, AnthropicOptions, OpenAiClient, OpenAiOptions, ResponsesClient,
     ResponsesOptions,
+    catalog::{CatalogApi, list_models},
+    supports_effort,
 };
 use d1v_core::{
     CancellationToken, ChatRequest, ChatResponse, CoreError, LlmClient, LlmError, ModelResolver,
     ResolvedModel, Result,
 };
-use d1v_proto::{SessionInfo, StreamChannel};
+use d1v_proto::{
+    DefaultModel, ModelEntry, ModelProtocol, ModelsListResult, ProviderKind, ProviderModels,
+    SessionInfo, StreamChannel,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
 pub const PAI_BASE_URL: &str = "https://pai.d1v.ai/v1";
 pub const PAI_KEY_ENV: &str = "D1V_PAI_API_KEY";
 pub const PAI_BASE_URL_ENV: &str = "D1V_PAI_BASE_URL";
+
+/// How long a `GET {base}/models` may take.
+pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a fetched model list is reused.
+pub const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// Offered when an endpoint's model list cannot be fetched. Not verified against what
+/// PAI serves at any moment; the endpoint's own list wins whenever it answers.
+pub const BUILTIN_MODELS: &[&str] = &[
+    "kimi-k2.6",
+    "gpt-5",
+    "gpt-5-mini",
+    "claude-sonnet-4-6",
+    "deepseek-chat",
+    "glm-4.6",
+];
+
+/// A fetched list per (base URL, hash of the key, API).
+type CatalogKey = (String, u64, CatalogApi);
+type Catalog = Mutex<HashMap<CatalogKey, (Instant, Vec<ModelEntry>)>>;
 
 /// A third-party endpoint the user added, in the spirit of cc-switch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -198,6 +225,8 @@ pub struct Models {
     clients: Mutex<HashMap<ClientKey, Arc<dyn LlmClient>>>,
     /// Remembered for the life of the process.
     no_responses: Refusals,
+    catalog: Catalog,
+    catalog_ttl: Duration,
 }
 
 impl Models {
@@ -207,7 +236,14 @@ impl Models {
             pai_default_model,
             clients: Mutex::default(),
             no_responses: Arc::default(),
+            catalog: Mutex::default(),
+            catalog_ttl: CATALOG_TTL,
         })
+    }
+
+    /// Model for PAI sessions that do not name one.
+    pub fn pai_default_model(&self) -> &str {
+        &self.pai_default_model
     }
 
     pub fn load(&self) -> ProvidersFile {
@@ -300,11 +336,7 @@ impl Models {
     }
 
     fn resolve_profile(&self, profile: &Profile, session: &SessionInfo) -> Result<ResolvedModel> {
-        let key = if !profile.api_key.is_empty() {
-            profile.api_key.clone()
-        } else {
-            std::env::var(&profile.api_key_env).unwrap_or_default()
-        };
+        let key = profile.key();
         let model = if !session.model.is_empty() {
             session.model.clone()
         } else {
@@ -326,6 +358,203 @@ impl Models {
             max_output_tokens: profile.max_output_tokens,
             profile: profile.name.clone(),
         })
+    }
+}
+
+fn entry(id: &str, name: Option<String>) -> ModelEntry {
+    ModelEntry {
+        id: id.to_string(),
+        name,
+        supports_effort: supports_effort(id),
+    }
+}
+
+fn builtin_models(first: &str) -> Vec<ModelEntry> {
+    let mut ids: Vec<&str> = Vec::with_capacity(BUILTIN_MODELS.len() + 1);
+    if !first.is_empty() {
+        ids.push(first);
+    }
+    ids.extend(BUILTIN_MODELS.iter().filter(|id| **id != first));
+    ids.into_iter().map(|id| entry(id, None)).collect()
+}
+
+/// A stable fingerprint of a key, so the cache never holds the key itself.
+fn key_hash(key: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn model_protocol(wire: Wire) -> ModelProtocol {
+    match wire {
+        Wire::Chat => ModelProtocol::Chat,
+        Wire::Responses => ModelProtocol::Responses,
+        Wire::Anthropic => ModelProtocol::Anthropic,
+    }
+}
+
+impl Profile {
+    /// The key: `api_key`, else the variable `api_key_env` names.
+    fn key(&self) -> String {
+        if !self.api_key.is_empty() {
+            self.api_key.clone()
+        } else if !self.api_key_env.is_empty() {
+            std::env::var(&self.api_key_env).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    }
+}
+
+impl Models {
+    /// The model list of an endpoint, from the cache when fresh. A failed or empty
+    /// answer gives the built-in list and is not cached.
+    pub async fn catalog(
+        &self,
+        base_url: &str,
+        key: &str,
+        api: CatalogApi,
+        first: &str,
+    ) -> Vec<ModelEntry> {
+        let cache_key = (base_url.to_string(), key_hash(key), api);
+        if let Some((at, models)) = self.catalog.lock().unwrap().get(&cache_key)
+            && at.elapsed() < self.catalog_ttl
+        {
+            return models.clone();
+        }
+        match list_models(base_url, key, api, CATALOG_TIMEOUT).await {
+            Ok(listed) if !listed.is_empty() => {
+                let models: Vec<ModelEntry> = listed
+                    .into_iter()
+                    .map(|model| entry(&model.id, model.name))
+                    .collect();
+                self.catalog
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, (Instant::now(), models.clone()));
+                models
+            }
+            Ok(_) => builtin_models(first),
+            Err(error) => {
+                // The key is never part of the message.
+                tracing::debug!(base_url, %error, "could not list the endpoint's models");
+                builtin_models(first)
+            }
+        }
+    }
+
+    /// Providers and their models for the app's picker; see `models.list`.
+    pub async fn list(self: &Arc<Self>, cwd: Option<&str>) -> ModelsListResult {
+        let file = self.load();
+        let mut jobs = tokio::task::JoinSet::new();
+
+        // The project's PAI key.
+        let env = cwd
+            .map(|cwd| project_env(Path::new(cwd)))
+            .unwrap_or_default();
+        let pai_key = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()).cloned();
+        let pai_base = env
+            .get(PAI_BASE_URL_ENV)
+            .filter(|url| !url.is_empty())
+            .cloned()
+            .unwrap_or_else(|| PAI_BASE_URL.to_string());
+        let pai = ProviderModels {
+            id: None,
+            name: "PAI".into(),
+            kind: ProviderKind::Pai,
+            available: pai_key.is_some(),
+            reason: match (cwd, &pai_key) {
+                (_, Some(_)) => None,
+                (None, None) => Some("No folder is selected.".into()),
+                (Some(_), None) => Some(format!(
+                    "This folder has no {PAI_KEY_ENV} in its .env. Create or connect a \
+                     D1V project environment to use PAI."
+                )),
+            },
+            protocol: model_protocol(select_protocol(
+                Protocol::Auto,
+                &pai_base,
+                &self.pai_default_model,
+            )),
+            models: Vec::new(),
+        };
+        let pai_available = pai.available;
+        let me = self.clone();
+        jobs.spawn(async move {
+            let mut pai = pai;
+            pai.models = match pai_key {
+                Some(key) => {
+                    me.catalog(&pai_base, &key, CatalogApi::OpenAi, &me.pai_default_model)
+                        .await
+                }
+                None => builtin_models(&me.pai_default_model),
+            };
+            (0usize, pai)
+        });
+
+        for (index, profile) in file.profiles.iter().cloned().enumerate() {
+            let me = self.clone();
+            jobs.spawn(async move {
+                let key = profile.key();
+                let missing_env = key.is_empty() && !profile.api_key_env.is_empty();
+                let first = profile.models.first().cloned().unwrap_or_default();
+                let wire = select_protocol(profile.protocol, &profile.base_url, &first);
+                let models = if !profile.models.is_empty() {
+                    profile.models.iter().map(|id| entry(id, None)).collect()
+                } else if missing_env {
+                    builtin_models("")
+                } else {
+                    let api = match wire {
+                        Wire::Anthropic => CatalogApi::Anthropic {
+                            bearer: profile.auth == KeyHeader::Bearer,
+                        },
+                        _ => CatalogApi::OpenAi,
+                    };
+                    me.catalog(&profile.base_url, &key, api, "").await
+                };
+                let entry = ProviderModels {
+                    id: Some(profile.id.clone()),
+                    name: profile.name.clone(),
+                    kind: ProviderKind::Profile,
+                    available: !missing_env,
+                    reason: missing_env.then(|| {
+                        format!(
+                            "The environment variable {} holding its key is not set.",
+                            profile.api_key_env
+                        )
+                    }),
+                    protocol: model_protocol(wire),
+                    models,
+                };
+                (index + 1, entry)
+            });
+        }
+
+        let mut providers: Vec<(usize, ProviderModels)> = jobs.join_all().await;
+        providers.sort_by_key(|(index, _)| *index);
+        let providers: Vec<ProviderModels> =
+            providers.into_iter().map(|(_, entry)| entry).collect();
+
+        // The same order the resolver uses for a session that names nothing.
+        let default_profile = file
+            .default
+            .as_ref()
+            .and_then(|id| providers.iter().find(|p| p.id.as_ref() == Some(id)));
+        let default = match default_profile {
+            Some(profile) if !pai_available => DefaultModel {
+                provider: profile.id.clone(),
+                model: profile
+                    .models
+                    .first()
+                    .map(|model| model.id.clone())
+                    .unwrap_or_default(),
+            },
+            _ => DefaultModel {
+                provider: None,
+                model: self.pai_default_model.clone(),
+            },
+        };
+        ModelsListResult { providers, default }
     }
 }
 
@@ -781,5 +1010,62 @@ mod tests {
         );
         assert!(!Arc::ptr_eq(&chat_client, &client));
         assert!(Arc::ptr_eq(&models.client(&base, "k", kind), &client));
+    }
+
+    #[tokio::test]
+    async fn model_lists_are_cached_per_endpoint_and_key() {
+        let list = r#"{"data":[{"id":"gpt-5"},{"id":"kimi-k2.6","name":"Kimi"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+            list.len()
+        );
+        let fail =
+            "HTTP/1.1 500 Oops\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let (base, server) = serve(vec![ok.clone(), ok.clone(), fail]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::new(dir.path().join("providers.json"), "kimi-k2.6".into());
+        let expected = vec![
+            entry("gpt-5", None),
+            entry("kimi-k2.6", Some("Kimi".into())),
+        ];
+        assert!(expected[0].supports_effort && !expected[1].supports_effort);
+        // Fetched once, then served from the cache.
+        for _ in 0..3 {
+            assert_eq!(
+                models.catalog(&base, "k1", CatalogApi::OpenAi, "").await,
+                expected
+            );
+        }
+        // Another key is another entry.
+        assert_eq!(
+            models.catalog(&base, "k2", CatalogApi::OpenAi, "").await,
+            expected
+        );
+        // A failure gives the built-in list, the first model leading, and is not cached.
+        let fallback = models
+            .catalog(&base, "k3", CatalogApi::OpenAi, "kimi-k2.6")
+            .await;
+        assert_eq!(fallback[0].id, "kimi-k2.6");
+        assert_eq!(fallback.len(), BUILTIN_MODELS.len());
+        assert!(!models.catalog.lock().unwrap().contains_key(&(
+            base.clone(),
+            key_hash("k3"),
+            CatalogApi::OpenAi
+        )));
+        assert_eq!(server.await.unwrap().len(), 3);
+        // The cache never holds a key.
+        let cached = format!(
+            "{:?}",
+            models.catalog.lock().unwrap().keys().collect::<Vec<_>>()
+        );
+        assert!(!cached.contains("k1") && !cached.contains("k2"), "{cached}");
+
+        // Entries expire.
+        let (base, server) = serve(vec![ok.clone(), ok]).await;
+        let mut short = Models::new(dir.path().join("providers.json"), "m".into());
+        Arc::get_mut(&mut short).unwrap().catalog_ttl = Duration::ZERO;
+        short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
+        short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
+        assert_eq!(server.await.unwrap().len(), 2);
     }
 }
