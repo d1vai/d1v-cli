@@ -16,3 +16,6 @@ htmlcov/
 .idea
 
 *.exe
+
+# Private keys (the Chrome extension key pair is never committed)
+*.pem

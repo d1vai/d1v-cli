@@ -984,6 +984,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "d1v-chrome"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "d1v-core",
+ "d1v-daemon",
+ "d1v-proto",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "d1v-cli"
 version = "0.1.48"
 dependencies = [
@@ -999,6 +1016,7 @@ dependencies = [
  "const_format",
  "crossterm",
  "d1v-api",
+ "d1v-chrome",
  "d1v-daemon",
  "d1v-proto",
  "dirs",
