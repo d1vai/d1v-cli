@@ -29,7 +29,8 @@ use d1v_core::{
 };
 use d1v_proto::{
     AccountDefaultEnv, AccountStatusResult, DefaultModel, ModelEntry, ModelProtocol,
-    ModelsListResult, ProviderKind, ProviderModels, SessionInfo, StreamChannel,
+    ModelsListResult, ProfileProtocol, ProviderKind, ProviderModels, ProvidersSaveParams,
+    ProvidersTestParams, ProvidersTestResult, SessionInfo, StreamChannel,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -276,6 +277,8 @@ pub struct Models {
     no_responses: Refusals,
     catalog: Catalog,
     catalog_ttl: Duration,
+    /// Held while `providers.json` is read, changed and written back.
+    edits: Mutex<()>,
 }
 
 impl Models {
@@ -288,6 +291,7 @@ impl Models {
             no_responses: Arc::default(),
             catalog: Mutex::default(),
             catalog_ttl: CATALOG_TTL,
+            edits: Mutex::default(),
         })
     }
 
@@ -366,6 +370,178 @@ impl Models {
                     project_id: env.project_id,
                     base_url: env.base_url,
                 }),
+        }
+    }
+
+    /// `providers.json` for changing it: a file that exists but does not parse is an
+    /// error rather than an empty list, so saving never wipes it.
+    fn load_for_edit(&self) -> Result<ProvidersFile> {
+        match std::fs::read_to_string(&self.file) {
+            Ok(text) => serde_json::from_str(&text).map_err(|error| {
+                CoreError::Invalid(format!(
+                    "{} is not valid ({error}); fix or remove it first",
+                    self.file.display()
+                ))
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ProvidersFile::default())
+            }
+            Err(error) => Err(CoreError::Other(format!(
+                "could not read {}: {}",
+                self.file.display(),
+                error.kind()
+            ))),
+        }
+    }
+
+    fn store(&self, file: &ProvidersFile) -> Result<()> {
+        let text = serde_json::to_string_pretty(file)
+            .map_err(|error| CoreError::Other(error.to_string()))?;
+        write_private(&self.file, text.as_bytes())
+    }
+
+    /// `providers.save`: adds a profile or changes one; returns its id. The file stays
+    /// 0600 and the key is never returned or logged. Changing the host of a profile
+    /// needs its key again, so a stored key is never sent to a new address.
+    pub fn save_profile(&self, params: &ProvidersSaveParams) -> Result<String> {
+        let base_url = normalize_base_url(&params.base_url)?;
+        let key = params
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let models: Vec<String> = params
+            .models
+            .iter()
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .collect();
+        let name = match params.name.trim() {
+            "" => host_of(&base_url),
+            name => name.to_string(),
+        };
+        let _edit = self.edits.lock().unwrap();
+        let mut file = self.load_for_edit()?;
+        let id = match &params.id {
+            Some(id) => {
+                let profile = file
+                    .profiles
+                    .iter_mut()
+                    .find(|profile| &profile.id == id)
+                    .ok_or_else(|| CoreError::NotFound(format!("provider profile {id}")))?;
+                if key.is_none()
+                    && !profile.api_key.is_empty()
+                    && host_of(&profile.base_url) != host_of(&base_url)
+                {
+                    return Err(CoreError::Invalid(
+                        "the address moved to another host; enter the key again".into(),
+                    ));
+                }
+                profile.name = name;
+                profile.base_url = base_url;
+                profile.protocol = params.protocol.into();
+                if let Some(key) = key {
+                    profile.api_key = key.to_string();
+                    profile.api_key_env.clear();
+                }
+                profile.models = models;
+                id.clone()
+            }
+            None => {
+                let id = d1v_core::new_id("prov");
+                file.profiles.push(Profile {
+                    id: id.clone(),
+                    name,
+                    base_url,
+                    protocol: params.protocol.into(),
+                    auth: KeyHeader::default(),
+                    api_key: key.unwrap_or_default().to_string(),
+                    api_key_env: String::new(),
+                    models,
+                    context_window: default_context_window(),
+                    max_output_tokens: default_max_output(),
+                    replay_reasoning: false,
+                });
+                id
+            }
+        };
+        match params.make_default {
+            Some(true) => file.default = Some(id.clone()),
+            Some(false) if file.default.as_ref() == Some(&id) => file.default = None,
+            _ => {}
+        }
+        self.store(&file)?;
+        Ok(id)
+    }
+
+    /// `providers.remove`: forgets a profile and its key. Sessions that named it fail to
+    /// resolve until another model is chosen.
+    pub fn remove_profile(&self, id: &str) -> Result<()> {
+        let _edit = self.edits.lock().unwrap();
+        let mut file = self.load_for_edit()?;
+        let before = file.profiles.len();
+        file.profiles.retain(|profile| profile.id != id);
+        if file.profiles.len() == before {
+            return Err(CoreError::NotFound(format!("provider profile {id}")));
+        }
+        if file.default.as_deref() == Some(id) {
+            file.default = None;
+        }
+        self.store(&file)
+    }
+
+    /// `providers.test`: asks the endpoint for its models, bypassing the cache.
+    pub async fn test_profile(&self, params: &ProvidersTestParams) -> ProvidersTestResult {
+        let failed = |error: String| ProvidersTestResult {
+            ok: false,
+            error: Some(error),
+            ..ProvidersTestResult::default()
+        };
+        let base_url = match normalize_base_url(&params.base_url) {
+            Ok(url) => url,
+            Err(error) => return failed(error.to_string()),
+        };
+        let typed = params
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let key = match (typed, &params.id) {
+            (Some(key), _) => key.to_string(),
+            (None, Some(id)) => {
+                let file = self.load();
+                match file.profiles.iter().find(|profile| &profile.id == id) {
+                    // The stored key goes only to the host it was saved for.
+                    Some(profile) if host_of(&profile.base_url) == host_of(&base_url) => {
+                        profile.key()
+                    }
+                    Some(_) => String::new(),
+                    None => return failed(format!("provider profile {id} not found")),
+                }
+            }
+            (None, None) => String::new(),
+        };
+        let wire = select_protocol(params.protocol.into(), &base_url, "");
+        let api = match wire {
+            Wire::Anthropic => CatalogApi::Anthropic {
+                bearer: params.bearer,
+            },
+            _ => CatalogApi::OpenAi,
+        };
+        match list_models(&base_url, &key, api, PROVIDER_TEST_TIMEOUT).await {
+            Ok(listed) => ProvidersTestResult {
+                ok: true,
+                models: listed
+                    .into_iter()
+                    .map(|model| entry(&model.id, model.name))
+                    .collect(),
+                protocol: Some(model_protocol(wire)),
+                error: None,
+            },
+            Err(error) => ProvidersTestResult {
+                protocol: Some(model_protocol(wire)),
+                ..failed(error)
+            },
         }
     }
 
@@ -626,6 +802,10 @@ impl Models {
                 &self.pai_default_model,
             )),
             models: Vec::new(),
+            base_url: None,
+            requested_protocol: None,
+            pinned_models: Vec::new(),
+            is_default: false,
         };
         let me = self.clone();
         jobs.spawn(async move {
@@ -642,6 +822,7 @@ impl Models {
 
         for (index, profile) in file.profiles.iter().cloned().enumerate() {
             let me = self.clone();
+            let is_default = file.default.as_deref() == Some(profile.id.as_str());
             jobs.spawn(async move {
                 let key = profile.key();
                 let missing_env = key.is_empty() && !profile.api_key_env.is_empty();
@@ -674,6 +855,10 @@ impl Models {
                     protocol: model_protocol(wire),
                     models,
                     account_default: false,
+                    base_url: Some(profile.base_url.clone()),
+                    requested_protocol: Some(profile.protocol.into()),
+                    pinned_models: profile.models.clone(),
+                    is_default,
                 };
                 (index + 1, entry)
             });
@@ -854,6 +1039,62 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(fail(error));
     }
     Ok(())
+}
+
+/// How long `providers.test` waits for an endpoint.
+pub const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// An `http(s)://` URL without its trailing slash.
+fn normalize_base_url(url: &str) -> Result<String> {
+    let url = url.trim().trim_end_matches('/');
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"));
+    match rest {
+        Some(rest)
+            if !rest.is_empty()
+                && !rest.starts_with('/')
+                && !rest.contains(char::is_whitespace) =>
+        {
+            Ok(url.to_string())
+        }
+        _ => Err(CoreError::Invalid(
+            "the address must start with http:// or https:// and name a host".into(),
+        )),
+    }
+}
+
+/// The host (and port) of a URL, lowercased, without user info.
+fn host_of(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase()
+}
+
+impl From<ProfileProtocol> for Protocol {
+    fn from(protocol: ProfileProtocol) -> Self {
+        match protocol {
+            ProfileProtocol::Auto => Protocol::Auto,
+            ProfileProtocol::Chat => Protocol::Chat,
+            ProfileProtocol::Responses => Protocol::Responses,
+            ProfileProtocol::Anthropic => Protocol::Anthropic,
+        }
+    }
+}
+
+impl From<Protocol> for ProfileProtocol {
+    fn from(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Auto => ProfileProtocol::Auto,
+            Protocol::Chat => ProfileProtocol::Chat,
+            Protocol::Responses => ProfileProtocol::Responses,
+            Protocol::Anthropic => ProfileProtocol::Anthropic,
+        }
+    }
 }
 
 /// Variables of the nearest `.env`, looking from `cwd` up to the repository root.
@@ -1111,6 +1352,157 @@ mod tests {
             lines
         });
         (format!("http://{address}/v1"), handle)
+    }
+
+    fn save(models: &Models, params: ProvidersSaveParams) -> Result<String> {
+        models.save_profile(&params)
+    }
+
+    #[test]
+    fn saving_profiles_keeps_keys_private_and_safe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::new(dir.path().join("providers.json"), "m".into());
+        let id = save(
+            &models,
+            ProvidersSaveParams {
+                name: " ".into(),
+                base_url: "https://api.example.com/v1/".into(),
+                api_key: Some(" sk-one ".into()),
+                make_default: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mode = std::fs::metadata(dir.path().join("providers.json"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let file = models.load();
+        assert_eq!(file.default.as_deref(), Some(id.as_str()));
+        let profile = &file.profiles[0];
+        assert_eq!(profile.name, "api.example.com");
+        assert_eq!(profile.base_url, "https://api.example.com/v1");
+        assert_eq!(profile.api_key, "sk-one");
+
+        // An edit without a key keeps it; a new key replaces it.
+        let edit = |base: &str, key: Option<&str>| ProvidersSaveParams {
+            id: Some(id.clone()),
+            name: "Example".into(),
+            base_url: base.into(),
+            api_key: key.map(str::to_string),
+            models: vec!["a".into(), " ".into()],
+            ..Default::default()
+        };
+        save(&models, edit("https://api.example.com/v2", None)).unwrap();
+        let profile = &models.load().profiles[0];
+        assert_eq!(
+            (profile.name.as_str(), profile.api_key.as_str()),
+            ("Example", "sk-one")
+        );
+        assert_eq!(profile.models, vec!["a".to_string()]);
+        // Another host needs the key again, so the stored one never goes there.
+        let moved = save(&models, edit("https://evil.example.net/v1", None));
+        assert!(matches!(moved, Err(CoreError::Invalid(_))), "{moved:?}");
+        save(
+            &models,
+            edit("https://other.example.net/v1", Some("sk-two")),
+        )
+        .unwrap();
+        assert_eq!(models.load().profiles[0].api_key, "sk-two");
+
+        assert!(
+            save(
+                &models,
+                ProvidersSaveParams {
+                    base_url: "ftp://x".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            models.remove_profile("nope"),
+            Err(CoreError::NotFound(_))
+        ));
+        models.remove_profile(&id).unwrap();
+        let file = models.load();
+        assert!(file.profiles.is_empty() && file.default.is_none());
+    }
+
+    #[test]
+    fn a_broken_providers_file_is_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("providers.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let models = Models::new(path.clone(), "m".into());
+        let saved = save(
+            &models,
+            ProvidersSaveParams {
+                base_url: "https://api.example.com".into(),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(saved, Err(CoreError::Invalid(_))));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn save_params_never_print_the_key() {
+        let params = ProvidersSaveParams {
+            base_url: "https://x".into(),
+            api_key: Some("sk-secret".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{params:?}").contains("sk-secret"));
+        let test = ProvidersTestParams {
+            api_key: Some("sk-secret".into()),
+            ..Default::default()
+        };
+        assert!(!format!("{test:?}").contains("sk-secret"));
+    }
+
+    #[tokio::test]
+    async fn testing_a_provider_lists_its_models_or_says_why_not() {
+        let body = r#"{"data":[{"id":"m1"},{"id":"m2"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let denied =
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 2\r\nconnection: close\r\n\r\nno"
+                .to_string();
+        let (base, server) = serve(vec![ok, denied]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::new(dir.path().join("providers.json"), "m".into());
+        let params = ProvidersTestParams {
+            base_url: base.clone(),
+            api_key: Some("sk-test".into()),
+            ..Default::default()
+        };
+        let result = models.test_profile(&params).await;
+        assert!(result.ok, "{result:?}");
+        let ids: Vec<&str> = result.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m2"]);
+        assert_eq!(result.protocol, Some(ModelProtocol::Chat));
+        let result = models.test_profile(&params).await;
+        assert!(!result.ok);
+        let error = result.error.unwrap();
+        assert!(!error.contains("sk-test"), "{error}");
+        let lines = server.await.unwrap();
+        assert!(
+            lines.iter().all(|line| line.starts_with("GET /v1/models")),
+            "{lines:?}"
+        );
+
+        let bad = models
+            .test_profile(&ProvidersTestParams {
+                base_url: "nope".into(),
+                ..Default::default()
+            })
+            .await;
+        assert!(!bad.ok && bad.error.is_some());
     }
 
     #[tokio::test]

@@ -11,7 +11,8 @@ use d1v_proto::{
     CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
     EventsListParams, EventsListResult, EventsSubscribeParams, FilesSearchParams, GrantsListResult,
     GrantsRevokeParams, HelloParams, HelloResult, MessageSource, ModelsListParams,
-    PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, SessionInfo, SessionRef,
+    PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams,
+    ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef,
     SessionState, SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsListParams,
     SessionsListResult, SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef,
     TasksListParams, TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods,
@@ -489,6 +490,22 @@ impl Rpc {
                 reply(json!({}))
             }
             methods::ACCOUNT_STATUS => reply(self.models.account_status()),
+            methods::PROVIDERS_SAVE => {
+                let params: ProvidersSaveParams = parse(params)?;
+                let models = self.models.clone();
+                let id = blocking(move || models.save_profile(&params)).await?;
+                reply(ProvidersSaveResult { id })
+            }
+            methods::PROVIDERS_REMOVE => {
+                let params: ProvidersRemoveParams = parse(params)?;
+                let models = self.models.clone();
+                blocking(move || models.remove_profile(&params.id)).await?;
+                reply(json!({}))
+            }
+            methods::PROVIDERS_TEST => {
+                let params: ProvidersTestParams = parse(params)?;
+                reply(self.models.test_profile(&params).await)
+            }
             methods::FILES_SEARCH => {
                 let params: FilesSearchParams = parse(params)?;
                 reply(

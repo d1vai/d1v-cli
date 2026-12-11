@@ -77,6 +77,20 @@ In `models.list`, the PAI entry carries `account_default: true` when PAI is avai
 only through the account default (omitted otherwise), and `default` follows the order
 above.
 
+Provider profile methods (additive to protocol 1) edit `providers.json`, which is
+written atomically with mode 0600. A file that exists but does not parse is refused
+rather than overwritten. Keys are never returned, logged or put in an event.
+
+| Method | Params | Result |
+|---|---|---|
+| `providers.save` | `{id?, name, base_url, protocol?: auto\|chat\|responses\|anthropic, api_key?, models?, make_default?}`. Without `id` it adds a profile. With `id`, an absent key keeps the stored one, unless the host changed, which needs the key again. | `{id}` |
+| `providers.remove` | `{id}`; also clears it as the default | `{}` |
+| `providers.test` | `{base_url, protocol?, api_key?, id?, bearer?}`; with no key, the stored key of `id`, sent only to the host it was saved for | `{ok, models, protocol?, error?}`; a failed test is a result, not an RPC error |
+
+In `models.list`, profile entries also carry `base_url`, `requested_protocol`,
+`pinned_models` (omitted when empty) and `is_default` (omitted when false), so the app
+can edit them.
+
 ## Session bus
 
 Agent sessions on one daemon can talk to each other, as Claude Code desktop sessions

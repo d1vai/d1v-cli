@@ -39,6 +39,9 @@ pub mod methods {
     pub const ACCOUNT_SET_DEFAULT_ENV: &str = "account.set_default_env";
     pub const ACCOUNT_CLEAR_DEFAULT_ENV: &str = "account.clear_default_env";
     pub const ACCOUNT_STATUS: &str = "account.status";
+    pub const PROVIDERS_SAVE: &str = "providers.save";
+    pub const PROVIDERS_REMOVE: &str = "providers.remove";
+    pub const PROVIDERS_TEST: &str = "providers.test";
     pub const FILES_SEARCH: &str = "files.search";
     pub const COMMANDS_LIST: &str = "commands.list";
     pub const COMMANDS_EXPAND: &str = "commands.expand";
@@ -346,6 +349,18 @@ pub struct ProviderModels {
     /// project (no key in the folder's `.env`). Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_default: bool,
+    /// Profiles only: the endpoint, for editing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Profiles only: the protocol the profile asks for (`auto` unless set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_protocol: Option<ProfileProtocol>,
+    /// Profiles only: the models listed by hand; empty when the endpoint's list is used.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_models: Vec<String>,
+    /// Profiles only: true for the profile used when a folder has no PAI key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -426,6 +441,109 @@ impl std::fmt::Debug for AccountSetDefaultEnvParams {
             .field("base_url", &self.base_url)
             .finish()
     }
+}
+
+/// The protocol a provider profile asks for.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileProtocol {
+    /// Chosen per model from the base URL and model id.
+    #[default]
+    Auto,
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+/// `providers.save`: adds a third-party provider profile, or changes one.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersSaveParams {
+    /// The profile to change; a new profile when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub protocol: ProfileProtocol,
+    /// The key. Absent or empty when changing a profile keeps its key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Models listed by hand; empty to use the endpoint's own list.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// `true` makes it the default profile, `false` stops it being one, absent leaves
+    /// that as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub make_default: Option<bool>,
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for ProvidersSaveParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvidersSaveParams")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("protocol", &self.protocol)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("models", &self.models)
+            .field("make_default", &self.make_default)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersSaveResult {
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersRemoveParams {
+    pub id: String,
+}
+
+/// `providers.test`: lists an endpoint's models without saving anything.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersTestParams {
+    pub base_url: String,
+    #[serde(default)]
+    pub protocol: ProfileProtocol,
+    /// The key to try; when absent or empty, the stored key of `id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// `bearer` sends an Anthropic-protocol key as a bearer token.
+    #[serde(default)]
+    pub bearer: bool,
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for ProvidersTestParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvidersTestParams")
+            .field("base_url", &self.base_url)
+            .field("protocol", &self.protocol)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("id", &self.id)
+            .field("bearer", &self.bearer)
+            .finish()
+    }
+}
+
+/// Result of `providers.test`. A failed test is a result, not an RPC error.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ProvidersTestResult {
+    pub ok: bool,
+    /// The models the endpoint listed, in its order.
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
+    /// The protocol the endpoint would be spoken with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<ModelProtocol>,
+    /// Why it failed; never contains the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The account's default project, without its key.
