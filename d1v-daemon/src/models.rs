@@ -1,8 +1,9 @@
 //! Which model endpoint a session talks to.
 //!
 //! Order: the session's provider profile, then the D1V project the directory is bound
-//! to (its `D1V_PAI_API_KEY` in `.env`), then the global default profile. Resolved on
-//! every request, so an edited profile or key applies to the next step.
+//! to (its `D1V_PAI_API_KEY` in `.env`), then the global default profile, then the
+//! account's default project (`account.json`, set by the app after sign-in). Resolved
+//! on every request, so an edited profile or key applies to the next step.
 //!
 //! The wire protocol (Chat Completions, Responses, Anthropic Messages) comes from the
 //! profile, or with `auto` from the base URL and model id ([`select_protocol`]).
@@ -27,8 +28,8 @@ use d1v_core::{
     ResolvedModel, Result,
 };
 use d1v_proto::{
-    DefaultModel, ModelEntry, ModelProtocol, ModelsListResult, ProviderKind, ProviderModels,
-    SessionInfo, StreamChannel,
+    AccountDefaultEnv, AccountStatusResult, DefaultModel, ModelEntry, ModelProtocol,
+    ModelsListResult, ProviderKind, ProviderModels, SessionInfo, StreamChannel,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
@@ -36,6 +37,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const PAI_BASE_URL: &str = "https://pai.d1v.ai/v1";
 pub const PAI_KEY_ENV: &str = "D1V_PAI_API_KEY";
 pub const PAI_BASE_URL_ENV: &str = "D1V_PAI_BASE_URL";
+/// Profile label of a session running on the account's default project.
+pub const ACCOUNT_DEFAULT_LABEL: &str = "PAI (default project)";
 
 /// How long a `GET {base}/models` may take.
 pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
@@ -195,6 +198,50 @@ pub struct ProvidersFile {
     pub profiles: Vec<Profile>,
 }
 
+/// `account.json`: what the app hands over after sign-in.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AccountFile {
+    #[serde(default)]
+    pub default_env: Option<AccountEnv>,
+}
+
+/// The account's default D1V project and its PAI key.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountEnv {
+    pub project_id: String,
+    pub pai_api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+impl AccountEnv {
+    fn base_url(&self) -> String {
+        self.base_url
+            .clone()
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| PAI_BASE_URL.to_string())
+    }
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for AccountEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountEnv")
+            .field("project_id", &self.project_id)
+            .field("pai_api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for AccountFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountFile")
+            .field("default_env", &self.default_env)
+            .finish()
+    }
+}
+
 /// Which client a cache entry holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ClientKind {
@@ -220,6 +267,8 @@ type Refusals = Arc<Mutex<HashSet<(String, String)>>>;
 
 pub struct Models {
     file: PathBuf,
+    /// `account.json`, next to `file`.
+    account_file: PathBuf,
     /// Model for PAI sessions that do not name one.
     pai_default_model: String,
     clients: Mutex<HashMap<ClientKey, Arc<dyn LlmClient>>>,
@@ -232,6 +281,7 @@ pub struct Models {
 impl Models {
     pub fn new(file: PathBuf, pai_default_model: String) -> Arc<Self> {
         Arc::new(Self {
+            account_file: file.with_file_name("account.json"),
             file,
             pai_default_model,
             clients: Mutex::default(),
@@ -251,6 +301,95 @@ impl Models {
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default()
+    }
+
+    /// The account's default project; read on every call, like `providers.json`. An
+    /// unreadable file counts as none.
+    pub fn load_account(&self) -> AccountFile {
+        std::fs::read_to_string(&self.account_file)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Sets the account's default project. The key is stored in a 0600 file written
+    /// atomically, and never returned or logged.
+    pub fn set_default_env(
+        &self,
+        project_id: &str,
+        pai_api_key: &str,
+        base_url: Option<&str>,
+    ) -> Result<()> {
+        let project_id = project_id.trim();
+        let pai_api_key = pai_api_key.trim();
+        if pai_api_key.is_empty() {
+            return Err(CoreError::Invalid("the PAI key is empty".into()));
+        }
+        if project_id.is_empty() {
+            return Err(CoreError::Invalid("the project id is empty".into()));
+        }
+        let base_url = base_url
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty());
+        let file = AccountFile {
+            default_env: Some(AccountEnv {
+                project_id: project_id.to_string(),
+                pai_api_key: pai_api_key.to_string(),
+                base_url,
+            }),
+        };
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|error| CoreError::Other(error.to_string()))?;
+        write_private(&self.account_file, text.as_bytes())
+    }
+
+    /// Forgets the account's default project.
+    pub fn clear_default_env(&self) -> Result<()> {
+        match std::fs::remove_file(&self.account_file) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(CoreError::Other(format!(
+                "could not remove {}: {}",
+                self.account_file.display(),
+                error.kind()
+            ))),
+        }
+    }
+
+    /// `account.status`: the default project without its key.
+    pub fn account_status(&self) -> AccountStatusResult {
+        AccountStatusResult {
+            default_env: self
+                .load_account()
+                .default_env
+                .map(|env| AccountDefaultEnv {
+                    project_id: env.project_id,
+                    base_url: env.base_url,
+                }),
+        }
+    }
+
+    /// A PAI endpoint with the given key.
+    fn resolve_pai(
+        &self,
+        base_url: &str,
+        key: &str,
+        session: &SessionInfo,
+        label: &str,
+    ) -> ResolvedModel {
+        let model = if session.model.is_empty() {
+            self.pai_default_model.clone()
+        } else {
+            session.model.clone()
+        };
+        let kind = self.kind(Protocol::Auto, base_url, &model, false, KeyHeader::ApiKey);
+        ResolvedModel {
+            client: self.client(base_url, key, kind),
+            model,
+            context_window: default_context_window(),
+            max_output_tokens: default_max_output(),
+            profile: label.into(),
+        }
     }
 
     /// The client for one endpoint and protocol, cached per (base, key, kind).
@@ -452,17 +591,27 @@ impl Models {
         let env = cwd
             .map(|cwd| project_env(Path::new(cwd)))
             .unwrap_or_default();
-        let pai_key = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()).cloned();
-        let pai_base = env
+        let folder_key = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()).cloned();
+        let folder_has_key = folder_key.is_some();
+        let folder_base = env
             .get(PAI_BASE_URL_ENV)
             .filter(|url| !url.is_empty())
             .cloned()
             .unwrap_or_else(|| PAI_BASE_URL.to_string());
+        // Without a folder key, the account's default project stands in.
+        let (pai_key, pai_base, account_default) = match folder_key {
+            Some(key) => (Some(key), folder_base, false),
+            None => match self.load_account().default_env {
+                Some(account) => (Some(account.pai_api_key.clone()), account.base_url(), true),
+                None => (None, folder_base, false),
+            },
+        };
         let pai = ProviderModels {
             id: None,
             name: "PAI".into(),
             kind: ProviderKind::Pai,
             available: pai_key.is_some(),
+            account_default,
             reason: match (cwd, &pai_key) {
                 (_, Some(_)) => None,
                 (None, None) => Some("No folder is selected.".into()),
@@ -478,7 +627,6 @@ impl Models {
             )),
             models: Vec::new(),
         };
-        let pai_available = pai.available;
         let me = self.clone();
         jobs.spawn(async move {
             let mut pai = pai;
@@ -525,6 +673,7 @@ impl Models {
                     }),
                     protocol: model_protocol(wire),
                     models,
+                    account_default: false,
                 };
                 (index + 1, entry)
             });
@@ -535,13 +684,14 @@ impl Models {
         let providers: Vec<ProviderModels> =
             providers.into_iter().map(|(_, entry)| entry).collect();
 
-        // The same order the resolver uses for a session that names nothing.
+        // The same order the resolver uses for a session that names nothing: the
+        // folder's key, the default profile, then the account's default project.
         let default_profile = file
             .default
             .as_ref()
             .and_then(|id| providers.iter().find(|p| p.id.as_ref() == Some(id)));
         let default = match default_profile {
-            Some(profile) if !pai_available => DefaultModel {
+            Some(profile) if !folder_has_key => DefaultModel {
                 provider: profile.id.clone(),
                 model: profile
                     .models
@@ -577,19 +727,7 @@ impl ModelResolver for Models {
                 .filter(|url| !url.is_empty())
                 .cloned()
                 .unwrap_or_else(|| PAI_BASE_URL.to_string());
-            let model = if session.model.is_empty() {
-                self.pai_default_model.clone()
-            } else {
-                session.model.clone()
-            };
-            let kind = self.kind(Protocol::Auto, &base_url, &model, false, KeyHeader::ApiKey);
-            return Ok(ResolvedModel {
-                client: self.client(&base_url, key, kind),
-                model,
-                context_window: default_context_window(),
-                max_output_tokens: default_max_output(),
-                profile: "PAI".into(),
-            });
+            return Ok(self.resolve_pai(&base_url, key, session, "PAI"));
         }
         if let Some(profile) = file
             .default
@@ -597,6 +735,14 @@ impl ModelResolver for Models {
             .and_then(|id| file.profiles.iter().find(|p| &p.id == id))
         {
             return self.resolve_profile(profile, session);
+        }
+        if let Some(account) = self.load_account().default_env {
+            return Ok(self.resolve_pai(
+                &account.base_url(),
+                &account.pai_api_key,
+                session,
+                ACCOUNT_DEFAULT_LABEL,
+            ));
         }
         Err(CoreError::Unavailable(
             "no model is configured for this directory: create a project environment \
@@ -673,6 +819,41 @@ pub fn responses_unsupported(error: &LlmError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Writes `bytes` to `path` with mode 0600: a temporary file in the same directory,
+/// synced, then renamed over the target. Errors name the path, never the content.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let fail = |error: std::io::Error| {
+        CoreError::Other(format!(
+            "could not write {}: {}",
+            path.display(),
+            error.kind()
+        ))
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(fail)?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dir.join(format!(".{name}.{}.tmp", d1v_core::new_id("w")));
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(fail(error));
+    }
+    Ok(())
 }
 
 /// Variables of the nearest `.env`, looking from `cwd` up to the repository root.
@@ -1067,5 +1248,201 @@ mod tests {
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
         assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    fn session(cwd: &Path, provider: Option<&str>, model: &str) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": "ses_1", "title": "t", "cwd": cwd.to_string_lossy(),
+            "state": "idle", "preset": "ask", "engine": "native",
+            "provider": provider, "model": model,
+            "color": 0, "last_seq": 0, "created_at": 0, "updated_at": 0,
+        }))
+        .unwrap()
+    }
+
+    /// A home with `providers.json` (profiles `a` and `b`, optionally `a` as default)
+    /// and a folder that is its own repository, optionally with a PAI key.
+    fn setup(default_profile: bool, folder_key: bool) -> (tempfile::TempDir, PathBuf, Arc<Models>) {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("folder");
+        std::fs::create_dir_all(folder.join(".git")).unwrap();
+        if folder_key {
+            std::fs::write(folder.join(".env"), "D1V_PAI_API_KEY=folder-key\n").unwrap();
+        }
+        let profile = |id: &str| {
+            serde_json::json!({"id": id, "name": id.to_uppercase(),
+                "base_url": "http://127.0.0.1:1/v1", "api_key": "k", "models": ["pm"]})
+        };
+        std::fs::write(
+            home.path().join("providers.json"),
+            serde_json::json!({
+                "default": default_profile.then_some("a"),
+                "profiles": [profile("a"), profile("b")],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let models = Models::new(home.path().join("providers.json"), "pai-default".into());
+        (home, folder, models)
+    }
+
+    const ACCOUNT_KEY: &str = "sk-fake-account-key-0123456789";
+
+    #[tokio::test]
+    async fn resolution_order_ends_with_the_account_default() {
+        let label = |resolved: Result<ResolvedModel>| {
+            resolved
+                .map(|model| (model.profile, model.model))
+                .map_err(|error| error.to_string())
+        };
+        // Nothing configured: the no-model error.
+        let (_home, folder, models) = setup(false, false);
+        let error = label(models.resolve(&session(&folder, None, "")).await).unwrap_err();
+        assert!(error.contains("no model is configured"), "{error}");
+
+        // Only the account default: PAI on its key, with the PAI default model.
+        models
+            .set_default_env("prj_1", ACCOUNT_KEY, Some("http://127.0.0.1:1/v1/"))
+            .unwrap();
+        assert_eq!(
+            label(models.resolve(&session(&folder, None, "")).await).unwrap(),
+            (ACCOUNT_DEFAULT_LABEL.to_string(), "pai-default".to_string())
+        );
+        assert_eq!(
+            label(models.resolve(&session(&folder, None, "gpt-4.1")).await).unwrap(),
+            (ACCOUNT_DEFAULT_LABEL.to_string(), "gpt-4.1".to_string())
+        );
+        // A session's own profile wins over everything.
+        assert_eq!(
+            label(models.resolve(&session(&folder, Some("b"), "")).await).unwrap(),
+            ("B".to_string(), "pm".to_string())
+        );
+
+        // A global default profile comes before the account default.
+        let (_home, folder, models) = setup(true, false);
+        models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
+        assert_eq!(
+            label(models.resolve(&session(&folder, None, "")).await)
+                .unwrap()
+                .0,
+            "A"
+        );
+
+        // The folder's key comes before both.
+        let (_home, folder, models) = setup(true, true);
+        models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
+        assert_eq!(
+            label(models.resolve(&session(&folder, None, "")).await)
+                .unwrap()
+                .0,
+            "PAI"
+        );
+
+        // Cleared: back to the error.
+        let (_home, folder, models) = setup(false, false);
+        models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
+        models.clear_default_env().unwrap();
+        models.clear_default_env().unwrap();
+        assert!(
+            label(models.resolve(&session(&folder, None, "")).await)
+                .unwrap_err()
+                .contains("no model is configured")
+        );
+    }
+
+    #[test]
+    fn the_account_file_is_private_and_status_hides_the_key() {
+        use std::os::unix::fs::PermissionsExt;
+        let (home, _folder, models) = setup(false, false);
+        assert_eq!(models.account_status(), AccountStatusResult::default());
+        assert_eq!(
+            serde_json::to_value(models.account_status()).unwrap(),
+            serde_json::json!({"default_env": null})
+        );
+        for empty in ["", "  "] {
+            let error = models.set_default_env("prj_1", empty, None).unwrap_err();
+            assert!(matches!(error, CoreError::Invalid(_)), "{error}");
+        }
+        assert!(!home.path().join("account.json").exists());
+
+        models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
+        let path = home.path().join("account.json");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let status = serde_json::to_value(models.account_status()).unwrap();
+        assert_eq!(
+            status,
+            serde_json::json!({"default_env": {"project_id": "prj_1"}})
+        );
+        assert!(!format!("{:?}", models.load_account()).contains(ACCOUNT_KEY));
+
+        // Replaced atomically: no temporary file is left behind.
+        models
+            .set_default_env("prj_2", ACCOUNT_KEY, Some("http://x.test/v1"))
+            .unwrap();
+        let names: Vec<String> = std::fs::read_dir(home.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("account"))
+            .collect();
+        assert_eq!(names, vec!["account.json".to_string()]);
+        assert_eq!(
+            serde_json::to_value(models.account_status()).unwrap(),
+            serde_json::json!({"default_env": {"project_id": "prj_2", "base_url": "http://x.test/v1"}})
+        );
+    }
+
+    #[tokio::test]
+    async fn list_offers_pai_through_the_account_default() {
+        let pai = |list: &ModelsListResult| list.providers[0].clone();
+        let (_home, folder, models) = setup(false, false);
+        let cwd = folder.to_string_lossy().into_owned();
+
+        // Nothing: PAI unavailable, with a reason.
+        let list = models.list(Some(&cwd)).await;
+        assert!(!pai(&list).available && pai(&list).reason.is_some());
+        assert!(!pai(&list).account_default);
+        let json = serde_json::to_value(&list).unwrap();
+        assert!(
+            json["providers"][0].get("account_default").is_none(),
+            "{json}"
+        );
+
+        // The account default makes PAI available and the default.
+        models
+            .set_default_env("prj_1", ACCOUNT_KEY, Some("http://127.0.0.1:1/v1"))
+            .unwrap();
+        for cwd in [Some(cwd.as_str()), None] {
+            let list = models.list(cwd).await;
+            assert!(pai(&list).available && pai(&list).account_default);
+            assert_eq!(pai(&list).reason, None);
+            assert!(!pai(&list).models.is_empty());
+            assert_eq!(list.default.provider, None);
+            assert_eq!(list.default.model, "pai-default");
+            let json = serde_json::to_value(&list).unwrap();
+            assert_eq!(json["providers"][0]["account_default"], true);
+            assert!(!json.to_string().contains(ACCOUNT_KEY));
+        }
+
+        // A default profile still comes first; PAI stays available on the account key.
+        let (_home, folder, models) = setup(true, false);
+        models
+            .set_default_env("prj_1", ACCOUNT_KEY, Some("http://127.0.0.1:1/v1"))
+            .unwrap();
+        let list = models.list(Some(&folder.to_string_lossy())).await;
+        assert_eq!(list.default.provider.as_deref(), Some("a"));
+        assert!(pai(&list).available && pai(&list).account_default);
+
+        // The folder's key: PAI, not through the account.
+        let (_home, folder, models) = setup(true, true);
+        models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
+        std::fs::write(
+            folder.join(".env"),
+            "D1V_PAI_API_KEY=folder-key\nD1V_PAI_BASE_URL=http://127.0.0.1:1/v1\n",
+        )
+        .unwrap();
+        let list = models.list(Some(&folder.to_string_lossy())).await;
+        assert!(pai(&list).available && !pai(&list).account_default);
+        assert_eq!(list.default.provider, None);
     }
 }

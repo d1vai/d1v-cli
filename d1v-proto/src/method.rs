@@ -36,6 +36,9 @@ pub mod methods {
     pub const MODELS_LIST: &str = "models.list";
     pub const ENV_STATUS: &str = "env.status";
     pub const ENV_MERGE: &str = "env.merge";
+    pub const ACCOUNT_SET_DEFAULT_ENV: &str = "account.set_default_env";
+    pub const ACCOUNT_CLEAR_DEFAULT_ENV: &str = "account.clear_default_env";
+    pub const ACCOUNT_STATUS: &str = "account.status";
 }
 
 pub mod notifications {
@@ -285,7 +288,7 @@ pub struct ModelsListParams {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
-    /// The project's PAI key in the folder's `.env`.
+    /// PAI: the project key in the folder's `.env`, else the account's default project.
     Pai,
     /// A profile in `providers.json`.
     Profile,
@@ -322,6 +325,10 @@ pub struct ProviderModels {
     pub reason: Option<String>,
     pub protocol: ModelProtocol,
     pub models: Vec<ModelEntry>,
+    /// PAI only: true when PAI is available only through the account's default
+    /// project (no key in the folder's `.env`). Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_default: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -380,4 +387,41 @@ pub struct EnvMergeResult {
     pub added: Vec<String>,
     pub replaced: Vec<String>,
     pub kept: Vec<String>,
+}
+
+/// The account's default project environment: its PAI key is used by sessions whose
+/// folder has no `D1V_PAI_API_KEY` and no default provider profile applies.
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountSetDefaultEnvParams {
+    pub project_id: String,
+    pub pai_api_key: String,
+    /// PAI endpoint; the daemon's built-in PAI URL when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Never prints the key.
+impl std::fmt::Debug for AccountSetDefaultEnvParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountSetDefaultEnvParams")
+            .field("project_id", &self.project_id)
+            .field("pai_api_key", &"<redacted>")
+            .field("base_url", &self.base_url)
+            .finish()
+    }
+}
+
+/// The account's default project, without its key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccountDefaultEnv {
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+}
+
+/// Result of `account.status`. Never carries a key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AccountStatusResult {
+    /// `null` when no default project is set.
+    pub default_env: Option<AccountDefaultEnv>,
 }

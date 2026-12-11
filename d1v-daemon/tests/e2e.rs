@@ -983,3 +983,102 @@ async fn a_failing_generator_keeps_the_heuristic_title() {
     assert!(got["session"].get("project_root").is_none());
     fx.daemon.shutdown(true).await;
 }
+
+// ---------------------------------------------------------------------------
+// The account's default project
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_account_default_project_runs_folders_without_a_key() {
+    const KEY: &str = "sk-fake-account-default-7f3c9a";
+    let titler: TitleReply = Arc::new(|_| title_json("✨", "Say hello"));
+    let model = fake_model(vec![text_reply("Hello from the default project.")], titler).await;
+    // No providers.json, and a folder without a `.env`.
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let config = DaemonConfig {
+        paths: Paths::new(home.path()),
+        default_model: "fake-model".into(),
+        ..DaemonConfig::default()
+    };
+    let daemon = Daemon::start(config).await.unwrap();
+    let mut client = Client::connect(&daemon.paths.socket()).await;
+
+    assert_eq!(
+        client.call("account.status", json!({})).await.unwrap(),
+        json!({"default_env": null})
+    );
+    let refused = client
+        .call(
+            "account.set_default_env",
+            json!({"project_id": "prj_default", "pai_api_key": " "}),
+        )
+        .await
+        .unwrap_err();
+    assert!(!refused.to_string().contains(KEY));
+    assert_eq!(
+        client
+            .call(
+                "account.set_default_env",
+                json!({"project_id": "prj_default", "pai_api_key": KEY,
+                       "base_url": format!("http://127.0.0.1:{}/v1", model.port)}),
+            )
+            .await
+            .unwrap(),
+        json!({})
+    );
+    let status = client.call("account.status", json!({})).await.unwrap();
+    assert_eq!(
+        status["default_env"]["project_id"], "prj_default",
+        "{status}"
+    );
+    assert!(!status.to_string().contains(KEY), "{status}");
+
+    let (_, id) = create_and_subscribe(&mut client, json!({"cwd": project.path()})).await;
+    client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "say hello"}),
+        )
+        .await
+        .unwrap();
+    let finished = client.event("turn_finished").await;
+    assert_eq!(finished["outcome"], "completed", "{finished}");
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+    // Title generation goes through the same resolver.
+    wait_for_title_requests(&model, 1).await;
+
+    // Cleared: the next turn has no model.
+    assert_eq!(
+        client
+            .call("account.clear_default_env", json!({}))
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        client.call("account.status", json!({})).await.unwrap(),
+        json!({"default_env": null})
+    );
+    client
+        .call("sessions.send", json!({"session_id": id, "text": "again"}))
+        .await
+        .unwrap();
+    let error = client.event("error").await;
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("no model is configured"),
+        "{error}"
+    );
+    assert_eq!(client.event("turn_finished").await["outcome"], "failed");
+    assert_eq!(model.requests.lock().unwrap().len(), 1);
+
+    // The key never shows up in the session's events.
+    let events = client
+        .call("events.list", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert!(!events.to_string().contains(KEY));
+    daemon.shutdown(true).await;
+}

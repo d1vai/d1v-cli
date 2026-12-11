@@ -5,12 +5,13 @@ use std::{path::Path, sync::Arc};
 use d1v_agent::title::PLACEHOLDER_TITLE;
 use d1v_core::{CoreError, NewSession, Paths, Result, Services, SessionPatch, TaskFilter, new_id};
 use d1v_proto::{
-    ApprovalsRespondParams, Delivery, EnvMergeParams, EnvStatusParams, EventsListParams,
-    EventsListResult, EventsSubscribeParams, GrantsListResult, GrantsRevokeParams, HelloParams,
-    HelloResult, MessageSource, ModelsListParams, PROTOCOL_VERSION, ProvidersRegisterParams,
-    SessionRef, SessionState, SessionsCreateParams, SessionsGetResult, SessionsListParams,
-    SessionsListResult, SessionsSendParams, SessionsUpdateParams, TaskRef, TasksListParams,
-    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
+    AccountSetDefaultEnvParams, ApprovalsRespondParams, Delivery, EnvMergeParams, EnvStatusParams,
+    EventsListParams, EventsListResult, EventsSubscribeParams, GrantsListResult,
+    GrantsRevokeParams, HelloParams, HelloResult, MessageSource, ModelsListParams,
+    PROTOCOL_VERSION, ProvidersRegisterParams, SessionRef, SessionState, SessionsCreateParams,
+    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
+    SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
+    TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -372,6 +373,25 @@ impl Rpc {
                         .await?,
                 )
             }
+            methods::ACCOUNT_SET_DEFAULT_ENV => {
+                let params: AccountSetDefaultEnvParams = parse(params)?;
+                let models = self.models.clone();
+                blocking(move || {
+                    models.set_default_env(
+                        &params.project_id,
+                        &params.pai_api_key,
+                        params.base_url.as_deref(),
+                    )
+                })
+                .await?;
+                reply(json!({}))
+            }
+            methods::ACCOUNT_CLEAR_DEFAULT_ENV => {
+                let models = self.models.clone();
+                blocking(move || models.clear_default_env()).await?;
+                reply(json!({}))
+            }
+            methods::ACCOUNT_STATUS => reply(self.models.account_status()),
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
     }

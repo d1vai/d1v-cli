@@ -46,6 +46,35 @@ the traits in `d1v-core` and are wired together in `d1v-daemon`.
    `Interrupted` and is not resumed automatically.
 8. **No secrets in the log.** Keys live in the keychain or in memory.
 
+## Model resolution and the account default project
+
+A session's model endpoint is resolved on every request, in this order:
+
+1. The session's own provider profile (`provider` on the session).
+2. The folder's D1V project: `D1V_PAI_API_KEY` (and optional `D1V_PAI_BASE_URL`) in
+   the nearest `.env`, looking up to the repository root.
+3. The global default profile in `<home>/providers.json`.
+4. The account's default project in `<home>/account.json`, which the Mac app sets after
+   sign-in. PAI on that key, at its `base_url` or the built-in PAI URL, with the
+   session's model or the daemon's default PAI model; the profile label is
+   `PAI (default project)`.
+5. Otherwise the turn fails with "no model is configured for this directory".
+
+Title generation uses the same resolver. `account.json` is written atomically with mode
+0600 and read on every resolve. Its key is never returned, logged or put in an event.
+
+Account methods (all additive to protocol 1):
+
+| Method | Params | Result |
+|---|---|---|
+| `account.set_default_env` | `{project_id, pai_api_key, base_url?}`; an empty key or project id is refused | `{}` |
+| `account.clear_default_env` | `{}` | `{}` |
+| `account.status` | `{}` | `{default_env: {project_id, base_url?} \| null}` (never the key) |
+
+In `models.list`, the PAI entry carries `account_default: true` when PAI is available
+only through the account default (omitted otherwise), and `default` follows the order
+above.
+
 ## Conventions
 
 - Rust 1.95, edition 2024, `cargo fmt`, no `unsafe` outside small, commented FFI.
