@@ -1,9 +1,12 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Publish
 
+# Runs after the Release workflow built every target for a tag, so a version that fails to
+# build never reaches crates.io, and the crates need no second build of their own.
 on:
-  push:
-    tags: [ "v*.*.*" ]
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -14,15 +17,21 @@ on:
 jobs:
   publish:
     name: Publish to crates.io
+    if: >-
+      ${{ github.event_name == 'workflow_dispatch' ||
+          (github.event.workflow_run.conclusion == 'success' && startsWith(github.event.workflow_run.head_branch, 'v')) }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # Required for Trusted Publishing OIDC token exchange
     env:
       HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
-      DRY_RUN: ${{ inputs.dry_run }}
+      # A tag that Release built is published for real; by hand the input decides.
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.ref }}
 
       - name: Set up Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -45,7 +54,7 @@ jobs:
         if: env.DRY_RUN != 'true' && env.HAS_TOKEN == 'true'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: python scripts/publish.py
+        run: python scripts/publish.py --no-verify
 
       - name: Authenticate via Trusted Publishing
         if: env.DRY_RUN != 'true' && env.HAS_TOKEN == 'false'
@@ -56,4 +65,4 @@ jobs:
         if: env.DRY_RUN != 'true' && env.HAS_TOKEN == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: python scripts/publish.py
+        run: python scripts/publish.py --no-verify

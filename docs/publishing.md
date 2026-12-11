@@ -1,6 +1,6 @@
 # Publishing to crates.io
 
-[`.github/workflows/publish.yaml`](../.github/workflows/publish.yaml) publishes `d1v-api` and `d1v-cli` to [crates.io](https://crates.io) when a `v*.*.*` tag is pushed.
+[`.github/workflows/publish.yaml`](../.github/workflows/publish.yaml) publishes `d1v-api`, the local-daemon crates and `d1v-cli` to [crates.io](https://crates.io) after the Release workflow has built a `v*.*.*` tag on every target. A tag whose build fails is never published, and because Release already compiled that commit, crates are uploaded with `cargo publish --no-verify`.
 
 ## 1. First publish
 
@@ -12,9 +12,9 @@ crates.io does not yet allow configuring Trusted Publishing for a crate that doe
 2. In the GitHub repo, open **Settings → Secrets and variables → Actions → New repository secret**:
    - **Name**: `CARGO_REGISTRY_TOKEN`
    - **Value**: the token from step 1
-3. Set versions in both crate manifests, then commit, tag, and push.
+3. Bump `version` under `[workspace.package]` in the root `Cargo.toml` (d1v-cli and the daemon crates share it; `d1v-api` keeps its own), then commit, tag, and push.
 
-The workflow uses `CARGO_REGISTRY_TOKEN`, runs `scripts/publish.py`, and the script publishes `d1v-api` before `d1v-cli`.
+The workflow uses `CARGO_REGISTRY_TOKEN`, runs `scripts/publish.py`, and the script publishes in dependency order (`d1v-api`, the daemon crates, then `d1v-cli`), skipping versions already on crates.io. crates.io rate-limits brand-new crates (a burst, then about one every ten minutes); the script waits out a 429 and retries.
 
 ## 2. Switch to Trusted Publishing
 

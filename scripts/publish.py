@@ -76,9 +76,10 @@ class Crate:
 
 
 class Publisher:
-    def __init__(self, root: Path, dry_run: bool) -> None:
+    def __init__(self, root: Path, dry_run: bool, no_verify: bool = False) -> None:
         self.root = root
         self.dry_run = dry_run
+        self.no_verify = no_verify
 
     def resolve(self, names: list[str]) -> list[Crate]:
         output = subprocess.check_output(
@@ -100,6 +101,8 @@ class Publisher:
         command = ["cargo", "publish", "-p", crate.name, "--locked"]
         if self.dry_run:
             command.append("--dry-run")
+        if self.no_verify:
+            command.append("--no-verify")
 
         for attempt in range(RATE_LIMIT_RETRIES + 1):
             print(f"Running: {' '.join(command)}", flush=True)
@@ -192,6 +195,11 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Pass --dry-run to cargo publish.",
     )
+    parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Pass --no-verify to cargo publish (when the same commit was already built).",
+    )
 
     return parser.parse_args()
 
@@ -200,7 +208,7 @@ def main() -> int:
     args = parse_args()
 
     try:
-        Publisher(root=REPO_ROOT, dry_run=args.dry_run).run(args.crates)
+        Publisher(root=REPO_ROOT, dry_run=args.dry_run, no_verify=args.no_verify).run(args.crates)
     except RuntimeError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
