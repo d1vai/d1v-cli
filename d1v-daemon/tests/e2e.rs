@@ -1883,6 +1883,17 @@ async fn a_side_question_answers_without_touching_or_waking_the_parent() {
     let seeded = side["seeded_through"].as_u64().unwrap();
     assert_eq!(seeded as usize, parent_events.len());
 
+    // Its permission mode cannot be widened.
+    let widened = fx
+        .client
+        .call(
+            "sessions.update",
+            json!({"session_id": side_id, "preset": "full_access"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(widened.to_string().contains("read-only"), "{widened}");
+
     let side_events = events_until(&mut fx.client, &side_id, "the side answer", |events| {
         events.iter().any(|event| {
             event["type"] == "assistant_text" && event["text"] == "Side answer: the number was 7."

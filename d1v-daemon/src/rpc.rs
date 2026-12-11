@@ -348,6 +348,16 @@ impl Rpc {
                 {
                     return Err(CoreError::Invalid("the emoji must be one emoji".into()));
                 }
+                // A side question only looks: its permission mode stays read-only.
+                if let Some(preset) = params.preset
+                    && preset != PermissionPreset::ReadOnly
+                    && store.session(&params.session_id)?.side_of.is_some()
+                {
+                    return Err(CoreError::Invalid(
+                        "a side question is read-only; its permission mode cannot be changed"
+                            .into(),
+                    ));
+                }
                 let patch = SessionPatch {
                     title_source: title.as_ref().map(|_| TitleSource::User),
                     title,
