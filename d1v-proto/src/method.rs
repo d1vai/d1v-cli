@@ -168,6 +168,10 @@ pub struct ApprovalsRespondParams {
     pub session_id: SessionId,
     pub approval_id: String,
     pub decision: Decision,
+    /// With `reject`: what to do instead. The call is refused with this text and the
+    /// turn continues; a rejection without feedback ends the turn. Ignored otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

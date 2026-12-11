@@ -438,6 +438,7 @@ pub fn text(text: &str) -> Reply {
         response: ChatResponse {
             text: text.to_string(),
             reasoning: None,
+            reasoning_meta: Default::default(),
             tool_calls: Vec::new(),
             finish: FinishReason::Stop,
             usage: Usage {
@@ -455,6 +456,7 @@ pub fn calls(calls: &[(&str, &str, &str)]) -> Reply {
         response: ChatResponse {
             text: String::new(),
             reasoning: None,
+            reasoning_meta: Default::default(),
             tool_calls: calls
                 .iter()
                 .map(|(id, name, arguments)| ToolCallRequest {
@@ -791,6 +793,7 @@ pub fn kind(event: &Event) -> &'static str {
         EventBody::AssistantText { .. } => "assistant_text",
         EventBody::Reasoning { .. } => "reasoning",
         EventBody::ToolCall { .. } => "tool_call",
+        EventBody::ToolStarted { .. } => "tool_started",
         EventBody::ToolResult { .. } => "tool_result",
         EventBody::ApprovalRequested { .. } => "approval_requested",
         EventBody::ApprovalResolved { .. } => "approval_resolved",

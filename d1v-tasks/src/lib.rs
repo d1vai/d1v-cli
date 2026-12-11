@@ -27,8 +27,9 @@ use std::{
 
 use async_trait::async_trait;
 use d1v_core::{
-    CancellationToken, CoreError, EventLog, EventSink, Inbox, Paths, Result, SessionWaker, Store,
-    TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id, now_ms,
+    CancellationToken, CoreError, EventLog, EventSink, Inbox, OutputStream, Paths, Result,
+    SessionWaker, Store, TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id,
+    now_ms,
 };
 use d1v_proto::{
     Delivery, EventBody, Lifetime, MessageSource, TaskId, TaskInfo, TaskSpec, TaskState,
@@ -45,6 +46,19 @@ const WRAPPER: &str = r#"dir=$1
 shift
 "$@"
 code=$?
+printf '%s\n' "$code" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"
+exit "$code""#;
+
+/// Like [`WRAPPER`], and also keeps stdout and stderr apart: each goes through a `tee`
+/// into its own file and into `output.log` (fd 3), so clients still see one combined
+/// log. The command's status is passed out through `$dir/status`, since a pipeline
+/// reports the status of its last member.
+const SPLIT_WRAPPER: &str = r#"dir=$1
+shift
+exec 3>&1
+{ { "$@" 3>&- 4>&-; printf '%s\n' "$?" > "$dir/status"; } 2>&1 1>&4 4>&- | tee -a "$dir/stderr.log" >&3; } 4>&1 | tee -a "$dir/stdout.log" >&3
+code=$(cat "$dir/status" 2>/dev/null)
+[ -n "$code" ] || code=1
 printf '%s\n' "$code" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"
 exit "$code""#;
 
@@ -390,7 +404,11 @@ impl Supervisor {
         let mut command = Command::new("/bin/sh");
         command
             .arg("-c")
-            .arg(WRAPPER)
+            .arg(if spec.split_stderr {
+                SPLIT_WRAPPER
+            } else {
+                WRAPPER
+            })
             .arg("d1v-task")
             .arg(&dir)
             .arg(&self.config.shell)
@@ -543,7 +561,12 @@ impl Supervisor {
                 (None, _) => String::new(),
             },
         };
-        let text = note_text(info, &body);
+        // A virtual task may hand over the whole notice, already in the model's shape.
+        let text = if body.starts_with("<background-result") {
+            body
+        } else {
+            note_text(info, &body)
+        };
 
         let target = match &info.wake {
             Wake::Origin => Some(info.origin.session_id.clone()),
@@ -911,6 +934,7 @@ impl TaskSupervisor for Supervisor {
             env: record.env,
             wake: info.wake,
             lifetime: info.lifetime,
+            split_stderr: false,
         })
         .await
     }
@@ -963,5 +987,44 @@ impl TaskSupervisor for Supervisor {
             let _ = tokio::time::timeout(timeout, wait_done(done)).await;
         }
         self.get(task_id)
+    }
+
+    async fn to_background(&self, task_id: &str) -> Result<TaskInfo> {
+        // Under the `live` lock, so the task either ends before (and is returned as
+        // ended) or after the change (and then wakes its session).
+        let mut live = self.lock();
+        if let Some(entry) = live.get_mut(task_id)
+            && !entry.record.info.state.is_terminal()
+        {
+            let info = &mut entry.record.info;
+            info.wake = Wake::Origin;
+            if info.lifetime == Lifetime::Turn {
+                info.lifetime = Lifetime::Session;
+            }
+            self.publish(&entry.record)?;
+            return Ok(entry.record.info.clone());
+        }
+        drop(live);
+        self.get(task_id)
+    }
+
+    fn tail_stream(
+        &self,
+        task_id: &str,
+        stream: OutputStream,
+        max_bytes: u32,
+    ) -> Result<Option<TasksTailResult>> {
+        let record = self.store.task(task_id)?;
+        let Some(output) = record.output_path else {
+            return Ok(None);
+        };
+        let Some(path) = Path::new(&output)
+            .parent()
+            .map(|dir| dir.join(stream.file_name()))
+            .filter(|path| path.exists())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(output::tail(&path, None, max_bytes)?))
     }
 }

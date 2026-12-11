@@ -308,6 +308,7 @@ impl Rpc {
                     &params.approval_id,
                     params.decision,
                     source_of(conn),
+                    params.feedback,
                 )?;
                 reply(json!({}))
             }

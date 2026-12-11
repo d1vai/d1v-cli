@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use d1v_proto::{PermissionPreset, SessionId, ToolDescriptor, ToolStatus, TurnId};
 use serde_json::Value;
 
-use crate::{CancellationToken, Services};
+use crate::{CancellationToken, ImagePart, Services};
 
 /// What one tool call knows about where it runs.
 #[derive(Clone)]
@@ -39,8 +39,12 @@ pub struct ToolOutput {
     pub status: ToolStatus,
     /// What the model sees.
     pub output: String,
-    /// Structured extras for clients; never shown to the model.
+    /// Structured extras for clients; never shown to the model. A `truncated` key
+    /// (true or false) says the tool already fitted its output to the model and the
+    /// generic output cap leaves it alone.
     pub detail: Option<Value>,
+    /// A picture or PDF for the model, attached to the result when the model accepts it.
+    pub image: Option<ImagePart>,
 }
 
 impl ToolOutput {
@@ -49,6 +53,7 @@ impl ToolOutput {
             status: ToolStatus::Ok,
             output: output.into(),
             detail: None,
+            image: None,
         }
     }
 
@@ -57,6 +62,7 @@ impl ToolOutput {
             status: ToolStatus::Error,
             output: output.into(),
             detail: None,
+            image: None,
         }
     }
 
@@ -65,11 +71,17 @@ impl ToolOutput {
             status: ToolStatus::Denied,
             output: output.into(),
             detail: None,
+            image: None,
         }
     }
 
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
+        self
+    }
+
+    pub fn with_image(mut self, image: ImagePart) -> Self {
+        self.image = Some(image);
         self
     }
 }

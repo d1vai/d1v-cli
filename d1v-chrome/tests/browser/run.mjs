@@ -450,7 +450,7 @@ test('approvals: preset ask asks first; deny does not act; read_only refuses', a
   const decisions = [];
   agent.onApproval = async (event) => {
     decisions.push(event.approval.tool);
-    return decisions.length === 1 ? 'allow_once' : 'reject';
+    return decisions.length === 1 ? 'allow_once' : { decision: 'reject', feedback: 'leave the button alone' };
   };
   try {
     // chrome_evaluate would ask too: read the page's counter from the worker instead.
@@ -463,6 +463,7 @@ test('approvals: preset ask asks first; deny does not act; read_only refuses', a
     assert(after === base + 1, 'the click happened', { base, after, output: allowed.output });
     const denied = await call('chrome_click', { ref });
     assert(denied.approval && denied.status !== 'ok', 'denied', denied.output);
+    assert(/leave the button alone/.test(denied.output), 'the note reaches the model', denied.output);
     assert(await clicks() === base + 1, 'no click after deny');
     const read = await call('chrome_read_page');
     assert(!read.approval && read.status === 'ok', 'read-only tools do not ask');

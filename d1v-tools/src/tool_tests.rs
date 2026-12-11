@@ -126,9 +126,27 @@ async fn read_edge_cases() {
         out.output
     );
 
+    // OC: images and PDFs come back as an attachment with a short text.
     h.write("pic.png", [0x89, b'P', b'N', b'G']);
     let out = h.call("read", json!({"path": "pic.png"})).await;
+    assert_eq!(out.status, ToolStatus::Ok);
+    assert!(
+        out.output.starts_with("Image read successfully: "),
+        "{}",
+        out.output
+    );
+    let image = out.image.expect("attached");
+    assert_eq!(image.media_type, "image/png");
+    assert_eq!(image.data, "iVBORw==");
+    h.write("doc.pdf", "%PDF-1.4");
+    let out = h.call("read", json!({"path": "doc.pdf"})).await;
+    assert!(out.output.starts_with("PDF read successfully: "));
+    assert_eq!(out.image.unwrap().media_type, "application/pdf");
+    // Formats providers do not take are described only.
+    h.write("pic.bmp", "BM");
+    let out = h.call("read", json!({"path": "pic.bmp"})).await;
     assert!(out.output.starts_with("Image file"), "{}", out.output);
+    assert!(out.image.is_none());
 
     let crlf = h.write("crlf.txt", "a\r\nb\r\n");
     let out = h.call("read", json!({"file_path": "crlf.txt"})).await;
@@ -428,7 +446,7 @@ async fn approval_flow_for_file_writes_per_preset() {
         .call("write", json!({"path": "r.txt", "content": "x"}))
         .await;
     assert_eq!(out.status, ToolStatus::Denied);
-    assert_eq!(out.output, "Error: the user rejected tool \"write\"");
+    assert_eq!(out.output, crate::gate::DECLINED);
     assert!(!h.exists("r.txt"));
     let out = h
         .call("write", json!({"path": "u.txt", "content": "x"}))
@@ -786,9 +804,11 @@ async fn shell_foreground_runs_through_the_supervisor() {
         )
         .await;
     assert_eq!(out.status, ToolStatus::Ok, "{}", out.output);
-    assert_eq!(out.output, "out\nerr\n");
+    // DSH rendering: stdout, then a `[stderr]` section.
+    assert_eq!(out.output, "out\n[stderr]\nerr\n");
     let specs = h.specs();
     assert_eq!(specs.len(), 1);
+    assert!(specs[0].split_stderr);
     assert_eq!(specs[0].kind, TaskKind::Shell);
     assert_eq!(specs[0].lifetime, Lifetime::Turn);
     assert_eq!(specs[0].wake, Wake::None);
@@ -824,9 +844,20 @@ async fn shell_timeout_leaves_the_task_running() {
         out.output
     );
     assert!(out.output.contains("task_output"));
-    let task_id = out.detail.unwrap()["task_id"].as_str().unwrap().to_string();
+    assert!(
+        out.output.contains("keeps running after this turn ends"),
+        "{}",
+        out.output
+    );
+    assert!(out.output.contains("You will be notified automatically"));
+    let detail = out.detail.unwrap();
+    assert_eq!(detail["moved_to_background"], json!(true));
+    let task_id = detail["task_id"].as_str().unwrap().to_string();
     let info = d1v_core::TaskSupervisor::get(h.tasks.as_ref(), &task_id).unwrap();
     assert_eq!(info.state, d1v_proto::TaskState::Running);
+    // It now outlives the turn and wakes the session when it ends.
+    assert_eq!(info.lifetime, Lifetime::Session);
+    assert_eq!(info.wake, Wake::Origin);
 
     let read = h.call("task_output", json!({"task_id": task_id})).await;
     assert!(
@@ -906,6 +937,23 @@ async fn shell_approvals_per_preset() {
     let out = h.call("shell", json!({"command": "echo ok"})).await;
     assert_eq!(out.output, "ok\n");
 
+    // Rejected with feedback: refused with the user's words.
+    h.answer(&[Decision::Reject], Decision::Unavailable);
+    *h.approver.feedback.lock().unwrap() = Some("use make test instead".into());
+    let out = h.call("shell", json!({"command": "npm test"})).await;
+    assert_eq!(out.status, ToolStatus::Denied);
+    assert_eq!(
+        out.output,
+        "The user declined this action (tool \"shell\") and said what to do instead:\nuse make test instead"
+    );
+    // Rejected without feedback: the plain refusal.
+    h.answer(&[Decision::Reject], Decision::Unavailable);
+    let out = h.call("shell", json!({"command": "npm test"})).await;
+    assert_eq!(
+        out.output,
+        "The user declined this action. Do not retry it or attempt it another way; stop and wait for the user."
+    );
+
     // Read-only asks every time and offers no grant.
     let h = Harness::new(ReadOnly);
     h.answer(&[Decision::Cancelled], Decision::Unavailable);
@@ -936,6 +984,33 @@ async fn shell_approvals_per_preset() {
     assert_eq!(h.approvals().len(), 1);
     assert!(h.approvals()[0].local_only);
     assert!(h.specs().is_empty());
+}
+
+#[tokio::test]
+async fn shell_marks_a_cut_stream_at_its_end() {
+    let h = Harness::new(FullAccess);
+    // 70,000 bytes on stdout, more than the 64,000 kept; a short stderr.
+    let out = h
+        .call(
+            "shell",
+            json!({"command": "head -c 70000 /dev/zero | tr '\\0' 'a'; echo; echo bad >&2; exit 2"}),
+        )
+        .await;
+    assert_eq!(out.status, ToolStatus::Error);
+    let text = out.output;
+    let marker = text
+        .find("[output truncated; full output: ")
+        .expect("marker");
+    let stderr = text.find("\n[stderr]\nbad\n").expect("stderr section");
+    // The marker closes the stdout section, before stderr; the exit code is last.
+    assert!(marker < stderr, "{}", &text[text.len() - 200..]);
+    assert!(text.starts_with("aaaa"));
+    assert!(
+        text.ends_with("bad\n[exit code: 2]"),
+        "{}",
+        &text[text.len() - 100..]
+    );
+    assert_eq!(out.detail.unwrap()["truncated"], json!(true));
 }
 
 #[tokio::test]

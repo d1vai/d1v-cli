@@ -121,4 +121,8 @@ pub struct TaskSpec {
     pub env: Vec<(String, String)>,
     pub wake: Wake,
     pub lifetime: Lifetime,
+    /// Also keep stdout and stderr apart (`stdout.log`, `stderr.log` next to the
+    /// combined `output.log`), for callers that render them separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_stderr: bool,
 }

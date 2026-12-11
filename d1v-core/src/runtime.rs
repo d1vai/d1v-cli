@@ -41,6 +41,48 @@ pub trait Approver: Send + Sync {
         agent_path: &[String],
         approval: Approval,
     ) -> Decision;
+
+    /// Like [`Approver::request`], with what the user wrote when rejecting. Tools call
+    /// this one; implementations that collect feedback override it.
+    async fn request_with_feedback(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        agent_path: &[String],
+        approval: Approval,
+    ) -> ApprovalAnswer {
+        ApprovalAnswer {
+            decision: self
+                .request(session_id, turn_id, agent_path, approval)
+                .await,
+            feedback: None,
+        }
+    }
+}
+
+/// A decision and, for a rejection, the user's feedback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalAnswer {
+    pub decision: Decision,
+    /// Non-empty text the user wrote with a rejection.
+    pub feedback: Option<String>,
+}
+
+/// One output stream of a process task started with `split_stderr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl OutputStream {
+    /// The file name in the task directory.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout.log",
+            Self::Stderr => "stderr.log",
+        }
+    }
 }
 
 /// A task with no process of its own (a subagent, a child session, a cloud job).
@@ -66,6 +108,8 @@ pub trait TaskSupervisor: Send + Sync {
         task: VirtualTask,
         cancel: crate::CancellationToken,
     ) -> Result<TaskInfo>;
+    /// Ends a virtual task. The note is delivered after a "Background task … finished"
+    /// line, or verbatim when it is a `<background-result …>` envelope.
     async fn finish_virtual(&self, task_id: &str, state: TaskState, note: &str) -> Result<()>;
     /// SIGTERM to the process group, SIGKILL after a grace period.
     async fn stop(&self, task_id: &str) -> Result<TaskInfo>;
@@ -81,6 +125,25 @@ pub trait TaskSupervisor: Send + Sync {
     /// Resolves when the task reaches a terminal state or the timeout passes; returns
     /// the task as it is then.
     async fn wait(&self, task_id: &str, timeout: std::time::Duration) -> Result<TaskInfo>;
+    /// Moves a running task out of its turn: it is kept until its session ends
+    /// (`Lifetime::Session`) and its end wakes the session that started it
+    /// (`Wake::Origin`). Returns the task as it is now; one that already ended is
+    /// returned unchanged.
+    async fn to_background(&self, task_id: &str) -> Result<TaskInfo> {
+        Err(crate::CoreError::Unavailable(format!(
+            "cannot move {task_id} to the background"
+        )))
+    }
+    /// The last `max_bytes` of one stream of a task started with `split_stderr`;
+    /// `None` when the task keeps no such file.
+    fn tail_stream(
+        &self,
+        _task_id: &str,
+        _stream: OutputStream,
+        _max_bytes: u32,
+    ) -> Result<Option<TasksTailResult>> {
+        Ok(None)
+    }
 }
 
 /// Tells the session runner that a session has something in its inbox.

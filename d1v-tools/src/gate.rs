@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use d1v_core::{ToolContext, ToolOutput, new_id};
+use d1v_core::{ApprovalAnswer, ToolContext, ToolOutput, new_id};
 use d1v_proto::{Approval, Decision, PermissionPreset};
 
 use crate::{
@@ -114,21 +114,37 @@ pub async fn authorize(
         grant_pattern,
         local_only: !notes.is_empty(),
     };
-    let decision = tokio::select! {
-        decision = ctx.services.approver.request(&ctx.session_id, &ctx.turn_id, &ctx.agent_path, approval) => decision,
-        _ = ctx.cancel.cancelled() => Decision::Cancelled,
+    let answer = tokio::select! {
+        answer = ctx.services.approver.request_with_feedback(&ctx.session_id, &ctx.turn_id, &ctx.agent_path, approval) => answer,
+        _ = ctx.cancel.cancelled() => ApprovalAnswer { decision: Decision::Cancelled, feedback: None },
     };
-    if decision.allows() {
-        Ok(())
-    } else {
-        Err(refusal(ask.tool, decision))
+    if answer.decision.allows() {
+        return Ok(());
+    }
+    match answer.feedback {
+        Some(feedback) if answer.decision == Decision::Reject => {
+            Err(rejected_with_feedback(ask.tool, &feedback))
+        }
+        _ => Err(refusal(ask.tool, answer.decision)),
     }
 }
+
+/// OC `CorrectedError`: a rejection with the user's feedback is an ordinary tool
+/// result the model reads, and the turn goes on.
+pub fn rejected_with_feedback(tool: &str, feedback: &str) -> ToolOutput {
+    ToolOutput::denied(format!(
+        "The user declined this action (tool \"{tool}\") and said what to do instead:\n{}",
+        feedback.trim()
+    ))
+}
+
+/// A rejection without feedback: the turn ends and the model must wait for the user.
+pub const DECLINED: &str = "The user declined this action. Do not retry it or attempt it another way; stop and wait for the user.";
 
 /// The model-facing text of a decision that does not allow the call.
 pub fn refusal(tool: &str, decision: Decision) -> ToolOutput {
     let text = match decision {
-        Decision::Reject => format!("the user rejected tool \"{tool}\""),
+        Decision::Reject => return ToolOutput::denied(DECLINED),
         Decision::Cancelled => format!("approval for tool \"{tool}\" was cancelled"),
         Decision::Unavailable => format!(
             "tool \"{tool}\" requires approval, but no approval channel is available: could not ask the user; not executed"

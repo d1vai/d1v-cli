@@ -379,7 +379,59 @@ async fn a_rejected_command_does_not_run() {
         .await
         .unwrap();
     assert_eq!(fx.client.event("tool_result").await["status"], "denied");
-    fx.client.event("turn_finished").await;
+    // A rejection without feedback ends the turn: the user decides what comes next.
+    assert_eq!(
+        fx.client.event("turn_finished").await["outcome"],
+        "interrupted"
+    );
+    assert!(!fx.project.join("out.txt").exists());
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejection_with_feedback_reaches_the_model_and_the_turn_goes_on() {
+    let mut fx = fixture(vec![
+        tool_reply("shell", json!({"command": "echo no > out.txt"})),
+        text_reply("Understood."),
+    ])
+    .await;
+    let session = fx
+        .client
+        .call("sessions.create", json!({"cwd": fx.project, "title": "t"}))
+        .await
+        .unwrap();
+    let id = session["id"].as_str().unwrap().to_string();
+    fx.client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    fx.client
+        .call("sessions.send", json!({"session_id": id, "text": "go"}))
+        .await
+        .unwrap();
+    let asked = fx.client.event("approval_requested").await;
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": asked["approval"]["id"], "decision": "reject", "feedback": "use make test instead"}),
+        )
+        .await
+        .unwrap();
+    let resolved = fx.client.event("approval_resolved").await;
+    assert_eq!(resolved["feedback"], "use make test instead");
+    let result = fx.client.event("tool_result").await;
+    assert_eq!(result["status"], "denied");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap()
+            .contains("use make test instead"),
+        "{result}"
+    );
+    assert_eq!(
+        fx.client.event("turn_finished").await["outcome"],
+        "completed"
+    );
     assert!(!fx.project.join("out.txt").exists());
     fx.daemon.shutdown(true).await;
 }

@@ -3,7 +3,9 @@
 
 use std::collections::HashMap;
 
-use d1v_core::{ChatMessage, ToolCallRequest};
+use std::collections::HashSet;
+
+use d1v_core::{ChatMessage, ReasoningMeta, ToolCallRequest};
 use d1v_proto::{Event, EventBody, MessageSource};
 use serde_json::Value;
 
@@ -11,6 +13,35 @@ use serde_json::Value;
 pub const OUTCOME_UNKNOWN: &str = "The tool call was interrupted after it was recorded, but no result was durably recorded. Its outcome is unknown. Decide whether to retry from the tool semantics: retry only if the operation is read-only or idempotent; if it may have side effects, first verify external state or ask the user. Do not retry blindly.";
 /// DSH `ABORTED_BEFORE_DISPATCH`.
 pub const NOT_DISPATCHED: &str = "Error: tool call aborted before dispatch";
+/// DSH `TOOL_NOT_STARTED`: the model asked for the call, but it was never started.
+pub const NOT_STARTED: &str = "The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.";
+
+/// The text for a recorded call that has no result. `started` is whether a
+/// `ToolStarted` marker exists for it; `markers_in_turn` whether its turn has any
+/// (logs written before the marker existed have none: their outcome is unknown).
+pub fn missing_result_text(started: bool, markers_in_turn: bool) -> &'static str {
+    if started || !markers_in_turn {
+        OUTCOME_UNKNOWN
+    } else {
+        NOT_STARTED
+    }
+}
+
+/// The turn id an event belongs to, for the kinds that carry one.
+pub fn turn_of(body: &EventBody) -> Option<&str> {
+    match body {
+        EventBody::TurnStarted { turn_id }
+        | EventBody::AssistantText { turn_id, .. }
+        | EventBody::Reasoning { turn_id, .. }
+        | EventBody::ToolCall { turn_id, .. }
+        | EventBody::ToolStarted { turn_id, .. }
+        | EventBody::ToolResult { turn_id, .. }
+        | EventBody::ApprovalRequested { turn_id, .. }
+        | EventBody::Todo { turn_id, .. }
+        | EventBody::TurnFinished { turn_id, .. } => Some(turn_id),
+        _ => None,
+    }
+}
 
 pub const SYSTEM_PREFIX: &str = "[system notification — not from the user]";
 
@@ -54,22 +85,34 @@ impl History {
             .collect();
 
         let mut results: HashMap<&str, (u64, &str)> = HashMap::new();
+        let mut started: HashSet<&str> = HashSet::new();
+        let mut marked_turns: HashSet<&str> = HashSet::new();
         for event in &live {
-            if let EventBody::ToolResult {
-                call_id, output, ..
-            } = &event.body
-            {
-                results
-                    .entry(call_id.as_str())
-                    .or_insert((event.seq, output));
+            match &event.body {
+                EventBody::ToolResult {
+                    call_id, output, ..
+                } => {
+                    results
+                        .entry(call_id.as_str())
+                        .or_insert((event.seq, output));
+                }
+                EventBody::ToolStarted { turn_id, call_id } => {
+                    started.insert(call_id);
+                    marked_turns.insert(turn_id);
+                }
+                _ => {}
             }
         }
+        // Reasoning goes back in its own field only within the running turn (spec 6.4).
+        let current_turn = live.iter().rev().find_map(|event| turn_of(&event.body));
 
         let from_parent = own_path.len() > 1;
         let mut builder = Builder {
             entries: Vec::new(),
             current: None,
             results,
+            started,
+            marked_turns,
         };
         for event in live {
             match &event.body {
@@ -82,7 +125,12 @@ impl History {
                         },
                     });
                 }
-                EventBody::Reasoning { text, .. } => {
+                EventBody::Reasoning {
+                    turn_id,
+                    text,
+                    field,
+                    replay,
+                } => {
                     if builder.current.as_ref().is_some_and(|current| {
                         current.reasoning.is_some()
                             || !current.text.is_empty()
@@ -90,7 +138,15 @@ impl History {
                     }) {
                         builder.flush();
                     }
-                    builder.current(event.seq).reasoning = Some(text.clone());
+                    let current = builder.current(event.seq);
+                    current.reasoning = (!text.is_empty()).then(|| text.clone());
+                    current.reasoning_meta = ReasoningMeta {
+                        field: field
+                            .clone()
+                            .filter(|_| current_turn == Some(turn_id.as_str())),
+                        replay: replay.as_ref().and_then(|value| value.as_array().cloned()),
+                    };
+                    current.turn_id = Some(turn_id.clone());
                 }
                 EventBody::AssistantText { text, .. } => {
                     if builder.current.as_ref().is_some_and(|current| {
@@ -101,12 +157,14 @@ impl History {
                     builder.current(event.seq).text = text.clone();
                 }
                 EventBody::ToolCall {
+                    turn_id,
                     call_id,
                     name,
                     arguments,
-                    ..
                 } => {
-                    builder.current(event.seq).calls.push(ToolCallRequest {
+                    let current = builder.current(event.seq);
+                    current.turn_id.get_or_insert_with(|| turn_id.clone());
+                    current.calls.push(ToolCallRequest {
                         id: call_id.clone(),
                         name: name.clone(),
                         arguments: arguments_text(arguments),
@@ -155,8 +213,10 @@ impl History {
 
 struct Pending {
     first_seq: u64,
+    turn_id: Option<String>,
     text: String,
     reasoning: Option<String>,
+    reasoning_meta: ReasoningMeta,
     calls: Vec<ToolCallRequest>,
 }
 
@@ -164,14 +224,19 @@ struct Builder<'a> {
     entries: Vec<Entry>,
     current: Option<Pending>,
     results: HashMap<&'a str, (u64, &'a str)>,
+    /// Calls with a `ToolStarted` marker, and the turns that have any.
+    started: HashSet<&'a str>,
+    marked_turns: HashSet<&'a str>,
 }
 
 impl Builder<'_> {
     fn current(&mut self, seq: u64) -> &mut Pending {
         self.current.get_or_insert_with(|| Pending {
             first_seq: seq,
+            turn_id: None,
             text: String::new(),
             reasoning: None,
+            reasoning_meta: ReasoningMeta::default(),
             calls: Vec::new(),
         })
     }
@@ -186,13 +251,22 @@ impl Builder<'_> {
             message: ChatMessage::Assistant {
                 text: pending.text,
                 reasoning: pending.reasoning,
+                reasoning_meta: pending.reasoning_meta,
                 tool_calls: pending.calls,
             },
         });
+        let markers_in_turn = pending
+            .turn_id
+            .as_deref()
+            .is_some_and(|turn| self.marked_turns.contains(turn));
         for call in calls {
             let (seq, content) = match self.results.remove(call.id.as_str()) {
                 Some((seq, output)) => (seq, output.to_string()),
-                None => (pending.first_seq, OUTCOME_UNKNOWN.to_string()),
+                None => (
+                    pending.first_seq,
+                    missing_result_text(self.started.contains(call.id.as_str()), markers_in_turn)
+                        .to_string(),
+                ),
             };
             self.entries.push(Entry {
                 first_seq: seq,
@@ -319,6 +393,8 @@ mod tests {
                 EventBody::Reasoning {
                     turn_id: "t".into(),
                     text: "think".into(),
+                    field: Some("reasoning_content".into()),
+                    replay: None,
                 },
             ),
             event(
@@ -361,6 +437,7 @@ mod tests {
                 text,
                 reasoning,
                 tool_calls,
+                ..
             } => {
                 assert_eq!(text, "looking");
                 assert_eq!(reasoning.as_deref(), Some("think"));
@@ -506,5 +583,79 @@ mod tests {
             PRUNE_HEAD_CHARS + PRUNE_TAIL_CHARS + PRUNE_MARKER.chars().count()
         );
         assert!(prune_text("short").is_none());
+    }
+
+    #[test]
+    fn orphaned_calls_say_whether_they_started() {
+        let started = |id: &str| EventBody::ToolStarted {
+            turn_id: "t".into(),
+            call_id: id.into(),
+        };
+        let events = vec![
+            event(1, &["main"], call("a")),
+            event(2, &["main"], call("b")),
+            event(3, &["main"], call("c")),
+            event(4, &["main"], started("a")),
+            event(5, &["main"], result("a", "A")),
+            event(6, &["main"], started("b")),
+        ];
+        let texts: Vec<String> = History::build(&events, &main())
+            .messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ChatMessage::Tool { content, .. } => Some(content),
+                _ => None,
+            })
+            .collect();
+        // a finished; b started without a result; c was never started.
+        assert_eq!(texts, ["A", OUTCOME_UNKNOWN, NOT_STARTED]);
+
+        // A log from before the marker existed: the outcome is unknown.
+        let legacy = vec![event(1, &["main"], call("x"))];
+        let messages = History::build(&legacy, &main()).messages();
+        assert!(
+            matches!(&messages[1], ChatMessage::Tool { content, .. } if content == OUTCOME_UNKNOWN)
+        );
+    }
+
+    #[test]
+    fn reasoning_keeps_its_field_in_the_running_turn_and_its_replay_always() {
+        let reasoning = |turn: &str, text: &str| EventBody::Reasoning {
+            turn_id: turn.into(),
+            text: text.into(),
+            field: Some("reasoning".into()),
+            replay: Some(json!([{"type": "thinking", "signature": "sig"}])),
+        };
+        let answer = |turn: &str| EventBody::AssistantText {
+            turn_id: turn.into(),
+            text: "ok".into(),
+        };
+        let events = vec![
+            event(1, &["main"], reasoning("t1", "old")),
+            event(2, &["main"], answer("t1")),
+            event(
+                3,
+                &["main"],
+                EventBody::TurnStarted {
+                    turn_id: "t2".into(),
+                },
+            ),
+            event(4, &["main"], reasoning("t2", "new")),
+            event(5, &["main"], answer("t2")),
+        ];
+        let metas: Vec<ReasoningMeta> = History::build(&events, &main())
+            .messages()
+            .into_iter()
+            .filter_map(|message| match message {
+                ChatMessage::Assistant { reasoning_meta, .. } => Some(reasoning_meta),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].field, None);
+        assert_eq!(metas[1].field.as_deref(), Some("reasoning"));
+        for meta in metas {
+            assert_eq!(meta.replay.unwrap()[0]["signature"], "sig");
+        }
     }
 }

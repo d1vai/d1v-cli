@@ -9,9 +9,9 @@ use std::{
 };
 
 use d1v_core::{
-    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, ImagePart,
-    LlmError, ResolvedModel, Services, SessionPatch, Tool, ToolContext, ToolOutput, ToolRegistry,
-    new_id,
+    ApprovalAnswer, Approver, CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError,
+    FinishReason, ImagePart, LlmError, ResolvedModel, Services, SessionPatch, Tool, ToolContext,
+    ToolOutput, ToolRegistry, new_id,
 };
 use d1v_proto::{
     Approval, Decision, Event, EventBody, MessageSource, PermissionPreset, ProviderCall,
@@ -20,12 +20,13 @@ use d1v_proto::{
 };
 use futures_util::StreamExt;
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::Notify;
 
 use crate::{
     catalog, compaction,
-    history::{self, History, NOT_DISPATCHED, OUTCOME_UNKNOWN, SYSTEM_PREFIX},
+    history::{self, History, NOT_DISPATCHED, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
+    repair,
     subagent::SubagentTool,
     transport,
     wrap_up::{self, WRAP_UP_TOOL, WrapUpTool},
@@ -60,6 +61,8 @@ pub const TRUNCATED_ARGUMENTS: &str = "The tool call was not executed because th
 /// reason than the output limit (its content filter).
 pub const INCOMPLETE_ARGUMENTS: &str = "Tool call arguments were not completed and were not executed. Reissue the call with complete arguments.";
 pub const TOOLS_DISABLED: &str = "Tools are disabled after the maximum agent steps";
+/// A rejection without feedback (Claude Code / OC): the turn ends and the model waits.
+pub const DECLINED: &str = "The user declined this action. Do not retry it or attempt it another way; stop and wait for the user.";
 pub const INTERRUPTED_BY_USER: &str = "Tool execution was interrupted by the user before it reported back. Its outcome is unknown: verify external state before retrying anything that may have side effects.";
 
 /// DSH repeat-tool-reminder texts.
@@ -79,8 +82,8 @@ pub struct AgentConfig {
     /// Steps per turn; at the last one tools are disabled and the model is asked for a
     /// summary. `0` means no limit (OC and DSH have none by default).
     pub max_steps: u32,
-    /// Subagents running at the same time, across all sessions (DSH
-    /// `maxActiveSubagents`: 8).
+    /// Subagents of one session running at the same time (DSH `maxActiveSubagents`:
+    /// 8). A spawn beyond it is refused.
     pub subagent_concurrency: usize,
     /// Read-only tool calls of one step running at the same time (DSH default 10).
     pub tool_concurrency: usize,
@@ -102,8 +105,16 @@ pub struct AgentConfig {
     pub repeat_thresholds: Vec<u32>,
     /// `finish_reason: length` continuations before the turn fails (OC: 2).
     pub max_length_continuations: u32,
-    /// Safety cap on one tool result shown to the model; tools cap themselves first.
+    /// OC generic tool-output cap (`MAX_LINES`, `MAX_BYTES`): the head of a longer
+    /// result is shown and the full text saved to `tool_output_dir`.
+    pub tool_output_max_lines: usize,
     pub tool_output_max_bytes: usize,
+    /// Where full tool output is saved (`<data>/tool-output`); files older than seven
+    /// days are removed when the agent starts. `None`: not saved.
+    pub tool_output_dir: Option<PathBuf>,
+    /// OC `COOPERATIVE_STOP`: after a cancel, tools that already started get this long
+    /// to settle, and their results are kept.
+    pub cooperative_stop: Duration,
 }
 
 impl Default for AgentConfig {
@@ -122,7 +133,10 @@ impl Default for AgentConfig {
             instructions_max_bytes: prompt::INSTRUCTIONS_MAX_BYTES,
             repeat_thresholds: vec![3, 5, 8],
             max_length_continuations: 2,
-            tool_output_max_bytes: 256 * 1024,
+            tool_output_max_lines: 2_000,
+            tool_output_max_bytes: 50 * 1024,
+            tool_output_dir: None,
+            cooperative_stop: Duration::from_secs(5),
         }
     }
 }
@@ -177,7 +191,8 @@ pub struct Agent {
     /// only: the log stores the text of a result, and only recent pictures are worth their
     /// tokens on later requests.
     images: Mutex<HashMap<String, VecDeque<(String, ImagePart)>>>,
-    pub(crate) subagent_slots: Arc<Semaphore>,
+    /// Subagents by session and name, for follow-ups and per-session limits.
+    pub(crate) children: Mutex<HashMap<(String, String), crate::subagent::Child>>,
     subagent_counters: Mutex<HashMap<String, u32>>,
 }
 
@@ -196,6 +211,10 @@ const RECENT_IMAGES: usize = 3;
 /// Ends the logged text of a result that came with a picture.
 const IMAGE_NOTE: &str =
     "\n[A picture came with this result. It is attached while it is one of the most recent.]";
+const PDF_NOTE: &str =
+    "\n[A PDF came with this result. It is attached while it is one of the most recent.]";
+const PDF_UNSEEN_NOTE: &str =
+    "\n[The current model cannot read PDF attachments, so this one is not attached.]";
 const IMAGE_UNSEEN_NOTE: &str = "\n[The current model cannot view pictures, so this one is not attached. Use the text tools (read the page, find elements) instead.]";
 
 struct Planned {
@@ -203,13 +222,17 @@ struct Planned {
     name: String,
     /// The tool that ran instead of `name` (OC input repair: `bash` runs as `shell`).
     alias_of: Option<&'static str>,
+    /// As the model wrote them (logged and used for the repeat check).
     arguments: Value,
+    /// After schema-guided repair: what the tool receives.
+    input: Value,
     action: Action,
     exclusive: bool,
 }
 
+/// A call's result, `None` when it was not started because the step was stopping.
 type ToolFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, ToolOutput)> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = (usize, Option<ToolOutput>)> + Send + 'a>>;
 
 enum StepError {
     Cancelled,
@@ -218,6 +241,9 @@ enum StepError {
 
 impl Agent {
     pub fn new(services: Services, tools: ToolRegistry, config: AgentConfig) -> Arc<Self> {
+        if let Some(dir) = &config.tool_output_dir {
+            prune_tool_output(dir, Duration::from_secs(7 * 24 * 3600));
+        }
         Arc::new_cyclic(|weak| {
             let base_tools = tools.filtered(|tool| {
                 tool.name != WRAP_UP_TOOL && tool.name != crate::subagent::SUBAGENT_TOOL
@@ -229,7 +255,7 @@ impl Agent {
                 services,
                 base_tools,
                 tools: main_tools,
-                subagent_slots: Arc::new(Semaphore::new(config.subagent_concurrency.max(1))),
+                children: Mutex::new(HashMap::new()),
                 config,
                 live: Mutex::new(HashMap::new()),
                 prune_floor: Mutex::new(HashMap::new()),
@@ -328,6 +354,16 @@ impl Agent {
                 _ => None,
             })
             .collect();
+        // Spec 1.6: started (outcome unknown) or never started; turns logged before the
+        // marker existed have no markers, so their outcome is unknown.
+        let mut started: HashSet<&str> = HashSet::new();
+        let mut marked_turns: HashSet<&str> = HashSet::new();
+        for event in &events {
+            if let EventBody::ToolStarted { turn_id, call_id } = &event.body {
+                started.insert(call_id);
+                marked_turns.insert(turn_id);
+            }
+        }
         for event in &events {
             if let EventBody::ToolCall {
                 turn_id, call_id, ..
@@ -341,7 +377,11 @@ impl Agent {
                         turn_id: turn_id.clone(),
                         call_id: call_id.clone(),
                         status: ToolStatus::Interrupted,
-                        output: OUTCOME_UNKNOWN.to_string(),
+                        output: crate::history::missing_result_text(
+                            started.contains(call_id.as_str()),
+                            marked_turns.contains(turn_id.as_str()),
+                        )
+                        .to_string(),
                         detail: None,
                     },
                 )?;
@@ -461,7 +501,6 @@ impl Agent {
         let Some(recent) = images.get(session_id).filter(|recent| !recent.is_empty()) else {
             return;
         };
-        let visible = catalog::supports_images(model);
         for message in messages {
             let ChatMessage::Tool {
                 call_id,
@@ -474,10 +513,15 @@ impl Agent {
             let Some((_, picture)) = recent.iter().find(|(id, _)| id == call_id) else {
                 continue;
             };
+            let (visible, unseen) = if picture.is_pdf() {
+                (catalog::supports_pdf(model), PDF_UNSEEN_NOTE)
+            } else {
+                (catalog::supports_images(model), IMAGE_UNSEEN_NOTE)
+            };
             if visible {
                 *image = Some(picture.clone());
             } else {
-                content.push_str(IMAGE_UNSEEN_NOTE);
+                content.push_str(unseen);
             }
         }
     }
@@ -527,6 +571,19 @@ impl Agent {
                         }
                     }
                     Err(error) => tracing::warn!(%error, "could not read steer messages"),
+                }
+            } else {
+                // Follow-ups the parent sent while this subagent runs join at the step
+                // boundary.
+                for text in self.take_follow_ups(&run) {
+                    self.append(
+                        &run.session_id,
+                        &run.path,
+                        EventBody::Message {
+                            source: MessageSource::System,
+                            text,
+                        },
+                    );
                 }
             }
 
@@ -726,13 +783,18 @@ impl Agent {
             // The reply is complete: make it durable.
             add_usage(&mut result.usage, &response.usage);
             let mut last_seq = None;
-            if let Some(reasoning) = response.reasoning.as_ref().filter(|text| !text.is_empty())
+            // Spec 6.4: the reasoning, the field it came in and any provider blocks that
+            // must go back verbatim are logged, so they survive a restart.
+            let reasoning = response.reasoning.clone().unwrap_or_default();
+            if (!reasoning.is_empty() || response.reasoning_meta.replay.is_some())
                 && let Some(event) = self.append(
                     &run.session_id,
                     &run.path,
                     EventBody::Reasoning {
                         turn_id: run.turn_id.clone(),
-                        text: reasoning.clone(),
+                        text: reasoning,
+                        field: response.reasoning_meta.field.clone(),
+                        replay: response.reasoning_meta.replay.clone().map(Value::Array),
                     },
                 )
             {
@@ -826,6 +888,17 @@ impl Agent {
                     Action::Done(_) => false,
                     _ => is_exclusive(alias_of.unwrap_or(&call.name), &all_tools),
                 };
+                // Spec 6.2: schema-guided repair of mistyped arguments.
+                let input = match &action {
+                    Action::Done(_) => logged.clone(),
+                    _ => {
+                        let target = alias_of.unwrap_or(&call.name);
+                        match all_tools.iter().find(|tool| tool.name == target) {
+                            Some(tool) => repair::repair(&tool.parameters, logged.clone()),
+                            None => logged.clone(),
+                        }
+                    }
+                };
                 planned.push(Planned {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
@@ -834,6 +907,7 @@ impl Agent {
                         _ => alias_of,
                     },
                     arguments: logged,
+                    input,
                     action,
                     exclusive,
                 });
@@ -844,8 +918,9 @@ impl Agent {
                 _ => None,
             };
 
-            let executed = self.execute(&run, &session, planned).await;
-            if run.cancel.is_cancelled() {
+            let (executed, declined) = self.execute(&run, &session, planned).await;
+            // A rejection without feedback ends the turn: the user decides what next.
+            if run.cancel.is_cancelled() || declined {
                 result.outcome = TurnOutcome::Interrupted;
                 return result;
             }
@@ -937,26 +1012,45 @@ impl Agent {
 
     /// Runs the planned calls (DSH batch): consecutive parallel calls share a pool of
     /// `tool_concurrency`, an exclusive call runs alone, results are committed in model
-    /// order. On cancel, every call without a result gets an `Interrupted` one.
+    /// order as they settle. Approvals are asked one at a time in model order. On cancel,
+    /// or when the user rejects a call without feedback, no further call starts, the
+    /// started ones get `cooperative_stop` to settle (their results are kept) and every
+    /// other call gets an `Interrupted` result. Returns the results and whether the user
+    /// declined a call.
     async fn execute(
         &self,
         run: &Run,
         session: &SessionInfo,
         planned: Vec<Planned>,
-    ) -> Vec<(String, Value, ToolOutput)> {
+    ) -> (Vec<(String, Value, ToolOutput)>, bool) {
         if planned.is_empty() {
-            return Vec::new();
+            return (Vec::new(), false);
         }
-        let ctx = ToolContext {
-            session_id: run.session_id.clone(),
-            turn_id: run.turn_id.clone(),
-            agent_path: run.path.clone(),
-            cwd: PathBuf::from(&session.cwd),
-            preset: session.preset,
-            may_write: run.may_write,
-            cancel: run.cancel.child_token(),
-            services: self.services.clone(),
-        };
+        let step_cancel = run.cancel.child_token();
+        let gate = Arc::new(StepGate::new(planned.len()));
+        let contexts: Vec<ToolContext> = planned
+            .iter()
+            .enumerate()
+            .map(|(index, call)| ToolContext {
+                session_id: run.session_id.clone(),
+                turn_id: run.turn_id.clone(),
+                agent_path: run.path.clone(),
+                cwd: PathBuf::from(&session.cwd),
+                preset: session.preset,
+                may_write: run.may_write,
+                cancel: step_cancel.clone(),
+                services: Services {
+                    approver: Arc::new(CallApprover {
+                        inner: self.services.approver.clone(),
+                        gate: gate.clone(),
+                        index,
+                        call_id: call.call_id.clone(),
+                        cancel: step_cancel.clone(),
+                    }),
+                    ..self.services.clone()
+                },
+            })
+            .collect();
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for (index, call) in planned.iter().enumerate() {
             match groups.last_mut() {
@@ -971,7 +1065,7 @@ impl Agent {
             let work = async {
                 for group in &groups {
                     // A tool that returned on cancel must not let the next group start.
-                    if run.cancel.is_cancelled() {
+                    if step_cancel.is_cancelled() {
                         break;
                     }
                     // Boxed up front: a lazily mapped iterator of borrowing futures trips
@@ -979,20 +1073,49 @@ impl Agent {
                     let mut futures: Vec<ToolFuture<'_>> = Vec::with_capacity(group.len());
                     for &index in group {
                         let call = &planned[index];
-                        let ctx = &ctx;
+                        let ctx = &contexts[index];
                         let started = started.clone();
+                        let gate = gate.clone();
                         futures.push(Box::pin(async move {
+                            // Not started once the step is stopping.
+                            if ctx.cancel.is_cancelled() {
+                                return (index, None);
+                            }
                             started.lock().unwrap().insert(index);
-                            (index, self.call_tool(ctx, call).await)
+                            if !matches!(call.action, Action::Done(_)) {
+                                // Spec 1.6: tells a call that never ran from one whose
+                                // outcome is unknown after a crash.
+                                self.append(
+                                    &ctx.session_id,
+                                    &ctx.agent_path,
+                                    EventBody::ToolStarted {
+                                        turn_id: ctx.turn_id.clone(),
+                                        call_id: call.call_id.clone(),
+                                    },
+                                );
+                            }
+                            let output = self.call_tool(ctx, call).await;
+                            gate.settle(index);
+                            (index, Some(output))
                         }));
                     }
                     let mut stream = futures_util::stream::iter(futures)
                         .buffered(self.config.tool_concurrency.max(1));
                     while let Some((index, output)) = stream.next().await {
-                        let mut output = cap_output(output, self.config.tool_output_max_bytes);
-                        // A tool that gave up because the user stopped the turn keeps
-                        // its text (output so far) but is recorded as interrupted.
-                        if run.cancel.is_cancelled() && output.status != ToolStatus::Ok {
+                        let Some(output) = output else { continue };
+                        let mut output = if gate.declined() == Some(index) {
+                            // The decline is its own channel: whatever the tool made of
+                            // the refusal, the model reads this.
+                            ToolOutput::denied(DECLINED)
+                        } else {
+                            self.cap_output(output)
+                        };
+                        // A tool that gave up because the turn stopped keeps its text
+                        // (output so far) but is recorded as interrupted.
+                        if step_cancel.is_cancelled()
+                            && gate.declined() != Some(index)
+                            && output.status != ToolStatus::Ok
+                        {
                             output.status = ToolStatus::Interrupted;
                         }
                         self.commit(run, &planned[index], &output);
@@ -1000,9 +1123,16 @@ impl Agent {
                     }
                 }
             };
-            tokio::select! {
-                _ = work => {}
-                _ = run.cancel.cancelled() => {}
+            let mut work = std::pin::pin!(work);
+            let stopped = tokio::select! {
+                _ = &mut work => false,
+                _ = run.cancel.cancelled() => true,
+                _ = gate.decline.cancelled() => true,
+            };
+            if stopped {
+                // OC: stop the siblings, then give the started ones time to settle.
+                step_cancel.cancel();
+                let _ = tokio::time::timeout(self.config.cooperative_stop, &mut work).await;
             }
         }
 
@@ -1012,15 +1142,20 @@ impl Agent {
             let output = match outputs[index].take() {
                 Some(output) => output,
                 None => {
-                    let text = if started.contains(&index) {
-                        INTERRUPTED_BY_USER
+                    let output = if gate.declined() == Some(index) {
+                        ToolOutput::denied(DECLINED)
                     } else {
-                        NOT_DISPATCHED
-                    };
-                    let output = ToolOutput {
-                        status: ToolStatus::Interrupted,
-                        output: text.to_string(),
-                        detail: None,
+                        ToolOutput {
+                            status: ToolStatus::Interrupted,
+                            output: if started.contains(&index) {
+                                INTERRUPTED_BY_USER
+                            } else {
+                                NOT_DISPATCHED
+                            }
+                            .to_string(),
+                            detail: None,
+                            image: None,
+                        }
                     };
                     self.commit(run, call, &output);
                     output
@@ -1028,7 +1163,45 @@ impl Agent {
             };
             executed.push((call.name.clone(), call.arguments.clone(), output));
         }
-        executed
+        (executed, gate.declined().is_some())
+    }
+
+    /// OC generic tool-output cap: at most `tool_output_max_lines` lines and
+    /// `tool_output_max_bytes` bytes of the head, the full text saved to a file the
+    /// model is pointed to. Results whose tool fitted them itself (a `truncated` key in
+    /// the detail) are left alone.
+    fn cap_output(&self, mut output: ToolOutput) -> ToolOutput {
+        if output
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail.get("truncated").is_some())
+        {
+            return output;
+        }
+        let Some((head, shown, total, cut)) = head_of(
+            &output.output,
+            self.config.tool_output_max_lines,
+            self.config.tool_output_max_bytes,
+        ) else {
+            return output;
+        };
+        let saved = match &self.config.tool_output_dir {
+            Some(dir) => {
+                let file = dir.join(new_id("tool"));
+                match std::fs::create_dir_all(dir)
+                    .and_then(|()| std::fs::write(&file, output.output.as_bytes()))
+                {
+                    Ok(()) => format!("full output saved to {}", file.display()),
+                    Err(error) => format!("full output could not be saved: {error}"),
+                }
+            }
+            None => "full output could not be saved: no output directory".to_string(),
+        };
+        output.output = format!(
+            "{head}\n[showing lines 1-{shown} of {total}{}; {saved}]",
+            if cut { " (last line cut)" } else { "" }
+        );
+        output
     }
 
     fn commit(&self, run: &Run, call: &Planned, output: &ToolOutput) {
@@ -1103,21 +1276,25 @@ impl Agent {
             grant_pattern: Some("*".into()),
             local_only: false,
         };
-        let decision = tokio::select! {
-            decision = self.services.approver.request(
+        let answer = tokio::select! {
+            answer = ctx.services.approver.request_with_feedback(
                 &ctx.session_id,
                 &ctx.turn_id,
                 &ctx.agent_path,
                 approval,
-            ) => decision,
-            _ = ctx.cancel.cancelled() => Decision::Cancelled,
+            ) => answer,
+            _ = ctx.cancel.cancelled() => ApprovalAnswer { decision: Decision::Cancelled, feedback: None },
         };
-        match decision {
+        match answer.decision {
             Decision::AllowOnce | Decision::AllowAlways => Ok(()),
-            Decision::Reject => Err(ToolOutput::denied(format!(
-                "The user rejected \"{}\". Do not retry it; ask what to do instead.",
-                call.name
-            ))),
+            Decision::Reject => Err(match answer.feedback {
+                Some(feedback) => ToolOutput::denied(format!(
+                    "The user declined this action (tool \"{}\") and said what to do instead:\n{}",
+                    call.name,
+                    feedback.trim()
+                )),
+                None => ToolOutput::denied(DECLINED),
+            }),
             Decision::Cancelled => Err(ToolOutput::denied(format!(
                 "\"{}\" was cancelled before the user answered.",
                 call.name
@@ -1143,7 +1320,18 @@ impl Agent {
     async fn run_action(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
         match &call.action {
             Action::Done(output) => output.clone(),
-            Action::Local(tool) => tool.call(ctx, call.arguments.clone()).await,
+            Action::Local(tool) => {
+                let mut output = tool.call(ctx, call.input.clone()).await;
+                // A picture or PDF (read): kept with the recent ones and attached to the
+                // result for models that accept it, like the pictures of client tools.
+                if let Some(image) = output.image.take() {
+                    output
+                        .output
+                        .push_str(if image.is_pdf() { PDF_NOTE } else { IMAGE_NOTE });
+                    self.remember_image(&ctx.session_id, &call.call_id, image);
+                }
+                output
+            }
             Action::External { read_only } => {
                 if !read_only && let Err(refusal) = self.authorize_external(ctx, call).await {
                     return refusal;
@@ -1151,7 +1339,7 @@ impl Agent {
                 let request = ProviderCall {
                     session_id: ctx.session_id.clone(),
                     tool: call.name.clone(),
-                    arguments: call.arguments.clone(),
+                    arguments: call.input.clone(),
                 };
                 match self.services.external.call(request).await {
                     Ok(reply) => {
@@ -1198,7 +1386,6 @@ impl Agent {
         let mut timeouts: u32 = 0;
         // "No network path" failures: when they started, and how many were retried.
         let mut unreachable: Option<(tokio::time::Instant, u32)> = None;
-        let mut empty_retried = false;
         loop {
             if run.cancel.is_cancelled() {
                 return Err(StepError::Cancelled);
@@ -1241,10 +1428,26 @@ impl Agent {
                     if response.text.is_empty()
                         && response.tool_calls.is_empty()
                         && response.finish == FinishReason::Stop
-                        && !empty_retried =>
+                        && attempt < self.config.max_retries =>
                 {
-                    // DSH EMPTY_RESPONSE: retried once.
-                    empty_retried = true;
+                    // DSH EMPTY_RESPONSE is retryable: same budget and schedule as any
+                    // other retryable failure. When the budget is spent the empty reply
+                    // stands.
+                    attempt += 1;
+                    let delay = backoff(
+                        self.config.retry_initial_delay,
+                        self.config.retry_max_delay,
+                        attempt,
+                    );
+                    tracing::info!(
+                        attempt,
+                        delay_ms = delay.as_millis() as u64,
+                        "the model sent an empty reply; retrying"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = run.cancel.cancelled() => return Err(StepError::Cancelled),
+                    }
                 }
                 Ok(response) => return Ok(response),
                 Err(LlmError::Cancelled) => return Err(StepError::Cancelled),
@@ -1298,12 +1501,10 @@ impl Agent {
             self.config.retry_max_delay,
             attempt,
         );
-        let requested = match error {
-            LlmError::RateLimited {
-                retry_after_ms: Some(ms),
-            } => Duration::from_millis(*ms).min(self.config.retry_after_max),
-            _ => Duration::ZERO,
-        };
+        // OC honours retry-after for rate limits and server errors alike.
+        let requested = error.retry_after_ms().map_or(Duration::ZERO, |ms| {
+            Duration::from_millis(ms).min(self.config.retry_after_max)
+        });
         scheduled.max(requested)
     }
 
@@ -1403,6 +1604,7 @@ impl Agent {
                 messages.push(ChatMessage::Assistant {
                     text: response.text,
                     reasoning: None,
+                    reasoning_meta: Default::default(),
                     tool_calls: Vec::new(),
                 });
                 messages.push(ChatMessage::User {
@@ -1486,19 +1688,185 @@ fn is_exclusive(name: &str, tools: &[ToolDescriptor]) -> bool {
         .is_none_or(|tool| !tool.read_only)
 }
 
-fn cap_output(mut output: ToolOutput, max_bytes: usize) -> ToolOutput {
-    if output.output.len() > max_bytes {
-        let mut end = max_bytes;
-        while !output.output.is_char_boundary(end) {
-            end -= 1;
-        }
-        let total = output.output.len();
-        output.output.truncate(end);
-        output.output.push_str(&format!(
-            "\n[output truncated: showing {end} of {total} bytes]"
-        ));
+/// The head of `text` within `max_lines` lines and `max_bytes` bytes, never cut
+/// inside a character and not ending on a line break: `(head, lines shown, total lines,
+/// last line cut)`. `None` when the whole text fits.
+fn head_of(text: &str, max_lines: usize, max_bytes: usize) -> Option<(&str, usize, usize, bool)> {
+    let total = text.lines().count();
+    if total <= max_lines && text.len() <= max_bytes {
+        return None;
     }
-    output
+    let mut end = 0;
+    let mut shown = 0;
+    let mut cut = false;
+    for line in text.split_inclusive('\n') {
+        if shown == max_lines {
+            break;
+        }
+        if end + line.len() > max_bytes {
+            // Part of this line fits: show it, cut.
+            let mut room = max_bytes - end;
+            while !line.is_char_boundary(room) {
+                room -= 1;
+            }
+            if room > 0 {
+                end += room;
+                shown += 1;
+                cut = true;
+            }
+            break;
+        }
+        end += line.len();
+        shown += 1;
+    }
+    let head = text[..end].trim_end_matches('\n');
+    Some((head, shown, total, cut))
+}
+
+#[cfg(test)]
+pub(crate) fn head_of_for_tests(
+    text: &str,
+    max_lines: usize,
+    max_bytes: usize,
+) -> Option<(&str, usize, usize, bool)> {
+    head_of(text, max_lines, max_bytes)
+}
+
+/// Removes saved tool output older than `max_age`.
+fn prune_tool_output(dir: &std::path::Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > max_age);
+        if old {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// One step's approvals, asked one at a time in model order, and the user's decline.
+pub(crate) struct StepGate {
+    /// Calls past their approval point (asked and answered, or finished).
+    settled: Mutex<Vec<bool>>,
+    changed: Notify,
+    declined: Mutex<Option<usize>>,
+    /// Fires when the user rejects a call without feedback.
+    decline: CancellationToken,
+}
+
+impl StepGate {
+    fn new(calls: usize) -> Self {
+        Self {
+            settled: Mutex::new(vec![false; calls]),
+            changed: Notify::new(),
+            declined: Mutex::new(None),
+            decline: CancellationToken::new(),
+        }
+    }
+
+    fn settle(&self, index: usize) {
+        if let Some(flag) = self.settled.lock().unwrap().get_mut(index) {
+            *flag = true;
+        }
+        self.changed.notify_waiters();
+    }
+
+    /// Resolves once every earlier call is past its approval point.
+    async fn wait_turn(&self, index: usize) {
+        loop {
+            let notified = self.changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.settled.lock().unwrap()[..index]
+                .iter()
+                .all(|done| *done)
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn decline(&self, index: usize) {
+        self.declined.lock().unwrap().get_or_insert(index);
+        self.decline.cancel();
+    }
+
+    fn declined(&self) -> Option<usize> {
+        *self.declined.lock().unwrap()
+    }
+}
+
+/// The approver one call sees: fills in the call id, waits for the earlier calls'
+/// approvals, and reports a rejection without feedback to the step on its own channel
+/// (spec section 9 item 5), so no tool's error mapping can turn it into ordinary output.
+struct CallApprover {
+    inner: Arc<dyn Approver>,
+    gate: Arc<StepGate>,
+    index: usize,
+    call_id: String,
+    cancel: CancellationToken,
+}
+
+#[async_trait::async_trait]
+impl Approver for CallApprover {
+    async fn request(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        agent_path: &[String],
+        approval: d1v_proto::Approval,
+    ) -> Decision {
+        self.request_with_feedback(session_id, turn_id, agent_path, approval)
+            .await
+            .decision
+    }
+
+    async fn request_with_feedback(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        agent_path: &[String],
+        mut approval: d1v_proto::Approval,
+    ) -> ApprovalAnswer {
+        if approval.call_id.is_empty() {
+            approval.call_id = self.call_id.clone();
+        }
+        let cancelled = ApprovalAnswer {
+            decision: Decision::Cancelled,
+            feedback: None,
+        };
+        tokio::select! {
+            () = self.gate.wait_turn(self.index) => {}
+            () = self.cancel.cancelled() => return cancelled,
+        }
+        // An earlier call was declined: the step is ending, ask nothing more.
+        if self.gate.declined().is_some() {
+            return cancelled;
+        }
+        let answer = tokio::select! {
+            answer = self.inner.request_with_feedback(session_id, turn_id, agent_path, approval) => answer,
+            () = self.cancel.cancelled() => cancelled,
+        };
+        let feedback = answer
+            .feedback
+            .clone()
+            .filter(|text| !text.trim().is_empty());
+        if answer.decision == Decision::Reject && feedback.is_none() {
+            self.gate.decline(self.index);
+        }
+        self.gate.settle(self.index);
+        ApprovalAnswer {
+            decision: answer.decision,
+            feedback,
+        }
+    }
 }
 
 /// Exponential from `initial`, doubling per attempt (1-based), capped at `max`, with

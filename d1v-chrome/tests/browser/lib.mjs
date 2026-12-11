@@ -516,7 +516,7 @@ export class Agent {
     this.pendingRequest = null;
     this.steps = 0;
     this.seq = 0;
-    this.onApproval = null; // async (event) => decision
+    this.onApproval = null; // async (event) => decision | { decision, feedback }
   }
 
   async newSession(preset = 'full_access', title = 'Browser harness') {
@@ -571,8 +571,13 @@ export class Agent {
       const first = await Promise.race([resultPromise.then(() => null), approvalPromise]);
       if (first) {
         approval = first;
-        const decision = await this.onApproval(first);
-        await this.client.call('approvals.respond', { session_id: this.session, approval_id: first.approval.id, decision });
+        // A decision, or { decision, feedback }. A rejection without feedback ends the turn,
+        // so scenarios that go on after a rejection give one.
+        const answer = await this.onApproval(first);
+        const { decision, feedback } = typeof answer === 'string' ? { decision: answer } : answer;
+        await this.client.call('approvals.respond', {
+          session_id: this.session, approval_id: first.approval.id, decision, ...(feedback ? { feedback } : {}),
+        });
       }
     }
     const result = await resultPromise;

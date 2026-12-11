@@ -10,7 +10,8 @@ use d1v_core::{
     ToolRegistry,
 };
 use d1v_proto::{
-    EventBody, Lifetime, MessageSource, TaskState, ToolDescriptor, ToolStatus, TurnOutcome, Wake,
+    EventBody, Lifetime, MessageSource, TaskKind, TaskState, ToolDescriptor, ToolStatus,
+    TurnOutcome, Wake,
 };
 use serde_json::json;
 
@@ -860,17 +861,34 @@ async fn overflow_without_anything_to_compact_fails() {
     assert_eq!(harness.llm.requests().len(), 1);
 }
 
+/// Waits until `count` subagent rounds have finished.
+async fn finished_rounds(harness: &Harness, count: usize) -> Vec<(String, TaskState, String)> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let finished = harness.tasks.finished.lock().unwrap().clone();
+        if finished.len() >= count {
+            return finished;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "subagent never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
-async fn foreground_subagent_returns_its_report() {
+async fn subagents_run_in_the_background_and_report_in_an_envelope() {
     let log: Arc<Mutex<Vec<String>>> = Arc::default();
     let harness = Harness::new(ScriptedLlm::with_child(
         vec![
             calls(&[(
                 "c1",
                 "subagent",
-                "{\"description\":\"Find x\",\"prompt\":\"find x in the code\",\"type\":\"explore\"}",
+                // `background` is ignored: subagents always run in the background.
+                "{\"description\":\"Find x\",\"prompt\":\"find x in the code\",\"type\":\"explore\",\"background\":false}",
             )]),
-            text("done"),
+            text("started"),
         ],
         vec![calls(&[("k1", "read", "{}")]), text("x is in a.rs")],
     ));
@@ -882,35 +900,51 @@ async fn foreground_subagent_returns_its_report() {
         .await;
     assert_eq!(outcome, TurnOutcome::Completed);
 
-    let events = harness.events();
+    // The call returned at once with the id to follow up with.
     let main_results = results(&harness.main_events());
     assert_eq!(main_results[0].1, ToolStatus::Ok);
-    assert_eq!(main_results[0].2, "x is in a.rs");
+    assert!(
+        main_results[0]
+            .2
+            .contains("Subagent explore#1 is working in the background")
+    );
+    assert!(main_results[0].2.contains("DO NOT sleep, poll"));
+    assert!(main_results[0].2.contains("with id \"explore#1\""));
 
+    let finished = finished_rounds(&harness, 1).await;
+    let registered = harness.tasks.registered.lock().unwrap().clone();
+    assert_eq!(registered.len(), 1);
+    let (info, task) = &registered[0];
     let child_path = vec!["main".to_string(), "explore#1".to_string()];
+    assert_eq!(task.title, "Find x");
+    assert_eq!(task.kind, TaskKind::Subagent);
+    assert_eq!(task.origin.agent_path, child_path);
+    assert!(task.origin.turn_id.is_some());
+    assert_eq!(task.wake, Wake::Origin);
+    assert_eq!(task.lifetime, Lifetime::Session);
+    assert!(main_results[0].2.contains(&info.id));
+    let (task_id, state, note) = &finished[0];
+    assert_eq!(task_id, &info.id);
+    assert_eq!(*state, TaskState::Succeeded);
+    assert_eq!(
+        note,
+        &format!(
+            "<background-result kind=\"subagent\" id=\"explore#1\" task_id=\"{}\" state=\"completed\" description=\"Find x\">\nBackground subagent explore#1 finished and will do no further work unless you send it more.\n\nx is in a.rs\n</background-result>",
+            info.id
+        )
+    );
+
+    // The child's round had its own turn, ended after it; not the parent's turn.
+    let events = harness.events();
+    let parent_turn = task.origin.turn_id.clone().unwrap();
+    let stopped = harness.tasks.stopped_turns.lock().unwrap().clone();
+    assert!(stopped.iter().any(|(_, turn)| turn != &parent_turn));
     let child_events: Vec<_> = events
         .iter()
         .filter(|event| event.agent_path == child_path)
         .collect();
     assert!(child_events.iter().any(|event| matches!(&event.body, EventBody::Message { text, .. } if text == "find x in the code")));
     assert!(child_events.iter().any(|event| kind(event) == "tool_call"));
-
-    let registered = harness.tasks.registered.lock().unwrap().clone();
-    assert_eq!(registered.len(), 1);
-    let (info, task) = &registered[0];
-    assert_eq!(task.title, "Find x");
-    assert_eq!(task.origin.agent_path, child_path);
-    assert_eq!(task.wake, Wake::None);
-    assert_eq!(task.lifetime, Lifetime::Turn);
-    let finished_tasks = harness.tasks.finished.lock().unwrap().clone();
-    assert_eq!(
-        finished_tasks,
-        [(
-            info.id.clone(),
-            TaskState::Succeeded,
-            "x is in a.rs".to_string()
-        )]
-    );
 
     // The explore child only saw read-only tools and no subagent/wrap_up.
     let requests = harness.llm.requests();
@@ -924,62 +958,88 @@ async fn foreground_subagent_returns_its_report() {
         .map(|tool| tool.name.as_str())
         .collect();
     assert_eq!(names, ["read"]);
-    // The parent's history excludes the child's events.
-    let last = requests.last().unwrap();
-    assert!(
-        !user_texts(&last.messages)
-            .iter()
-            .any(|text| text == "find x in the code")
-    );
 }
 
 #[tokio::test]
-async fn background_subagent_returns_immediately() {
+async fn a_finished_subagent_takes_a_follow_up_by_id_with_its_context() {
     let harness = Harness::new(ScriptedLlm::with_child(
         vec![
             calls(&[(
                 "c1",
                 "subagent",
-                "{\"description\":\"Bg\",\"prompt\":\"work\",\"type\":\"general\",\"background\":true}",
+                "{\"description\":\"Find x\",\"prompt\":\"find x\",\"type\":\"explore\"}",
             )]),
-            text("launched"),
+            text("started"),
+            calls(&[(
+                "c2",
+                "subagent",
+                "{\"id\":\"explore#1\",\"prompt\":\"and y?\"}",
+            )]),
+            text("asked"),
         ],
-        vec![text("background report")],
+        vec![text("x is in a.rs"), text("y is in b.rs")],
     ));
     harness.send("go");
     let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
-    let outcome = agent
+    agent
         .run_turn(&harness.session.id, CancellationToken::new())
         .await;
-    assert_eq!(outcome, TurnOutcome::Completed);
+    finished_rounds(&harness, 1).await;
+    harness.send("more");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let finished = finished_rounds(&harness, 2).await;
+    assert!(finished[1].2.contains("id=\"explore#1\""));
+    assert!(finished[1].2.contains("y is in b.rs"));
     let main_results = results(&harness.main_events());
-    assert!(main_results[0].2.contains("working in the background"));
-    let registered = harness.tasks.registered.lock().unwrap().clone();
-    let (info, task) = &registered[0];
-    assert_eq!(task.wake, Wake::Origin);
-    assert_eq!(task.lifetime, Lifetime::Session);
-    assert!(main_results[0].2.contains(&info.id));
-    // The report goes to the supervisor, which delivers it as a system note.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let finished = harness.tasks.finished.lock().unwrap().clone();
-        if let Some(entry) = finished.first() {
-            assert_eq!(
-                entry,
-                &(
-                    info.id.clone(),
-                    TaskState::Succeeded,
-                    "background report".to_string()
-                )
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "subagent never finished"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    assert!(main_results[1].2.contains("working on your follow-up"));
+    // The second round saw the first round's exchange.
+    let requests = harness.llm.requests();
+    let second = requests
+        .iter()
+        .filter(|request| is_child_request(request))
+        .nth(1)
+        .unwrap();
+    let texts = user_texts(&second.messages);
+    assert!(texts.iter().any(|text| text.contains("find x")));
+    assert!(texts.iter().any(|text| text.contains("and y?")));
+    // An unknown id is refused.
+    let refusal = agent
+        .follow_up_for_tests(&harness.session.id, "plan#9", "hi")
+        .await;
+    assert!(refusal.output.contains("No subagent \"plan#9\""));
+}
+
+#[tokio::test]
+async fn a_running_subagent_queues_follow_ups_and_the_limit_is_per_session() {
+    let harness = Harness::new(ScriptedLlm::new(vec![]));
+    let config = AgentConfig {
+        subagent_concurrency: 1,
+        ..AgentConfig::default()
+    };
+    let agent = agent(&harness, ToolRegistry::new(), config);
+    agent.pretend_running_subagent(&harness.session.id, "general#1", "task_a");
+    // Another session's running subagent does not count here.
+    agent.pretend_running_subagent("ses_other", "general#1", "task_b");
+
+    let queued = agent
+        .follow_up_for_tests(&harness.session.id, "task_a", "also check z")
+        .await;
+    assert!(queued.output.contains("still running"), "{}", queued.output);
+    assert_eq!(
+        agent.queued_follow_ups(&harness.session.id, "general#1"),
+        ["also check z"]
+    );
+
+    let refused = agent
+        .spawn_for_tests(&harness.session.id, "Another", "work")
+        .await;
+    assert!(refused.output.contains("Subagent limit reached: 1"));
+    // The other session has one running too, but its own limit is separate.
+    assert!(agent.limit_reached("ses_third").is_none());
+    agent.pretend_running_subagent("ses_third", "explore#1", "task_c");
+    assert!(agent.limit_reached("ses_third").is_some());
 }
 
 #[tokio::test]
@@ -1218,4 +1278,435 @@ async fn output_cap_uses_the_measured_size_of_the_last_reply() {
     // floor(100k × 0.99) − 60k measured − the small estimate of the tool result.
     let cap = requests[1].max_output_tokens;
     assert!((38_900..39_000).contains(&cap), "{cap}");
+}
+
+use d1v_core::{ChatResponse, ToolOutput};
+
+// ---------------------------------------------------------------------------------------
+// Approvals in a batch, cooperative stop, tool-started markers (spec 1.5, 1.6, 7.2)
+
+/// Answers by call id and records the order in which calls asked.
+struct OrderedApprover {
+    answers: std::collections::HashMap<String, d1v_core::ApprovalAnswer>,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl d1v_core::Approver for OrderedApprover {
+    async fn request(
+        &self,
+        session: &str,
+        turn: &str,
+        path: &[String],
+        approval: d1v_proto::Approval,
+    ) -> d1v_proto::Decision {
+        self.request_with_feedback(session, turn, path, approval)
+            .await
+            .decision
+    }
+
+    async fn request_with_feedback(
+        &self,
+        _session: &str,
+        _turn: &str,
+        _path: &[String],
+        approval: d1v_proto::Approval,
+    ) -> d1v_core::ApprovalAnswer {
+        self.asked.lock().unwrap().push(approval.call_id.clone());
+        self.answers
+            .get(&approval.call_id)
+            .cloned()
+            .unwrap_or(d1v_core::ApprovalAnswer {
+                decision: d1v_proto::Decision::AllowOnce,
+                feedback: None,
+            })
+    }
+}
+
+/// Asks for approval (the call id is filled in by the loop), then works for `delay`
+/// whatever the cancel says.
+struct AskTool {
+    name: &'static str,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl Tool for AskTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: self.name.into(),
+            description: "asks".into(),
+            parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+            read_only: true,
+        }
+    }
+
+    async fn call(&self, ctx: &d1v_core::ToolContext, arguments: serde_json::Value) -> ToolOutput {
+        let approval = d1v_proto::Approval {
+            id: d1v_core::new_id("apr"),
+            call_id: String::new(),
+            tool: self.name.into(),
+            summary: "ask".into(),
+            subject: "ask".into(),
+            diff: None,
+            grant_pattern: None,
+            local_only: false,
+        };
+        let answer = ctx
+            .services
+            .approver
+            .request_with_feedback(&ctx.session_id, &ctx.turn_id, &ctx.agent_path, approval)
+            .await;
+        match answer.decision {
+            d1v_proto::Decision::AllowOnce | d1v_proto::Decision::AllowAlways => {
+                tokio::time::sleep(self.delay).await;
+                ToolOutput::ok(format!("ran {arguments}"))
+            }
+            _ => ToolOutput::denied(format!("rejected: {}", answer.feedback.unwrap_or_default())),
+        }
+    }
+}
+
+fn with_approver(harness: &Harness, approver: Arc<OrderedApprover>) -> d1v_core::Services {
+    d1v_core::Services {
+        approver,
+        ..harness.services.clone()
+    }
+}
+
+#[tokio::test]
+async fn batch_approvals_go_in_model_order_and_a_plain_reject_ends_the_turn() {
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[
+            ("c1", "ask", "{\"n\":\"1\"}"),
+            ("c2", "ask", "{}"),
+            ("c3", "ask", "{}"),
+        ]),
+        text("never asked"),
+    ]));
+    harness.send("go");
+    let approver = Arc::new(OrderedApprover {
+        answers: [(
+            "c2".to_string(),
+            d1v_core::ApprovalAnswer {
+                decision: d1v_proto::Decision::Reject,
+                feedback: None,
+            },
+        )]
+        .into(),
+        asked: Mutex::default(),
+    });
+    let tools = registry(vec![Arc::new(AskTool {
+        name: "ask",
+        delay: Duration::from_millis(100),
+    })]);
+    let agent = Agent::new(
+        with_approver(&harness, approver.clone()),
+        tools,
+        AgentConfig::default(),
+    );
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Interrupted);
+    // One at a time, in model order; c3 was never asked.
+    assert_eq!(*approver.asked.lock().unwrap(), ["c1", "c2"]);
+    assert_eq!(harness.llm.requests().len(), 1);
+    let results = results(&harness.events());
+    // c1 was approved and running: it settled within the grace period and was kept
+    // (its argument repaired against the schema).
+    assert_eq!(
+        results[0],
+        ("c1".into(), ToolStatus::Ok, "ran {\"n\":1}".into())
+    );
+    assert_eq!(results[1].1, ToolStatus::Denied);
+    assert_eq!(results[1].2, crate::agent::DECLINED);
+    assert_eq!(results[2].1, ToolStatus::Interrupted);
+    // The logged call keeps what the model wrote.
+    assert!(harness.events().iter().any(|event| matches!(
+        &event.body,
+        EventBody::ToolCall { call_id, arguments, .. } if call_id == "c1" && arguments["n"] == "1"
+    )));
+}
+
+#[tokio::test]
+async fn a_reject_with_feedback_is_the_users_instruction_and_the_turn_goes_on() {
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "ask", "{}")]),
+        text("ok, using make test"),
+    ]));
+    harness.send("go");
+    let approver = Arc::new(OrderedApprover {
+        answers: [(
+            "c1".to_string(),
+            d1v_core::ApprovalAnswer {
+                decision: d1v_proto::Decision::Reject,
+                feedback: Some("use make test instead".into()),
+            },
+        )]
+        .into(),
+        asked: Mutex::default(),
+    });
+    let tools = registry(vec![Arc::new(AskTool {
+        name: "ask",
+        delay: Duration::ZERO,
+    })]);
+    let agent = Agent::new(
+        with_approver(&harness, approver),
+        tools,
+        AgentConfig::default(),
+    );
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(harness.llm.requests().len(), 2);
+    let results = results(&harness.events());
+    assert_eq!(results[0].1, ToolStatus::Denied);
+    assert!(results[0].2.contains("use make test instead"));
+}
+
+#[tokio::test]
+async fn started_tools_settle_after_a_cancel_and_are_marked_started() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::new(vec![calls(&[
+        ("c1", "slow", "{}"),
+        ("c2", "shell", "{}"),
+    ])]));
+    harness.send("go");
+    let tools = registry(vec![
+        Arc::new(ProbeTool {
+            name: "slow".into(),
+            read_only: true,
+            log: log.clone(),
+            delay: Duration::from_millis(150),
+            barrier: None,
+        }),
+        probe("shell", false, &log),
+    ]);
+    let agent = agent(&harness, tools, AgentConfig::default());
+    let cancel = CancellationToken::new();
+    let task = {
+        let agent = agent.clone();
+        let session = harness.session.id.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move { agent.run_turn(&session, cancel).await })
+    };
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    cancel.cancel();
+    let outcome = task.await.unwrap();
+    assert_eq!(outcome, TurnOutcome::Interrupted);
+    let events = harness.events();
+    let results = results(&events);
+    // The started call finished within the grace period: its result is kept.
+    assert_eq!(results[0], ("c1".into(), ToolStatus::Ok, "slow {}".into()));
+    assert_eq!(results[1].2, crate::history::NOT_DISPATCHED);
+    let started: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ToolStarted { call_id, .. } => Some(call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ["c1"]);
+}
+
+#[tokio::test]
+async fn reasoning_is_logged_with_its_field_and_replay() {
+    let reply = Reply::Ok {
+        deltas: Vec::new(),
+        response: ChatResponse {
+            text: "answer".into(),
+            reasoning: Some("thinking".into()),
+            reasoning_meta: d1v_core::ReasoningMeta {
+                field: Some("reasoning".into()),
+                replay: Some(vec![json!({"type": "thinking", "signature": "s"})]),
+            },
+            tool_calls: Vec::new(),
+            finish: FinishReason::Stop,
+            usage: d1v_proto::Usage::default(),
+        },
+    };
+    let harness = Harness::new(ScriptedLlm::new(vec![reply]));
+    harness.send("go");
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert!(harness.events().iter().any(|event| matches!(
+        &event.body,
+        EventBody::Reasoning { text, field, replay, .. }
+            if text == "thinking"
+                && field.as_deref() == Some("reasoning")
+                && replay.as_ref().unwrap()[0]["signature"] == "s"
+    )));
+}
+
+// ---------------------------------------------------------------------------------------
+// Output cap, local pictures, retries (spec 3.11, 3.1, 6.3)
+
+struct BigTool {
+    lines: usize,
+    image: Option<d1v_core::ImagePart>,
+}
+
+#[async_trait::async_trait]
+impl Tool for BigTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "big".into(),
+            description: "big".into(),
+            parameters: json!({"type": "object"}),
+            read_only: true,
+        }
+    }
+
+    async fn call(
+        &self,
+        _ctx: &d1v_core::ToolContext,
+        _arguments: serde_json::Value,
+    ) -> ToolOutput {
+        let text: Vec<String> = (1..=self.lines).map(|n| format!("line {n}")).collect();
+        let output = ToolOutput::ok(text.join("\n"));
+        match &self.image {
+            Some(image) => output.with_image(image.clone()),
+            None => output,
+        }
+    }
+}
+
+#[tokio::test]
+async fn long_tool_output_is_capped_and_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "big", "{}")]),
+        text("done"),
+    ]));
+    harness.send("go");
+    let config = AgentConfig {
+        tool_output_dir: Some(dir.path().to_path_buf()),
+        ..AgentConfig::default()
+    };
+    let tools = registry(vec![Arc::new(BigTool {
+        lines: 3_000,
+        image: None,
+    })]);
+    let agent = agent(&harness, tools, config);
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let output = results(&harness.events())[0].2.clone();
+    assert!(output.starts_with("line 1\n"));
+    assert!(output.contains("line 2000\n[showing lines 1-2000 of 3000; full output saved to "));
+    assert!(!output.contains("line 2001"));
+    let file = output
+        .rsplit("full output saved to ")
+        .next()
+        .unwrap()
+        .trim_end_matches(']');
+    let saved = std::fs::read_to_string(file).unwrap();
+    assert!(saved.ends_with("line 3000"));
+}
+
+#[test]
+fn the_head_is_cut_by_bytes_on_a_character_boundary() {
+    let text = "ab\ncdé€\nxyz";
+    // 7 bytes: "ab\n" (3) + 4 of "cdé€" ("cdé" is 4 bytes).
+    let (head, shown, total, cut) = crate::agent::head_of_for_tests(text, 100, 7).unwrap();
+    assert_eq!((head, shown, total, cut), ("ab\ncdé", 2, 3, true));
+    assert!(crate::agent::head_of_for_tests("short", 10, 100).is_none());
+    let (head, shown, _, cut) = crate::agent::head_of_for_tests("a\nb\nc", 2, 100).unwrap();
+    assert_eq!((head, shown, cut), ("a\nb", 2, false));
+}
+
+#[tokio::test]
+async fn a_local_tool_picture_is_attached_like_a_client_one() {
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "big", "{}")]),
+        text("seen"),
+    ]));
+    harness
+        .services
+        .store
+        .update_session(
+            &harness.session.id,
+            d1v_core::SessionPatch {
+                model: Some("claude-sonnet-4-5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    harness.send("look");
+    let tools = registry(vec![Arc::new(BigTool {
+        lines: 1,
+        image: Some(d1v_core::ImagePart {
+            media_type: "application/pdf".into(),
+            data: "JVBERg==".into(),
+        }),
+    })]);
+    let agent = agent(&harness, tools, AgentConfig::default());
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let requests = harness.llm.requests();
+    let image = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::Tool { image, .. } => image.clone(),
+            _ => None,
+        })
+        .expect("attached");
+    assert!(image.is_pdf());
+    assert!(
+        results(&harness.events())[0]
+            .2
+            .contains("A PDF came with this result")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn empty_replies_are_retried_within_the_retry_budget() {
+    let empty = || text("");
+    let harness = Harness::new(ScriptedLlm::new(vec![empty(), empty(), text("finally")]));
+    harness.send("go");
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(harness.llm.requests().len(), 3);
+
+    // With the budget spent, the empty reply stands.
+    let harness = Harness::new(ScriptedLlm::new(vec![empty(), empty(), text("unused")]));
+    harness.send("go");
+    let config = AgentConfig {
+        max_retries: 1,
+        ..AgentConfig::default()
+    };
+    let retrying = Agent::new(harness.services.clone(), ToolRegistry::new(), config);
+    retrying
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(harness.llm.requests().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_after_is_honoured_on_server_errors() {
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        Reply::Err(LlmError::ServerBusy {
+            status: 503,
+            body: "busy".into(),
+            retry_after_ms: 20_000,
+        }),
+        text("finally"),
+    ]));
+    harness.send("go");
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    let begin = tokio::time::Instant::now();
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert!(begin.elapsed() >= Duration::from_secs(20));
 }

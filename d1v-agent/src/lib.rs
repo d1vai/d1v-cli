@@ -12,6 +12,7 @@ pub mod effort;
 pub mod history;
 pub mod openai;
 pub mod prompt;
+pub mod repair;
 pub mod responses;
 pub mod subagent;
 pub mod title;

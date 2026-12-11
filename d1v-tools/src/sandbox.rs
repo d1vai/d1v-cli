@@ -19,13 +19,10 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Temporary directories every command may write to.
+/// Temporary directories a `workspace-write` command may write to: `/tmp` and the
+/// daemon's own temporary directory (DSH: canonical `/tmp` and `os.tmpdir()`).
 fn temp_roots() -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/tmp"),
-        std::env::temp_dir(),
-        PathBuf::from("/var/folders"),
-    ]
+    vec![PathBuf::from("/tmp"), std::env::temp_dir()]
 }
 
 /// Canonical, de-duplicated roots.
@@ -42,20 +39,16 @@ fn canonical(roots: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     out
 }
 
-/// The Seatbelt profile that allows writes only under `writable` (plus the devices
-/// commands write to). An empty list allows no file writes but those devices.
+/// DSH's Seatbelt profile: writes allowed only under `writable` and to `/dev/null`.
+/// An empty list (`read-only`) allows no file writes but `/dev/null`. Writing to an
+/// already open descriptor (stdout, stderr, a pipe) is not a file write and stays
+/// allowed.
 pub fn seatbelt_profile(writable: &[PathBuf]) -> String {
     let mut forms = vec![
         "(version 1)".to_string(),
         "(allow default)".to_string(),
         "(deny file-write*)".to_string(),
-        format!(
-            "(allow file-write* (literal {}) (literal {}) (literal {}) (literal {}) (regex #\"^/dev/fd/\") (regex #\"^/dev/ttys\"))",
-            sbpl_string("/dev/null"),
-            sbpl_string("/dev/tty"),
-            sbpl_string("/dev/stdout"),
-            sbpl_string("/dev/stderr")
-        ),
+        format!("(allow file-write* (literal {}))", sbpl_string("/dev/null")),
     ];
     let roots = canonical(writable.iter().cloned());
     if !roots.is_empty() {
@@ -98,9 +91,10 @@ pub fn sandboxed_command(command: &str, cwd: &Path, extra_writable: &[PathBuf]) 
     wrap(command, writable)
 }
 
-/// `command` under Seatbelt with no file writes except the temporary directories.
+/// `command` under Seatbelt with no file writes at all but `/dev/null` (DSH
+/// `read-only`: the first four forms of the profile only).
 pub fn sandboxed_read_only_command(command: &str) -> String {
-    wrap(command, temp_roots())
+    wrap(command, Vec::new())
 }
 
 /// True when this system can run the sandbox.
@@ -127,8 +121,21 @@ mod tests {
         let profile = seatbelt_profile(&[PathBuf::from("/nonexistent/a \"b\"")]);
         assert!(profile.starts_with("(version 1) (allow default) (deny file-write*)"));
         assert!(profile.contains("(subpath \"/nonexistent/a \\\"b\\\"\")"));
-        let empty = seatbelt_profile(&[]);
-        assert!(!empty.contains("subpath"));
+        // DSH read-only: exactly the first four forms, `/dev/null` the only device.
+        assert_eq!(
+            seatbelt_profile(&[]),
+            "(version 1) (allow default) (deny file-write*) (allow file-write* (literal \"/dev/null\"))"
+        );
+        // workspace-write: the workspace and the temporary roots, nothing broader.
+        let line = sandboxed_command("true", Path::new("/nonexistent/ws"), &[]);
+        assert!(line.contains("(subpath \"/nonexistent/ws\")"), "{line}");
+        assert!(line.contains("(subpath \"/tmp\")"), "{line}");
+        assert!(!line.contains("\"/var/folders\""), "{line}");
+        assert!(
+            !line.contains("/dev/tty") && !line.contains("/dev/fd"),
+            "{line}"
+        );
+        assert!(!sandboxed_read_only_command("true").contains("subpath"));
     }
 
     #[test]
@@ -177,6 +184,17 @@ mod tests {
         let read_only = run(sandboxed_read_only_command("touch again.txt"));
         assert!(!read_only.status.success());
         assert!(!cwd.join("again.txt").exists());
+        // Read-only allows no temporary files either; `/dev/null` and stderr still work.
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let in_temp = run(sandboxed_read_only_command(&format!(
+            "echo x > {}",
+            shell_quote(&fsx::display(temp.path()))
+        )));
+        assert!(!in_temp.status.success(), "{in_temp:?}");
+        let quiet = run(sandboxed_read_only_command(
+            "echo x > /dev/null; echo y >&2",
+        ));
+        assert!(quiet.status.success(), "{quiet:?}");
 
         // Reads stay allowed.
         let read = run(sandboxed_read_only_command("cat inside.txt && echo ok"));

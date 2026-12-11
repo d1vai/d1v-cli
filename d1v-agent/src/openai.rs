@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 use async_trait::async_trait;
 use d1v_core::{
     CancellationToken, ChatMessage, ChatRequest, ChatResponse, FinishReason, ImagePart, LlmClient,
-    LlmError, ToolCallRequest, ToolChoice,
+    LlmError, ReasoningMeta, ToolCallRequest, ToolChoice,
 };
 use d1v_proto::{StreamChannel, Usage};
 use serde_json::{Value, json};
@@ -256,6 +256,17 @@ pub(crate) fn replay_arguments(arguments: &str) -> &str {
 fn images_message(images: &[(&str, &ImagePart)]) -> Value {
     let mut content = Vec::with_capacity(images.len() * 2);
     for (call_id, image) in images {
+        if image.is_pdf() {
+            content.push(json!({
+                "type": "text",
+                "text": format!("PDF returned by tool call {call_id}:"),
+            }));
+            content.push(json!({
+                "type": "file",
+                "file": { "filename": "document.pdf", "file_data": image.data_url() },
+            }));
+            continue;
+        }
         content.push(json!({
             "type": "text",
             "text": format!("Image returned by tool call {call_id}:"),
@@ -275,6 +286,7 @@ fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
         ChatMessage::Assistant {
             text,
             reasoning,
+            reasoning_meta,
             tool_calls,
         } => {
             let mut value = json!({ "role": "assistant" });
@@ -299,8 +311,18 @@ fn message_json(message: &ChatMessage, replay_reasoning: bool) -> Value {
                     .collect();
                 value["tool_calls"] = Value::Array(calls);
             }
-            if replay_reasoning {
-                value["reasoning_content"] = json!(reasoning.clone().unwrap_or_default());
+            // Spec 6.4: reasoning goes back in the field it came in (set only for
+            // replies of the running turn); models that require it get
+            // `reasoning_content`, possibly empty, on every assistant message.
+            let text = reasoning.as_deref().filter(|text| !text.is_empty());
+            match (text, reasoning_meta.field.as_deref()) {
+                (Some(text), Some(field)) if REASONING_FIELDS.contains(&field) => {
+                    value[field] = json!(text);
+                }
+                _ if replay_reasoning => {
+                    value["reasoning_content"] = json!(text.unwrap_or_default());
+                }
+                _ => {}
             }
             value
         }
@@ -599,9 +621,18 @@ impl Assembler {
             FinishReason::ToolCalls if tool_calls.is_empty() => FinishReason::Stop,
             other => other,
         };
+        // Spec 6.4: remember the field, to replay the reasoning in it.
+        let reasoning_meta = ReasoningMeta {
+            field: self
+                .reasoning_field
+                .filter(|_| !self.reasoning.is_empty())
+                .map(str::to_string),
+            replay: None,
+        };
         Ok(ChatResponse {
             text: self.text,
             reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+            reasoning_meta,
             tool_calls,
             finish,
             usage: self.usage,
@@ -861,6 +892,7 @@ mod tests {
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: Some("why".into()),
+                    reasoning_meta: Default::default(),
                     tool_calls: vec![ToolCallRequest {
                         id: "c1".into(),
                         name: "read".into(),
@@ -1066,6 +1098,7 @@ mod tests {
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_meta: Default::default(),
                     tool_calls: vec![
                         ToolCallRequest {
                             id: "c1".into(),

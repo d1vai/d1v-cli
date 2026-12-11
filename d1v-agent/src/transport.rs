@@ -425,6 +425,12 @@ pub(crate) fn classify_http(status: u16, retry_after_ms: Option<u64>, body: &str
                 }
             }
         }
+        // OC: a server error that says when to come back is retried no earlier.
+        500.. if let Some(retry_after_ms) = retry_after_ms => LlmError::ServerBusy {
+            status,
+            body: excerpt(body),
+            retry_after_ms,
+        },
         _ => LlmError::Http {
             status,
             body: excerpt(body),
@@ -713,5 +719,30 @@ pub(crate) mod fake_server {
 
     pub fn http() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+}
+
+#[cfg(test)]
+mod server_busy_tests {
+    use super::classify_http;
+    use d1v_core::LlmError;
+
+    #[test]
+    fn a_server_error_with_retry_after_says_when_to_come_back() {
+        let error = classify_http(503, Some(12_000), "overloaded");
+        assert!(matches!(
+            error,
+            LlmError::ServerBusy {
+                status: 503,
+                retry_after_ms: 12_000,
+                ..
+            }
+        ));
+        assert!(error.is_retryable());
+        assert_eq!(error.retry_after_ms(), Some(12_000));
+        assert!(matches!(
+            classify_http(503, None, "overloaded"),
+            LlmError::Http { status: 503, .. }
+        ));
     }
 }

@@ -114,8 +114,10 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
     if has("subagent") {
         lines.push(String::new());
         lines.push("# Delegation".into());
-        lines.push(format!("- Use `subagent` only for self-contained work that benefits from a fresh context: `explore` to search and read, `plan` to design an approach, `general` for work that changes files. Subagents start with no context, so give them everything they need. At most {subagent_limit} run at a time; start independent ones together in one message."));
-        lines.push("- A foreground subagent returns its final report as the tool result. With `background: true` you get a task id and the report arrives later as a system notification.".into());
+        lines.push("- Delegating costs more than it looks: a subagent knows only the brief you write, you see only its final report, and its mistakes come back sounding as sure as its findings. Use `subagent` for genuinely independent work that can run in parallel, for a side task that should not block you, or for searching and reading widely when only the conclusion matters (`explore` searches and reads, `plan` designs an approach, `general` changes files). Do the work yourself when it is a handful of tool calls or a lookup whose target you already know. When in doubt, do not spawn.".into());
+        lines.push("- Write the brief like a handover to a peer: the goal, what is already ruled out, the files worth reading, an explicit narrow scope, and what done looks like. Once you have delegated something, do not also do it yourself.".into());
+        lines.push(format!("- Subagents always run in the background; at most {subagent_limit} of this session run at a time, so start independent ones together in one message. A `<background-result kind=\"subagent\">` message arrives when one finishes: it is input from the harness, not from the user. Never poll for it, and never predict or invent a pending result; if asked before it arrives, say it is still running. The user does not see the report, so relay what matters from it."));
+        lines.push("- For follow-ups or more work on the same task, call `subagent` again with the earlier subagent's `id` instead of starting a new one.".into());
     }
 
     lines.push(String::new());
@@ -147,6 +149,10 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
                 SubagentKind::Plan => "- Investigate and produce a concrete, step-by-step plan: the files to change, the approach, and the risks. You cannot change files or run commands that change anything.".into(),
                 SubagentKind::General => "- Complete the task end to end, then verify it.".into(),
             });
+            lines.push(
+                "- Do the work directly with your own tools; you cannot delegate it further."
+                    .into(),
+            );
             lines.push("- Your final answer is delivered automatically to the agent that started you. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning.".into());
         }
     }
@@ -300,7 +306,12 @@ mod tests {
         assert!(prompt.contains("# Instruction sources"));
         let prompt = base_prompt(PromptRole::Main, &[tool("shell"), tool("subagent")], 4);
         assert!(prompt.contains("run_in_background"));
-        assert!(prompt.contains("At most 4 run at a time"));
+        assert!(prompt.contains("at most 4 of this session run at a time"));
+        assert!(prompt.contains("When in doubt, do not spawn"));
+        assert!(prompt.contains("handover to a peer"));
+        assert!(prompt.contains("never predict or invent a pending result"));
+        assert!(prompt.contains("with the earlier subagent's `id`"));
+        assert!(!prompt.contains("foreground"));
         assert!(prompt.contains("[exit code: N] marker"));
         assert!(prompt.contains("Do not chain shell commands"));
         let prompt = base_prompt(
@@ -321,6 +332,7 @@ mod tests {
         let sub = base_prompt(PromptRole::Subagent(SubagentKind::Explore), &[], 4);
         assert!(sub.contains("explore subagent"));
         assert!(sub.contains("Your final answer is delivered automatically"));
+        assert!(sub.contains("you cannot delegate it further"));
         assert!(!sub.contains("wrap_up"));
     }
 

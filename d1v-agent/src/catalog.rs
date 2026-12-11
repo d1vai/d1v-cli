@@ -180,6 +180,17 @@ pub fn supports_images(model: &str) -> bool {
         || name.contains("-vl")
 }
 
+/// Models known to read PDF documents sent inline (Claude, Gemini and OpenAI's
+/// multimodal families); others get a note instead.
+pub fn supports_pdf(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    supports_images(model) && !name.contains("vision") && !name.contains("-vl")
+}
+
 #[cfg(test)]
 mod image_tests {
     use super::supports_images;

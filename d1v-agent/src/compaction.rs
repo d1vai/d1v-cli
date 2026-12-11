@@ -40,6 +40,7 @@ pub fn estimate_message(message: &ChatMessage) -> u64 {
             text,
             reasoning,
             tool_calls,
+            ..
         } => {
             estimate_text(text)
                 + reasoning.as_deref().map_or(0, estimate_text)
@@ -320,6 +321,7 @@ mod tests {
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: None,
+                    reasoning_meta: Default::default(),
                     tool_calls: vec![call],
                 },
             ),

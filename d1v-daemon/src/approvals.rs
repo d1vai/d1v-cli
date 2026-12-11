@@ -8,7 +8,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use d1v_core::{Approver, CoreError, EventSink, Result, SessionPatch, Store, new_id, now_ms};
+use d1v_core::{
+    ApprovalAnswer, Approver, CoreError, EventSink, Result, SessionPatch, Store, new_id, now_ms,
+};
 use d1v_proto::{Approval, Decision, EventBody, Grant, MessageSource, SessionState};
 use tokio::sync::oneshot;
 
@@ -17,7 +19,7 @@ use crate::hub::Hub;
 struct Pending {
     session_id: String,
     approval: Approval,
-    answer: oneshot::Sender<(Decision, MessageSource)>,
+    answer: oneshot::Sender<(Decision, MessageSource, Option<String>)>,
 }
 
 pub struct Approvals {
@@ -38,12 +40,15 @@ impl Approvals {
     }
 
     /// A client's answer. Remote users cannot answer approvals marked `local_only`.
+    /// `feedback` goes with a rejection (spec 7.2): with it the model is told what to do
+    /// instead and the turn goes on; without it the turn ends. It is ignored otherwise.
     pub fn respond(
         &self,
         session_id: &str,
         approval_id: &str,
         decision: Decision,
         by: MessageSource,
+        feedback: Option<String>,
     ) -> Result<()> {
         if !by.can_authorize() {
             return Err(CoreError::Denied(
@@ -63,7 +68,10 @@ impl Approvals {
             ));
         }
         let entry = pending.remove(approval_id).expect("checked above");
-        let _ = entry.answer.send((decision, by));
+        let feedback = feedback
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty() && decision == Decision::Reject);
+        let _ = entry.answer.send((decision, by, feedback));
         Ok(())
     }
 
@@ -79,7 +87,7 @@ impl Approvals {
             if let Some(entry) = pending.remove(&id) {
                 let _ = entry
                     .answer
-                    .send((Decision::Cancelled, MessageSource::System));
+                    .send((Decision::Cancelled, MessageSource::System, None));
             }
         }
     }
@@ -108,8 +116,20 @@ impl Approver for Approvals {
         session_id: &str,
         turn_id: &str,
         agent_path: &[String],
-        mut approval: Approval,
+        approval: Approval,
     ) -> Decision {
+        self.request_with_feedback(session_id, turn_id, agent_path, approval)
+            .await
+            .decision
+    }
+
+    async fn request_with_feedback(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        agent_path: &[String],
+        mut approval: Approval,
+    ) -> ApprovalAnswer {
         if approval.id.is_empty() {
             approval.id = new_id("apr");
         }
@@ -124,8 +144,8 @@ impl Approver for Approvals {
         );
 
         // Fail closed: with nobody listening there is nobody to ask.
-        let (decision, by) = if !self.hub.can_ask(session_id) {
-            (Decision::Unavailable, None)
+        let (decision, by, feedback) = if !self.hub.can_ask(session_id) {
+            (Decision::Unavailable, None, None)
         } else {
             let (tx, rx) = oneshot::channel();
             self.pending.lock().unwrap().insert(
@@ -141,8 +161,8 @@ impl Approver for Approvals {
             self.pending.lock().unwrap().remove(&approval_id);
             self.set_state(session_id, SessionState::Running);
             match answer {
-                Ok(Ok((decision, by))) => (decision, Some(by)),
-                _ => (Decision::Unavailable, None),
+                Ok(Ok((decision, by, feedback))) => (decision, Some(by), feedback),
+                _ => (Decision::Unavailable, None, None),
             }
         };
 
@@ -167,8 +187,9 @@ impl Approver for Approvals {
                 approval_id,
                 decision,
                 by,
+                feedback: feedback.clone(),
             },
         );
-        decision
+        ApprovalAnswer { decision, feedback }
     }
 }

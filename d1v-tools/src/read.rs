@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use d1v_core::{Tool, ToolContext, ToolOutput};
+use d1v_core::{ImagePart, Tool, ToolContext, ToolOutput};
 use d1v_proto::ToolDescriptor;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,8 +21,22 @@ use crate::{
 pub const MAX_READ_LINES: usize = 2_000;
 pub const MAX_READ_BYTES: usize = 50 * 1024;
 pub const MAX_LINE_CHARS: usize = 2_000;
+/// OC `MAX_MEDIA_INGEST_BYTES`: larger images and PDFs are described, not attached.
+pub const MAX_MEDIA_BYTES: u64 = 20 * 1024 * 1024;
 
-const DESCRIPTION: &str = "Read the contents of a file or directory. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files. Images and PDFs are not supported yet: reading one returns a short note.";
+/// The media OC attaches (png, jpeg, gif, webp, pdf), by extension.
+fn media_type(extension: &str) -> Option<&'static str> {
+    Some(match extension {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => return None,
+    })
+}
+
+const DESCRIPTION: &str = "Read the contents of a file or directory. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files. PNG, JPEG, GIF and WebP images and PDFs are returned as attachments you can look at, when the model accepts them.";
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "heif",
@@ -102,15 +116,38 @@ impl Tool for ReadTool {
             // Seen, even if not shown: it may be deleted or replaced afterwards.
             self.0.versions.observe(&ctx.session_id, &path, token);
             let kind = if extension == "pdf" { "PDF" } else { "Image" };
-            return ToolOutput::ok(format!(
-                "{kind} file {shown} ({} bytes). Reading images and PDFs is not supported yet, so its content cannot be shown.",
-                meta.len()
-            ));
+            let Some(mime) = media_type(&extension) else {
+                return ToolOutput::ok(format!(
+                    "{kind} file {shown} ({} bytes). This image format cannot be shown; only PNG, JPEG, GIF and WebP images can.",
+                    meta.len()
+                ));
+            };
+            if meta.len() > MAX_MEDIA_BYTES {
+                return ToolOutput::ok(format!(
+                    "{kind} file {shown} ({} bytes) is larger than {} MiB, so it is not attached.",
+                    meta.len(),
+                    MAX_MEDIA_BYTES / (1024 * 1024)
+                ));
+            }
+            return match fs::read(&path) {
+                // OC: a short text plus the file itself; the loop attaches it for models
+                // that accept pictures and says so for those that do not.
+                Ok(bytes) => ToolOutput::ok(format!("{kind} read successfully: {shown}"))
+                    .with_image(ImagePart {
+                        media_type: mime.to_string(),
+                        data: fsx::base64(&bytes),
+                    })
+                    .with_detail(json!({ "media_type": mime, "bytes": bytes.len() })),
+                Err(error) => ToolOutput::error(format!("Cannot read {shown}: {error}")),
+            };
         }
         match read_lines(&path, offset, limit) {
             Ok(page) => {
                 self.0.versions.observe(&ctx.session_id, &path, token);
+                // Paged to 2000 lines / 50 KiB already: the generic cap leaves it alone.
+                let truncated = page.next.is_some();
                 ToolOutput::ok(render(&shown, offset, limit, &path, page))
+                    .with_detail(json!({ "truncated": truncated }))
             }
             Err(ReadError::Binary) => {
                 self.0.versions.observe(&ctx.session_id, &path, token);
@@ -261,7 +298,7 @@ fn read_dir(path: &Path, offset: usize, limit: usize) -> ToolOutput {
             end + 1
         ));
     }
-    ToolOutput::ok(out)
+    ToolOutput::ok(out).with_detail(json!({ "truncated": end < total }))
 }
 
 /// `File not found`, with OpenCode's did-you-mean suggestions.

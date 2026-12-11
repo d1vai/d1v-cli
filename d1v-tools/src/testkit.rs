@@ -11,14 +11,15 @@ use std::{
 use async_trait::async_trait;
 use d1v_core::{
     Approver, CancellationToken, CoreError, EventLog, EventSink, ExternalTools, GrantStore, Inbox,
-    InboxItem, Journal, JournalEntry, Leases, ModelResolver, NewSession, ResolvedModel, Result,
-    Services, SessionPatch, SessionStore, SessionWaker, TaskFilter, TaskRecord, TaskStore,
-    TaskSupervisor, ToolContext, ToolOutput, ToolRegistry, VirtualTask, now_ms,
+    InboxItem, Journal, JournalEntry, Leases, ModelResolver, NewSession, OutputStream,
+    ResolvedModel, Result, Services, SessionPatch, SessionStore, SessionWaker, TaskFilter,
+    TaskRecord, TaskStore, TaskSupervisor, ToolContext, ToolOutput, ToolRegistry, VirtualTask,
+    now_ms,
 };
 use d1v_proto::{
-    Approval, Decision, Delivery, Event, EventBody, Grant, Millis, PermissionPreset, ProviderCall,
-    ProviderResult, SessionId, SessionInfo, StreamDelta, TaskId, TaskInfo, TaskSpec, TaskState,
-    TasksTailResult, ToolDescriptor,
+    Approval, Decision, Delivery, Event, EventBody, Grant, Lifetime, Millis, PermissionPreset,
+    ProviderCall, ProviderResult, SessionId, SessionInfo, StreamDelta, TaskId, TaskInfo, TaskSpec,
+    TaskState, TasksTailResult, ToolDescriptor, Wake,
 };
 use serde_json::Value;
 
@@ -188,6 +189,8 @@ pub struct FakeApprover {
     pub script: Mutex<VecDeque<Decision>>,
     pub fallback: Mutex<Decision>,
     pub requests: Mutex<Vec<Approval>>,
+    /// Feedback given with the next rejection.
+    pub feedback: Mutex<Option<String>>,
 }
 
 impl FakeApprover {
@@ -196,6 +199,7 @@ impl FakeApprover {
             script: Mutex::new(VecDeque::new()),
             fallback: Mutex::new(Decision::Unavailable),
             requests: Mutex::new(Vec::new()),
+            feedback: Mutex::new(None),
         }
     }
 }
@@ -212,6 +216,24 @@ impl Approver for FakeApprover {
         lock(&self.requests).push(approval);
         let next = lock(&self.script).pop_front();
         next.unwrap_or(*lock(&self.fallback))
+    }
+
+    async fn request_with_feedback(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        agent_path: &[String],
+        approval: Approval,
+    ) -> d1v_core::ApprovalAnswer {
+        let decision = self
+            .request(session_id, turn_id, agent_path, approval)
+            .await;
+        let feedback = if decision == Decision::Reject {
+            lock(&self.feedback).take()
+        } else {
+            None
+        };
+        d1v_core::ApprovalAnswer { decision, feedback }
     }
 }
 
@@ -290,14 +312,21 @@ impl TaskSupervisor for FakeSupervisor {
         let id = d1v_core::new_id("task");
         let log = self.dir.join(format!("{id}.log"));
         let file = std::fs::File::create(&log)?;
+        // With split streams stderr goes to its own file (`<id>.stderr`) and the log
+        // holds stdout only.
+        let stderr = if spec.split_stderr {
+            std::fs::File::create(self.dir.join(format!("{id}.stderr")))?
+        } else {
+            file.try_clone()?
+        };
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg(&spec.command)
             .current_dir(&spec.cwd)
             .envs(spec.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::null())
-            .stdout(Stdio::from(file.try_clone()?))
-            .stderr(Stdio::from(file))
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(stderr))
             .spawn()?;
         let info = TaskInfo {
             id: id.clone(),
@@ -388,6 +417,43 @@ impl TaskSupervisor for FakeSupervisor {
             text: String::from_utf8_lossy(&bytes[start..end]).into_owned(),
             next_offset: end as u64,
         })
+    }
+    async fn to_background(&self, task_id: &str) -> Result<TaskInfo> {
+        let info = self.poll(task_id)?;
+        if info.state.is_terminal() {
+            return Ok(info);
+        }
+        let mut procs = lock(&self.procs);
+        let proc = procs
+            .get_mut(task_id)
+            .ok_or_else(|| CoreError::NotFound(task_id.into()))?;
+        proc.info.wake = Wake::Origin;
+        proc.info.lifetime = Lifetime::Session;
+        Ok(proc.info.clone())
+    }
+    fn tail_stream(
+        &self,
+        task_id: &str,
+        stream: OutputStream,
+        max_bytes: u32,
+    ) -> Result<Option<TasksTailResult>> {
+        let log = lock(&self.procs)
+            .get(task_id)
+            .map(|proc| proc.log.clone())
+            .ok_or_else(|| CoreError::NotFound(task_id.into()))?;
+        let path = match stream {
+            OutputStream::Stdout => log.clone(),
+            OutputStream::Stderr => log.with_extension("stderr"),
+        };
+        if !log.with_extension("stderr").exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path)?;
+        let start = bytes.len().saturating_sub(max_bytes as usize);
+        Ok(Some(TasksTailResult {
+            text: String::from_utf8_lossy(&bytes[start..]).into_owned(),
+            next_offset: bytes.len() as u64,
+        }))
     }
     async fn wait(&self, task_id: &str, timeout: Duration) -> Result<TaskInfo> {
         let started = Instant::now();

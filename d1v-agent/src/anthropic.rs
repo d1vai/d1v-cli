@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, time::Duration};
 use async_trait::async_trait;
 use d1v_core::{
     CancellationToken, ChatMessage, ChatRequest, ChatResponse, FinishReason, LlmClient, LlmError,
-    ToolCallRequest, ToolChoice,
+    ReasoningMeta, ToolCallRequest, ToolChoice,
 };
 use d1v_proto::{StreamChannel, Usage};
 use serde_json::{Value, json};
@@ -196,9 +196,16 @@ pub(crate) fn build_body(
                 push("user", text_block(text));
             }
             ChatMessage::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                reasoning_meta,
+                ..
             } => {
-                let replay = ReplayMemo::key(text, tool_calls).and_then(|key| memo.get(&key));
+                // The blocks stored with the message, else those remembered in memory.
+                let replay = reasoning_meta
+                    .replay
+                    .clone()
+                    .or_else(|| ReplayMemo::key(text, tool_calls).and_then(|key| memo.get(&key)));
                 let blocks = match replay {
                     Some(blocks) => blocks,
                     None => {
@@ -225,7 +232,7 @@ pub(crate) fn build_body(
                 let content = match image {
                     Some(image) => json!([
                         { "type": "text", "text": content },
-                        { "type": "image", "source": {
+                        { "type": if image.is_pdf() { "document" } else { "image" }, "source": {
                             "type": "base64",
                             "media_type": image.media_type,
                             "data": image.data,
@@ -602,10 +609,16 @@ impl MessagesParser {
             other => other,
         };
         let usage = &self.usage;
+        let replay = thinking.then_some(blocks);
         Ok(Parsed {
             response: ChatResponse {
                 text: self.text,
                 reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+                // Persisted by the loop, so thinking survives a daemon restart.
+                reasoning_meta: ReasoningMeta {
+                    field: None,
+                    replay: replay.clone(),
+                },
                 tool_calls,
                 finish,
                 // `input_tokens` excludes cached input here; Usage counts it in, like
@@ -616,7 +629,7 @@ impl MessagesParser {
                     cached_tokens: usage.cache_read,
                 },
             },
-            replay: thinking.then_some(blocks),
+            replay,
         })
     }
 }
@@ -946,6 +959,7 @@ mod tests {
                 ChatMessage::Assistant {
                     text: String::new(),
                     reasoning: Some("lost without a signature".into()),
+                    reasoning_meta: Default::default(),
                     tool_calls: vec![
                         ToolCallRequest {
                             id: "t1".into(),
@@ -1144,6 +1158,7 @@ mod tests {
             ChatMessage::Assistant {
                 text: first.text.clone(),
                 reasoning: first.reasoning.clone(),
+                reasoning_meta: Default::default(),
                 tool_calls: first.tool_calls.clone(),
             },
         ];

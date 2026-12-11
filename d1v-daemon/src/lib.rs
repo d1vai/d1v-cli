@@ -143,6 +143,8 @@ impl Daemon {
         });
         let agent_config = AgentConfig {
             max_steps: config.max_steps,
+            // Spec 3.11: full text of capped tool output, kept seven days.
+            tool_output_dir: Some(paths.root.join("tool-output")),
             ..AgentConfig::default()
         };
         let agent = Agent::new(services.clone(), tools, agent_config);

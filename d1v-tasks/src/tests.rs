@@ -7,8 +7,9 @@ use std::{
 };
 
 use d1v_core::{
-    CancellationToken, CoreError, EventLog, EventSink, Inbox, InboxItem, Paths, Result,
-    SessionWaker, TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id, now_ms,
+    CancellationToken, CoreError, EventLog, EventSink, Inbox, InboxItem, OutputStream, Paths,
+    Result, SessionWaker, TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id,
+    now_ms,
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Lifetime, MessageSource, Millis, Origin, SessionId, SessionInfo,
@@ -242,6 +243,7 @@ impl Harness {
             env: vec![("GREETING".into(), "hi".into())],
             wake: Wake::Origin,
             lifetime,
+            split_stderr: false,
         }
     }
 }
@@ -975,5 +977,87 @@ async fn sampler_reports_listening_ports() {
     let stopped = sup.stop(&task.id).await.unwrap();
     assert!(stopped.ports.is_empty());
     assert!(h.store.task(&task.id).unwrap().info.ports.is_empty());
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn split_stderr_keeps_streams_apart_and_combined() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let mut spec = h.spec("echo out; echo err >&2; exit 4", Lifetime::Session, None);
+    spec.split_stderr = true;
+    let task = sup.spawn(spec).await.unwrap();
+    let done = sup.wait(&task.id, LONG).await.unwrap();
+    assert_eq!(done.state, TaskState::Failed);
+    assert_eq!(done.exit_code, Some(4));
+    let stdout = sup
+        .tail_stream(&task.id, OutputStream::Stdout, 0)
+        .unwrap()
+        .unwrap();
+    let stderr = sup
+        .tail_stream(&task.id, OutputStream::Stderr, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stdout.text, "out\n");
+    assert_eq!(stderr.text, "err\n");
+    // Clients still read one combined log.
+    let combined = sup.tail(&task.id, None, 0).unwrap().text;
+    assert!(
+        combined.contains("out\n") && combined.contains("err\n"),
+        "{combined}"
+    );
+    // A task without split streams has no stream files.
+    let plain = sup
+        .spawn(h.spec("echo plain", Lifetime::Session, None))
+        .await
+        .unwrap();
+    sup.wait(&plain.id, LONG).await.unwrap();
+    assert!(
+        sup.tail_stream(&plain.id, OutputStream::Stdout, 0)
+            .unwrap()
+            .is_none()
+    );
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn to_background_outlives_the_turn_and_wakes_the_session() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let mut spec = h.spec("sleep 0.5; echo late", Lifetime::Turn, Some("turn_1"));
+    spec.wake = Wake::None;
+    let task = sup.spawn(spec).await.unwrap();
+    let moved = sup.to_background(&task.id).await.unwrap();
+    assert_eq!(moved.lifetime, Lifetime::Session);
+    assert_eq!(moved.wake, Wake::Origin);
+    // Ending the turn no longer stops it.
+    assert!(sup.stop_turn(SESSION, "turn_1").await.unwrap().is_empty());
+    let done = sup.wait(&task.id, LONG).await.unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    eventually("the session is woken", || {
+        h.woken() == [SESSION.to_string()]
+    })
+    .await;
+    assert!(h.inbox()[0].text.contains("late"));
+    // A task that already ended is returned as it is.
+    let again = sup.to_background(&task.id).await.unwrap();
+    assert_eq!(again.state, TaskState::Succeeded);
+    sup.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_background_result_envelope_is_delivered_verbatim() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let task = sup
+        .register_virtual(virtual_task(Lifetime::Session), CancellationToken::new())
+        .await
+        .unwrap();
+    let envelope = "<background-result kind=\"subagent\" id=\"explore#1\" state=\"completed\">\nfound\n</background-result>";
+    sup.finish_virtual(&task.id, TaskState::Succeeded, envelope)
+        .await
+        .unwrap();
+    assert_eq!(h.inbox()[0].text, envelope);
+    assert_eq!(h.notes(&task.id), [envelope.to_string()]);
     sup.shutdown(true).await;
 }

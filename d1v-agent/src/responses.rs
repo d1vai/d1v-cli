@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, time::Duration};
 use async_trait::async_trait;
 use d1v_core::{
     CancellationToken, ChatMessage, ChatRequest, ChatResponse, FinishReason, LlmClient, LlmError,
-    ToolCallRequest, ToolChoice,
+    ReasoningMeta, ToolCallRequest, ToolChoice,
 };
 use d1v_proto::{StreamChannel, Usage};
 use serde_json::{Value, json};
@@ -152,9 +152,16 @@ pub(crate) fn build_body(
             }
             ChatMessage::User { text } => input.push(json!({ "role": "user", "content": text })),
             ChatMessage::Assistant {
-                text, tool_calls, ..
+                text,
+                tool_calls,
+                reasoning_meta,
+                ..
             } => {
-                let replay = ReplayMemo::key(text, tool_calls).and_then(|key| memo.get(&key));
+                // The items stored with the message, else those remembered in memory.
+                let replay = reasoning_meta
+                    .replay
+                    .clone()
+                    .or_else(|| ReplayMemo::key(text, tool_calls).and_then(|key| memo.get(&key)));
                 if let Some(items) = replay {
                     input.extend(items);
                     continue;
@@ -177,6 +184,10 @@ pub(crate) fn build_body(
                 image,
             } => {
                 let output = match image {
+                    Some(image) if image.is_pdf() => json!([
+                        { "type": "input_text", "text": content },
+                        { "type": "input_file", "filename": "document.pdf", "file_data": image.data_url() },
+                    ]),
                     Some(image) => json!([
                         { "type": "input_text", "text": content },
                         { "type": "input_image", "image_url": image.data_url() },
@@ -465,15 +476,21 @@ impl ResponsesParser {
             }
             other => other,
         };
+        let replay = (reasoning_items && complete).then_some(replay);
         Ok(Parsed {
             response: ChatResponse {
                 text: self.text,
                 reasoning: (!self.reasoning.is_empty()).then_some(self.reasoning),
+                // Persisted by the loop, so encrypted reasoning survives a restart.
+                reasoning_meta: ReasoningMeta {
+                    field: None,
+                    replay: replay.clone(),
+                },
                 tool_calls,
                 finish,
                 usage: self.usage,
             },
-            replay: (reasoning_items && complete).then_some(replay),
+            replay,
         })
     }
 }
@@ -841,6 +858,7 @@ mod tests {
                 ChatMessage::Assistant {
                     text: "looking".into(),
                     reasoning: Some("why".into()),
+                    reasoning_meta: Default::default(),
                     tool_calls: vec![ToolCallRequest {
                         id: "c1".into(),
                         name: "read".into(),
@@ -1000,6 +1018,7 @@ mod tests {
             ChatMessage::Assistant {
                 text: first.text.clone(),
                 reasoning: first.reasoning.clone(),
+                reasoning_meta: Default::default(),
                 tool_calls: first.tool_calls.clone(),
             },
         ];

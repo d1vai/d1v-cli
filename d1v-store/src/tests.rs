@@ -169,6 +169,7 @@ fn events_round_trip_and_paging() {
             by: Some(MessageSource::Session {
                 session_id: "ses_x".into(),
             }),
+            feedback: Some("use make test instead".into()),
         },
         EventBody::TurnFinished {
             turn_id: "turn_1".into(),

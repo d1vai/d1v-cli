@@ -35,6 +35,15 @@ pub enum EventBody {
     Reasoning {
         turn_id: TurnId,
         text: String,
+        /// The provider's field the reasoning arrived in (`reasoning_content`,
+        /// `reasoning`, `reasoning_text`), so it is replayed in the same one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<String>,
+        /// Opaque provider blocks that must go back verbatim with this reply (Anthropic
+        /// thinking blocks with their signatures, Responses reasoning items). Clients
+        /// should ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay: Option<Value>,
     },
     /// Written before the tool runs.
     ToolCall {
@@ -42,6 +51,13 @@ pub enum EventBody {
         call_id: String,
         name: String,
         arguments: Value,
+    },
+    /// The call is about to run (after its approval, if one was needed). A `ToolCall`
+    /// without this marker and without a result never started; one with it and no result
+    /// has an unknown outcome.
+    ToolStarted {
+        turn_id: TurnId,
+        call_id: String,
     },
     ToolResult {
         turn_id: TurnId,
@@ -61,6 +77,9 @@ pub enum EventBody {
         approval_id: String,
         decision: Decision,
         by: Option<MessageSource>,
+        /// What the user wrote when rejecting; the model receives it as the tool result.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        feedback: Option<String>,
     },
     /// The pinned task list of the running turn; each update replaces the previous one.
     Todo {
