@@ -21,6 +21,13 @@ fn new_session(store: &SqliteStore, title: &str) -> SessionInfo {
         .unwrap()
 }
 
+/// A plain connection to the store's file, after the crate's process-wide setup (which
+/// must not race with another thread opening SQLite).
+fn raw_connection(paths: &Paths) -> Connection {
+    configure_sqlite();
+    Connection::open(paths.database()).unwrap()
+}
+
 fn main_path() -> Vec<String> {
     vec!["main".to_string()]
 }
@@ -538,7 +545,7 @@ fn newer_schema_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path());
     drop(SqliteStore::open(&paths).unwrap());
-    let conn = Connection::open(paths.database()).unwrap();
+    let conn = raw_connection(&paths);
     conn.pragma_update(None, "user_version", MIGRATIONS.len() as u32 + 1)
         .unwrap();
     drop(conn);
@@ -642,7 +649,7 @@ fn stored_text_matches_wire_format() {
             Delivery::Steer,
         )
         .unwrap();
-    let conn = store.conn.lock();
+    let conn = store.writer.lock();
     let (state, engine): (String, String) = conn
         .query_row("SELECT state, engine FROM sessions", [], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -656,4 +663,467 @@ fn stored_text_matches_wire_format() {
         .unwrap();
     assert_eq!(source, r#"{"kind":"session","session_id":"ses_x"}"#);
     assert_eq!(delivery, "steer");
+}
+
+#[test]
+fn append_events_are_consecutive() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = SqliteStore::open(&Paths::new(dir.path())).unwrap();
+    let memory = SqliteStore::open_in_memory().unwrap();
+    for store in [&file, &memory] {
+        let s = new_session(store, "a");
+        let path = main_path();
+        store
+            .append_event(&s.id, &path, tool_call("t", "c1"))
+            .unwrap();
+        let batch = store
+            .append_events(
+                &s.id,
+                &path,
+                vec![
+                    tool_result("t", "c1"),
+                    tool_call("t", "c2"),
+                    tool_result("t", "c2"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(batch.iter().map(|e| e.seq).collect::<Vec<_>>(), [2, 3, 4]);
+        assert!(
+            batch
+                .iter()
+                .all(|e| e.at == batch[0].at && e.agent_path == path)
+        );
+        assert_eq!(store.events(&s.id, 0, 0).unwrap()[1..], batch[..]);
+        assert_eq!(store.session(&s.id).unwrap().last_seq, 4);
+        assert!(store.open_tool_calls(&s.id).unwrap().is_empty());
+
+        // An empty batch is a no-op; an unknown session is NotFound and writes nothing.
+        assert!(
+            store
+                .append_events(&s.id, &path, vec![])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            store.append_events("ses_missing", &path, vec![tool_call("t", "x")]),
+            Err(CoreError::NotFound(_))
+        ));
+        assert_eq!(
+            store
+                .append_event(&s.id, &path, tool_call("t", "c3"))
+                .unwrap()
+                .seq,
+            5
+        );
+    }
+
+    // Batches and single appends from several threads interleave without gaps.
+    let store = Arc::new(file);
+    let s = new_session(&store, "shared");
+    let handles: Vec<_> = (0..4)
+        .map(|t| {
+            let (store, id) = (store.clone(), s.id.clone());
+            thread::spawn(move || {
+                for i in 0..25 {
+                    if t % 2 == 0 {
+                        store
+                            .append_events(
+                                &id,
+                                &main_path(),
+                                vec![tool_call("t", &format!("{t}-{i}a")); 3],
+                            )
+                            .unwrap();
+                    } else {
+                        store
+                            .append_event(&id, &main_path(), tool_call("t", &format!("{t}-{i}")))
+                            .unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let seqs: Vec<u64> = store
+        .events(&s.id, 0, 0)
+        .unwrap()
+        .iter()
+        .map(|e| e.seq)
+        .collect();
+    assert_eq!(seqs, (1..=2 * 25 * 3 + 2 * 25).collect::<Vec<u64>>());
+}
+
+/// A read issued after a write returned sees it, on the same thread and on another one
+/// told about the write, while the read pool is busy on every core.
+#[test]
+fn reads_see_writes_that_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(SqliteStore::open(&Paths::new(dir.path())).unwrap());
+    let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let watched = new_session(&store, "watched");
+
+    // Readers on other threads check that a seq published after its write returned is
+    // always visible to them.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchers: Vec<_> = (0..4)
+        .map(|_| {
+            let (store, latest, stop, id) = (
+                store.clone(),
+                latest.clone(),
+                stop.clone(),
+                watched.id.clone(),
+            );
+            thread::spawn(move || {
+                let mut checks = 0;
+                while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                    let seen = latest.load(std::sync::atomic::Ordering::Acquire);
+                    assert!(store.session(&id).unwrap().last_seq >= seen);
+                    if seen > 0 {
+                        assert_eq!(store.events(&id, seen - 1, 1).unwrap()[0].seq, seen);
+                    }
+                    checks += 1;
+                }
+                checks
+            })
+        })
+        .collect();
+
+    let writers: Vec<_> = (0..8)
+        .map(|t| {
+            let (store, latest, watched) = (store.clone(), latest.clone(), watched.id.clone());
+            thread::spawn(move || {
+                let s = new_session(&store, &format!("w{t}"));
+                for i in 0..150 {
+                    let event = store
+                        .append_event(&s.id, &main_path(), tool_call("t", &format!("c{i}")))
+                        .unwrap();
+                    // Same thread, right after the write returned.
+                    let page = store.events(&s.id, event.seq - 1, 0).unwrap();
+                    assert_eq!(page, vec![event.clone()]);
+                    assert_eq!(store.session(&s.id).unwrap().last_seq, event.seq);
+
+                    let id = format!("task_{t}_{i}");
+                    store
+                        .put_task(&task(&id, &s.id, TaskState::Running, None))
+                        .unwrap();
+                    assert_eq!(store.task(&id).unwrap().info.state, TaskState::Running);
+                    store
+                        .put_task(&task(&id, &s.id, TaskState::Succeeded, Some(now_ms())))
+                        .unwrap();
+                    let open = store
+                        .tasks(&TaskFilter {
+                            session_id: Some(s.id.clone()),
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert!(open.is_empty(), "finished task still listed as open");
+
+                    if t == 0 {
+                        let event = store
+                            .append_event(&watched, &main_path(), tool_call("t", "w"))
+                            .unwrap();
+                        latest.fetch_max(event.seq, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    for watcher in watchers {
+        assert!(watcher.join().unwrap() > 0);
+    }
+
+    let pool = store.readers.as_ref().unwrap();
+    let state = pool.state.lock();
+    assert!((2..=MAX_READERS).contains(&pool.max));
+    assert!(state.open <= pool.max && state.idle.len() == state.open);
+}
+
+#[test]
+fn readers_are_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&Paths::new(dir.path())).unwrap();
+    let error = store
+        .read(|conn| {
+            conn.execute("DELETE FROM sessions", [])
+                .map_err(db)
+                .map(|_| ())
+        })
+        .unwrap_err();
+    assert!(matches!(error, CoreError::Storage(_)), "{error}");
+}
+
+#[test]
+fn upgrades_a_version_1_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    std::fs::create_dir_all(&paths.root).unwrap();
+    {
+        let conn = raw_connection(&paths);
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(
+            "PRAGMA user_version = 1;
+             INSERT INTO sessions(id, title, cwd, state, preset, engine, model, color,
+                 last_seq, created_at, updated_at)
+             VALUES ('ses_1', 't', '/', 'idle', 'ask', 'native', 'm', 0, 1, 0, 0);
+             INSERT INTO events(session_id, seq, at, agent_path, kind, turn_id, call_id, body)
+             VALUES ('ses_1', 1, 0, '[\"main\"]', 'tool_call', 'turn_1', 'call_1',
+                 '{\"type\":\"tool_call\",\"turn_id\":\"turn_1\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":{}}');",
+        )
+        .unwrap();
+    }
+    let store = SqliteStore::open(&paths).unwrap();
+    assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
+    // An existing database keeps its page size.
+    assert_eq!(page_size(&store), 4096);
+    assert_eq!(
+        store.open_tool_calls("ses_1").unwrap(),
+        vec![("turn_1".to_string(), "call_1".to_string())]
+    );
+    let next = store
+        .append_event("ses_1", &main_path(), tool_result("turn_1", "call_1"))
+        .unwrap();
+    assert_eq!(next.seq, 2);
+    assert!(store.open_tool_calls("ses_1").unwrap().is_empty());
+    let indexes: Vec<String> = store
+        .read(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL ORDER BY name")
+                .map_err(db)?;
+            let rows = stmt.query_map([], |row| row.get(0)).map_err(db)?;
+            rows.collect::<rusqlite::Result<_>>().map_err(db)
+        })
+        .unwrap();
+    assert_eq!(
+        indexes,
+        [
+            "events_kind_call",
+            "inbox_session",
+            "leases_session",
+            "sessions_parent",
+            "tasks_session_created",
+            "tasks_state"
+        ]
+    );
+}
+
+/// `EXPLAIN QUERY PLAN` lines of `sql` with `args` bound.
+fn query_plan(conn: &Connection, sql: &str, args: &[rusqlite::types::Value]) -> Vec<String> {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(args), |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// No query the store issues reads a whole events, tasks, inbox or file_journal
+/// table; each is a search on the primary key or an index (or a scan of a covering
+/// index, which only `sessions_with_inbox` needs to group the pending items).
+#[test]
+fn queries_use_indexes() {
+    use rusqlite::types::Value;
+    let text = |s: &str| Value::Text(s.into());
+    let mut queries: Vec<(String, String, Vec<Value>)> = vec![
+        (
+            "events".into(),
+            SQL_EVENTS.into(),
+            vec![text("s"), Value::Integer(0), Value::Integer(500)],
+        ),
+        (
+            "open_tool_calls".into(),
+            SQL_OPEN_TOOL_CALLS.into(),
+            vec![text("s")],
+        ),
+        (
+            "bump_seq".into(),
+            SQL_BUMP_SEQ.into(),
+            vec![Value::Integer(1), Value::Integer(0), text("s")],
+        ),
+        (
+            "take_inbox".into(),
+            SQL_TAKE_INBOX_ALL.into(),
+            vec![text("s")],
+        ),
+        (
+            "take_inbox_steer".into(),
+            SQL_TAKE_INBOX_STEER.into(),
+            vec![text("s"), text("steer")],
+        ),
+        (
+            "sessions_with_inbox".into(),
+            SQL_SESSIONS_WITH_INBOX.into(),
+            vec![],
+        ),
+        ("task".into(), SQL_TASK.into(), vec![text("t")]),
+        (
+            "journal_exists".into(),
+            SQL_JOURNAL_EXISTS.into(),
+            vec![text("s"), text("t"), text("p")],
+        ),
+        (
+            "journal_update".into(),
+            SQL_JOURNAL_UPDATE.into(),
+            vec![text("h"), text("s"), text("t"), text("p")],
+        ),
+        (
+            "journal_session".into(),
+            SQL_JOURNAL_SESSION.into(),
+            vec![text("s")],
+        ),
+        (
+            "journal_turn".into(),
+            SQL_JOURNAL_TURN.into(),
+            vec![text("s"), text("t")],
+        ),
+        ("session".into(), SQL_SESSION.into(), vec![text("s")]),
+        (
+            "child_sessions".into(),
+            SQL_CHILD_SESSIONS.into(),
+            vec![text("s")],
+        ),
+    ];
+    // Every task filter the daemon builds, except the unfiltered full listing
+    // (`include_finished` alone), which returns every row and so must scan.
+    let filters = [
+        TaskFilter::default(),
+        TaskFilter {
+            session_id: Some("s".into()),
+            ..Default::default()
+        },
+        TaskFilter {
+            session_id: Some("s".into()),
+            include_finished: true,
+            ..Default::default()
+        },
+        TaskFilter {
+            session_id: Some("s".into()),
+            turn_id: Some("t".into()),
+            ..Default::default()
+        },
+        TaskFilter {
+            kind: Some(TaskKind::Shell),
+            ..Default::default()
+        },
+        TaskFilter {
+            state: Some(TaskState::Failed),
+            include_finished: true,
+            ..Default::default()
+        },
+    ];
+    for filter in &filters {
+        let (sql, args) = tasks_query(filter).unwrap();
+        queries.push((
+            format!("tasks {filter:?}"),
+            sql,
+            args.into_iter().map(Value::Text).collect(),
+        ));
+    }
+    let (clause, args) = prune_clause(1);
+    queries.push((
+        "prune_tasks select".into(),
+        format!("SELECT id FROM tasks WHERE {clause} ORDER BY ended_at, rowid"),
+        args.clone(),
+    ));
+    queries.push((
+        "prune_tasks delete".into(),
+        format!("DELETE FROM tasks WHERE {clause}"),
+        args,
+    ));
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let conn = store.writer.lock();
+    for (name, sql, args) in &queries {
+        let plan = query_plan(&conn, sql, args);
+        // `c` and `r` are the aliases of events in open_tool_calls.
+        let scanned = ["events", "tasks", "inbox", "file_journal", "c", "r"];
+        let full_scan = plan.iter().any(|line| {
+            line.strip_prefix("SCAN ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .is_some_and(|table| scanned.contains(&table))
+                && !line.contains("COVERING INDEX")
+        });
+        assert!(!full_scan, "{name}: full table scan in {plan:#?}");
+    }
+
+    // The hot reads use the intended index.
+    let plan = query_plan(
+        &conn,
+        SQL_EVENTS,
+        &[text("s"), Value::Integer(0), Value::Integer(500)],
+    );
+    assert!(
+        plan.iter()
+            .any(|l| l.contains("USING PRIMARY KEY (session_id=? AND seq>?)")),
+        "{plan:#?}"
+    );
+    let plan = query_plan(&conn, SQL_OPEN_TOOL_CALLS, &[text("s")]);
+    assert!(
+        plan.iter()
+            .all(|l| !l.contains("SEARCH") || l.contains("COVERING INDEX events_kind_call")),
+        "{plan:#?}"
+    );
+    let (sql, args) = tasks_query(&filters[1]).unwrap();
+    let plan = query_plan(
+        &conn,
+        &sql,
+        &args.into_iter().map(Value::Text).collect::<Vec<_>>(),
+    );
+    assert!(
+        plan.iter().any(|l| l.contains("tasks_session_created")),
+        "{plan:#?}"
+    );
+}
+
+fn page_size(store: &SqliteStore) -> u32 {
+    store
+        .read(|conn| {
+            conn.query_row("PRAGMA page_size", [], |row| row.get(0))
+                .map_err(db)
+        })
+        .unwrap()
+}
+
+#[test]
+fn new_databases_use_16k_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    let store = SqliteStore::open(&paths).unwrap();
+    assert_eq!(page_size(&store), 16384);
+    // A 1 KiB tool result stays on its leaf page: no overflow page per event.
+    let s = new_session(&store, "a");
+    for i in 0..200 {
+        store
+            .append_event(
+                &s.id,
+                &main_path(),
+                EventBody::ToolResult {
+                    turn_id: "t".into(),
+                    call_id: format!("c{i}"),
+                    status: ToolStatus::Ok,
+                    output: "x".repeat(1024),
+                    detail: None,
+                },
+            )
+            .unwrap();
+    }
+    let overflow: i64 = store
+        .read(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM dbstat WHERE name = 'events' AND pagetype = 'overflow'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db)
+        })
+        .unwrap();
+    assert_eq!(overflow, 0);
+    drop(store);
+    // Reopening keeps it.
+    assert_eq!(page_size(&SqliteStore::open(&paths).unwrap()), 16384);
 }

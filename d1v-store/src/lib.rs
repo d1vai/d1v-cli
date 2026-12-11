@@ -1,13 +1,22 @@
 //! SQLite implementation of [`d1v_core::Store`]. See docs/local-daemon/ARCHITECTURE.md.
 //!
-//! One database file (`Paths::database`) in WAL mode, behind a single mutex. Enums and
-//! nested values are stored as text using their serde (wire) representation: unit enums
-//! as their bare string (`"running"` without quotes), everything else as JSON. File
-//! contents recorded by the journal are content-addressed blobs under `Paths::blobs`.
+//! One database file (`Paths::database`) in WAL mode. Writes go through one writer
+//! connection behind a mutex, each in an `IMMEDIATE` transaction (or a single
+//! autocommit statement). Pure reads use a small pool of read-only connections, so
+//! they neither wait for the writer nor for each other; WAL gives every new read
+//! transaction the latest committed snapshot, so a read issued after a write returned
+//! sees that write. In-memory stores (tests) have a single connection that serves both.
+//!
+//! Enums and nested values are stored as text using their serde (wire) representation:
+//! unit enums as their bare string (`"running"` without quotes), everything else as
+//! JSON. File contents recorded by the journal are content-addressed blobs under
+//! `Paths::blobs`, written outside the writer lock.
 
 use std::collections::HashMap;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 use d1v_core::{
@@ -18,8 +27,10 @@ use d1v_proto::{
     Delivery, Event, EventBody, Grant, MessageSource, Millis, SessionId, SessionInfo, SessionState,
     TaskId, TaskInfo, TaskState, TurnId,
 };
-use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, ffi, params,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
@@ -32,6 +43,16 @@ const PALETTE_SIZE: u64 = 12;
 
 /// A lease not renewed for this long is treated as free.
 const LEASE_TTL_MS: Millis = 30 * 60 * 1000;
+
+/// How long a connection waits for a lock held by another connection or process.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Prepared statements kept per connection. The store has about 40 distinct statements
+/// (the task filter builds a handful of variants), so this keeps all of them hot.
+const STATEMENT_CACHE: usize = 64;
+
+/// Upper bound of the read-only pool; the actual size is the CPU count within 2..=8.
+const MAX_READERS: usize = 8;
 
 /// Schema migrations. Only ever append; never edit an entry that has shipped.
 /// Entry `i` brings the schema from `user_version = i` to `i + 1`.
@@ -130,7 +151,79 @@ const MIGRATIONS: &[&str] = &[
     );
     CREATE INDEX leases_session ON leases(session_id);
     "#,
+    // 2: indexes for the read paths found by `EXPLAIN QUERY PLAN` (see tests).
+    r#"
+    -- open_tool_calls: finds the calls by kind and matches each result by call id from
+    -- the index alone. Replaces events_call, which had no kind and so made every probe
+    -- read the full row (body included).
+    CREATE INDEX events_kind_call ON events(session_id, kind, call_id, turn_id)
+        WHERE call_id IS NOT NULL;
+    DROP INDEX events_call;
+
+    -- tasks(session_id = ?) in list order without a sort. Covers tasks_session.
+    CREATE INDEX tasks_session_created ON tasks(session_id, created_at);
+    DROP INDEX tasks_session;
+    "#,
 ];
+
+/// Per-connection tuning, for the writer and every reader. Each is safe for a desktop
+/// app that may share the file with a second daemon process.
+const TUNING: &str = "
+    -- Temporary b-trees (ORDER BY / GROUP BY sorts) in RAM instead of temp files.
+    PRAGMA temp_store = MEMORY;
+    -- 8 MiB page cache per connection (negative = KiB). With mmap below most reads
+    -- are served from the OS page cache anyway; this keeps hot interior pages local.
+    PRAGMA cache_size = -8192;
+    -- Read the database through a memory map of up to 256 MiB (address space, not
+    -- RAM): avoids a read() syscall and a copy per page, and lets readers on several
+    -- cores share the OS page cache directly. Writes still go through the WAL, so a
+    -- crash cannot corrupt the file through the map. Pages past 256 MiB are read().
+    PRAGMA mmap_size = 268435456;
+";
+
+/// Page size of new databases. `events` is a WITHOUT ROWID table, and SQLite keeps at
+/// most ~1/4 of a page of such a row inline: with the default 4 KiB pages a 1 KiB tool
+/// result spills into its own, mostly empty, overflow page (a 50k-event database was
+/// 238 MB, ~4.7 KB per event). 16 KiB pages keep rows up to ~4 KB inline. Every SQLite
+/// reads any page size; an existing database keeps the size it was created with.
+const PAGE_SIZE: &str = "PRAGMA page_size = 16384;";
+
+/// Writer-only settings. `journal_mode` is persistent in the file; the others apply to
+/// the connection that commits and checkpoints.
+const WRITER_TUNING: &str = "
+    -- With WAL, NORMAL fsyncs only at checkpoints: a power loss may drop the last
+    -- transactions but never corrupts the database.
+    PRAGMA synchronous = NORMAL;
+    -- Checkpoint the WAL back into the database when it reaches 1000 pages (~4 MiB,
+    -- the SQLite default, stated so it does not drift).
+    PRAGMA wal_autocheckpoint = 1000;
+    -- A checkpoint cannot finish while a reader still uses old frames, so the WAL can
+    -- grow under steady reads; truncate it back to 64 MiB once it is reset.
+    PRAGMA journal_size_limit = 67108864;
+";
+
+/// Process-wide SQLite setup, run once before this crate opens its first connection.
+///
+/// SQLite keeps global allocation statistics (`SQLITE_CONFIG_MEMSTATUS`) behind one
+/// process-wide mutex that every `sqlite3_malloc` takes, which serializes otherwise
+/// independent reader connections: turning it off gave ~1.7x more event pages per
+/// second with 8 readers in the benchmark. SQLite's recommended build options disable
+/// it (`SQLITE_DEFAULT_MEMSTATUS=0`) but the bundled build leaves it on. Nothing here
+/// reads the statistics (they only back `sqlite3_memory_used` and the soft heap limit).
+///
+/// It must run before SQLite initializes. If something else in the process initialized
+/// SQLite first, the call returns `SQLITE_MISUSE` and changes nothing, which is fine.
+fn configure_sqlite() {
+    static CONFIGURE: Once = Once::new();
+    CONFIGURE.call_once(|| {
+        // SAFETY: `sqlite3_config` must not race with other SQLite calls. In the daemon
+        // SQLite is only used through this crate, whose constructors all come here
+        // first and wait on the `Once`; the argument matches the option's `int` type.
+        unsafe {
+            ffi::sqlite3_config(ffi::SQLITE_CONFIG_MEMSTATUS, 0 as std::os::raw::c_int);
+        }
+    });
+}
 
 /// Where blob bytes live.
 enum Blobs {
@@ -142,14 +235,124 @@ enum Blobs {
 
 /// The daemon's durable state in one SQLite database.
 pub struct SqliteStore {
-    conn: Mutex<Connection>,
     blobs: Blobs,
+    /// Read-only connections for pure reads; `None` for an in-memory store, whose
+    /// reads use the writer (a private in-memory database exists per connection).
+    readers: Option<ReaderPool>,
+    /// Declared last so it is dropped last: the last connection to close checkpoints
+    /// and removes the WAL.
+    writer: Mutex<Connection>,
 }
 
 impl std::fmt::Debug for SqliteStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqliteStore").finish_non_exhaustive()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Read-only connection pool
+
+/// Opens connections lazily up to `max`; a caller that finds none idle and the pool
+/// full waits for one to come back.
+struct ReaderPool {
+    path: PathBuf,
+    max: usize,
+    state: Mutex<PoolState>,
+    returned: Condvar,
+}
+
+struct PoolState {
+    idle: Vec<Connection>,
+    /// Connections that exist, idle or checked out.
+    open: usize,
+}
+
+impl ReaderPool {
+    fn new(path: PathBuf) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Self {
+            path,
+            max: cpus.clamp(2, MAX_READERS),
+            state: Mutex::new(PoolState {
+                idle: Vec::new(),
+                open: 0,
+            }),
+            returned: Condvar::new(),
+        }
+    }
+
+    fn get(&self) -> Result<PooledConn<'_>> {
+        let mut state = self.state.lock();
+        loop {
+            if let Some(conn) = state.idle.pop() {
+                return Ok(PooledConn {
+                    pool: self,
+                    conn: Some(conn),
+                });
+            }
+            if state.open < self.max {
+                state.open += 1;
+                // Open without holding the pool lock; give the slot back on failure.
+                drop(state);
+                return match open_reader(&self.path) {
+                    Ok(conn) => Ok(PooledConn {
+                        pool: self,
+                        conn: Some(conn),
+                    }),
+                    Err(error) => {
+                        self.state.lock().open -= 1;
+                        self.returned.notify_one();
+                        Err(error)
+                    }
+                };
+            }
+            self.returned.wait(&mut state);
+        }
+    }
+}
+
+/// A checked-out reader; goes back to the pool on drop.
+struct PooledConn<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConn<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("connection is present until drop")
+    }
+}
+
+impl Drop for PooledConn<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.pool.state.lock().idle.push(conn);
+            self.pool.returned.notify_one();
+        }
+    }
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(db)?;
+    tune(&conn)?;
+    // Belt and braces: a bug that routes a write here fails instead of writing.
+    conn.execute_batch("PRAGMA query_only = ON;").map_err(db)?;
+    Ok(conn)
+}
+
+fn tune(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(db)?;
+    conn.set_prepared_statement_cache_capacity(STATEMENT_CACHE);
+    conn.execute_batch(TUNING).map_err(db)
 }
 
 // ---------------------------------------------------------------------------
@@ -184,9 +387,10 @@ fn column_err(col: usize, error: serde_json::Error) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(error))
 }
 
+/// Parses a JSON column straight from SQLite's buffer, without copying it first.
 fn json_col<T: DeserializeOwned>(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<T> {
-    let text: String = row.get(col)?;
-    serde_json::from_str(&text).map_err(|e| column_err(col, e))
+    let text = row.get_ref(col)?.as_str()?;
+    serde_json::from_str(text).map_err(|e| column_err(col, e))
 }
 
 fn text_col<T: DeserializeOwned>(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<T> {
@@ -202,8 +406,28 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-const SESSION_COLUMNS: &str = "id, title, cwd, parent_id, state, preset, engine, provider, \
-     model, color, last_seq, created_at, updated_at";
+// Column lists are macros so the SQL below can be built with `concat!` at compile time.
+macro_rules! session_columns {
+    () => {
+        "id, title, cwd, parent_id, state, preset, engine, provider, \
+         model, color, last_seq, created_at, updated_at"
+    };
+}
+macro_rules! inbox_columns {
+    () => {
+        "id, session_id, source, text, delivery, created_at"
+    };
+}
+macro_rules! task_columns {
+    () => {
+        "info, pgid, start_token, output_path, env"
+    };
+}
+macro_rules! journal_columns {
+    () => {
+        "session_id, turn_id, path, before_hash, after_hash, at"
+    };
+}
 
 fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
     Ok(SessionInfo {
@@ -223,21 +447,6 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
     })
 }
 
-const INBOX_COLUMNS: &str = "id, session_id, source, text, delivery, created_at";
-
-fn inbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InboxItem> {
-    Ok(InboxItem {
-        id: row.get(0)?,
-        session_id: row.get(1)?,
-        source: json_col(row, 2)?,
-        text: row.get(3)?,
-        delivery: text_col(row, 4)?,
-        created_at: row.get(5)?,
-    })
-}
-
-const TASK_COLUMNS: &str = "info, pgid, start_token, output_path, env";
-
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
     Ok(TaskRecord {
         info: json_col::<TaskInfo>(row, 0)?,
@@ -247,8 +456,6 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
         env: json_col(row, 4)?,
     })
 }
-
-const JOURNAL_COLUMNS: &str = "session_id, turn_id, path, before_hash, after_hash, at";
 
 fn journal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
     Ok(JournalEntry {
@@ -261,23 +468,131 @@ fn journal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
     })
 }
 
-fn session_in(conn: &Connection, id: &str) -> Result<SessionInfo> {
-    conn.query_row(
-        &format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1"),
-        [id],
-        session_row,
-    )
-    .optional()
-    .map_err(db)?
-    .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
+    Ok(Event {
+        session_id: row.get(0)?,
+        seq: row.get::<_, i64>(1)? as u64,
+        at: row.get(2)?,
+        agent_path: json_col(row, 3)?,
+        body: json_col(row, 4)?,
+    })
 }
 
-fn sessions_where(conn: &Connection, clause: &str, args: &[&str]) -> Result<Vec<SessionInfo>> {
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {SESSION_COLUMNS} FROM sessions {clause} ORDER BY created_at, rowid"
-        ))
-        .map_err(db)?;
+// ---------------------------------------------------------------------------
+// SQL. Every statement goes through `prepare_cached`. The `EXPLAIN QUERY PLAN` test
+// checks the reads below.
+
+const SQL_SESSION: &str = concat!(
+    "SELECT ",
+    session_columns!(),
+    " FROM sessions WHERE id = ?1"
+);
+const SQL_SESSIONS_ALL: &str = concat!(
+    "SELECT ",
+    session_columns!(),
+    " FROM sessions ORDER BY created_at, rowid"
+);
+const SQL_SESSIONS_LIVE: &str = concat!(
+    "SELECT ",
+    session_columns!(),
+    " FROM sessions WHERE state != ?1 ORDER BY created_at, rowid"
+);
+const SQL_CHILD_SESSIONS: &str = concat!(
+    "SELECT ",
+    session_columns!(),
+    " FROM sessions WHERE parent_id = ?1 ORDER BY created_at, rowid"
+);
+const SQL_INSERT_SESSION: &str = concat!(
+    "INSERT INTO sessions(",
+    session_columns!(),
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+);
+
+/// Reserves `?1` sequence numbers and returns the last one.
+const SQL_BUMP_SEQ: &str = "UPDATE sessions SET last_seq = last_seq + ?1, updated_at = ?2
+     WHERE id = ?3 RETURNING last_seq";
+const SQL_INSERT_EVENT: &str =
+    "INSERT INTO events(session_id, seq, at, agent_path, kind, turn_id, call_id, body)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+const SQL_EVENTS: &str = "SELECT session_id, seq, at, agent_path, body FROM events
+     WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3";
+// Without statistics the planner prefers walking the primary key, which avoids the
+// sort but reads every event of the session (bodies included); the index holds only
+// the tool events, so it is forced.
+const SQL_OPEN_TOOL_CALLS: &str = "SELECT c.turn_id, c.call_id
+     FROM events c INDEXED BY events_kind_call
+     WHERE c.session_id = ?1 AND c.kind = 'tool_call' AND c.call_id IS NOT NULL
+       AND NOT EXISTS (
+         SELECT 1 FROM events r
+         WHERE r.session_id = c.session_id AND r.kind = 'tool_result'
+           AND r.call_id = c.call_id)
+     ORDER BY c.seq";
+
+const SQL_PUSH_INBOX: &str = concat!(
+    "INSERT INTO inbox(",
+    inbox_columns!(),
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+);
+// RETURNING has no ORDER BY; callers sort on the returned seq.
+const SQL_TAKE_INBOX_ALL: &str = concat!(
+    "DELETE FROM inbox WHERE session_id = ?1 RETURNING seq, ",
+    inbox_columns!()
+);
+const SQL_TAKE_INBOX_STEER: &str = concat!(
+    "DELETE FROM inbox WHERE session_id = ?1 AND delivery = ?2 RETURNING seq, ",
+    inbox_columns!()
+);
+const SQL_SESSIONS_WITH_INBOX: &str =
+    "SELECT session_id FROM inbox GROUP BY session_id ORDER BY MIN(seq)";
+
+const SQL_PUT_TASK: &str = "INSERT INTO tasks(id, session_id, turn_id, kind, state, created_at,
+         ended_at, info, pgid, start_token, output_path, env)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+     ON CONFLICT(id) DO UPDATE SET
+         session_id = excluded.session_id, turn_id = excluded.turn_id,
+         kind = excluded.kind, state = excluded.state,
+         created_at = excluded.created_at, ended_at = excluded.ended_at,
+         info = excluded.info, pgid = excluded.pgid,
+         start_token = excluded.start_token, output_path = excluded.output_path,
+         env = excluded.env";
+const SQL_TASK: &str = concat!("SELECT ", task_columns!(), " FROM tasks WHERE id = ?1");
+
+const SQL_ADD_GRANT: &str = "INSERT INTO grants(id, session_id, cwd, tool, pattern, created_at)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const SQL_GRANTS: &str =
+    "SELECT id, session_id, cwd, tool, pattern, created_at FROM grants ORDER BY seq";
+
+const SQL_JOURNAL_EXISTS: &str =
+    "SELECT 1 FROM file_journal WHERE session_id = ?1 AND turn_id = ?2 AND path = ?3";
+const SQL_JOURNAL_UPDATE: &str = "UPDATE file_journal SET after_hash = ?1
+     WHERE session_id = ?2 AND turn_id = ?3 AND path = ?4";
+const SQL_JOURNAL_INSERT: &str = concat!(
+    "INSERT INTO file_journal(",
+    journal_columns!(),
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+);
+const SQL_JOURNAL_SESSION: &str = concat!(
+    "SELECT ",
+    journal_columns!(),
+    " FROM file_journal WHERE session_id = ?1 ORDER BY seq"
+);
+const SQL_JOURNAL_TURN: &str = concat!(
+    "SELECT ",
+    journal_columns!(),
+    " FROM file_journal WHERE session_id = ?1 AND turn_id = ?2 ORDER BY seq"
+);
+
+fn session_in(conn: &Connection, id: &str) -> Result<SessionInfo> {
+    conn.prepare_cached(SQL_SESSION)
+        .map_err(db)?
+        .query_row([id], session_row)
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+}
+
+fn sessions_in(conn: &Connection, sql: &str, args: &[&str]) -> Result<Vec<SessionInfo>> {
+    let mut stmt = conn.prepare_cached(sql).map_err(db)?;
     let rows = stmt
         .query_map(rusqlite::params_from_iter(args), session_row)
         .map_err(db)?;
@@ -296,99 +611,163 @@ impl SqliteStore {
     /// Opens (creating if needed) the database at `paths.database()`, creates the blob
     /// directory and runs pending migrations.
     pub fn open(paths: &Paths) -> Result<Self> {
+        configure_sqlite();
         fs::create_dir_all(&paths.root)?;
         fs::create_dir_all(paths.blobs())?;
-        let conn = Connection::open(paths.database()).map_err(db)?;
-        Self::init(conn, Blobs::Dir(paths.blobs()))
+        let path = paths.database();
+        let conn = Connection::open(&path).map_err(db)?;
+        Self::init(conn, Blobs::Dir(paths.blobs()), Some(ReaderPool::new(path)))
     }
 
     /// A throwaway store for tests; blobs are kept in memory.
     pub fn open_in_memory() -> Result<Self> {
+        configure_sqlite();
         let conn = Connection::open_in_memory().map_err(db)?;
-        Self::init(conn, Blobs::Memory(Mutex::new(HashMap::new())))
+        Self::init(conn, Blobs::Memory(Mutex::new(HashMap::new())), None)
     }
 
-    fn init(mut conn: Connection, blobs: Blobs) -> Result<Self> {
-        conn.busy_timeout(Duration::from_secs(5)).map_err(db)?;
+    fn init(mut conn: Connection, blobs: Blobs, readers: Option<ReaderPool>) -> Result<Self> {
+        tune(&conn)?;
+        // Only takes effect while the file is still empty, so it must come before
+        // `journal_mode`, which writes the header. Ignored for existing databases.
+        conn.execute_batch(PAGE_SIZE).map_err(db)?;
         // Returns the resulting mode ("memory" for in-memory databases).
         conn.query_row("PRAGMA journal_mode = WAL", [], |row| {
             row.get::<_, String>(0)
         })
         .map_err(db)?;
-        conn.execute_batch("PRAGMA synchronous = NORMAL;")
-            .map_err(db)?;
+        conn.execute_batch(WRITER_TUNING).map_err(db)?;
         migrate(&mut conn)?;
         Ok(Self {
-            conn: Mutex::new(conn),
             blobs,
+            readers,
+            writer: Mutex::new(conn),
         })
+    }
+
+    /// Runs a pure read on a pooled read-only connection (the writer for in-memory
+    /// stores). Each statement starts a fresh WAL snapshot, so it sees every write that
+    /// returned before it was issued.
+    fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.readers {
+            Some(pool) => f(&*pool.get()?),
+            None => f(&self.writer.lock()),
+        }
+    }
+
+    /// Runs `f` in an `IMMEDIATE` transaction on the writer and commits it.
+    fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut conn = self.writer.lock();
+        let tx = begin(&mut conn)?;
+        let out = f(&tx)?;
+        tx.commit().map_err(db)?;
+        Ok(out)
+    }
+
+    /// The writer, for a single autocommit statement (which takes the write lock as
+    /// it starts, like `IMMEDIATE`).
+    fn writer(&self) -> MutexGuard<'_, Connection> {
+        self.writer.lock()
     }
 
     /// The schema version the database is at.
     pub fn schema_version(&self) -> Result<u32> {
-        let conn = self.conn.lock();
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(db)
+        self.read(|conn| {
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(db)
+        })
     }
 
     /// Flips sessions that were `Running` or `Waiting` to `Interrupted` and returns them.
     /// The daemon calls this once at startup.
     pub fn mark_interrupted_sessions(&self) -> Result<Vec<SessionInfo>> {
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
         let running = to_text(&SessionState::Running)?;
         let waiting = to_text(&SessionState::Waiting)?;
         let interrupted = to_text(&SessionState::Interrupted)?;
-        let ids: Vec<String> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT id FROM sessions WHERE state IN (?1, ?2) ORDER BY created_at, rowid",
-                )
+        self.write(|tx| {
+            let ids: Vec<String> = {
+                let mut stmt = tx
+                    .prepare_cached(
+                        "SELECT id FROM sessions WHERE state IN (?1, ?2) \
+                         ORDER BY created_at, rowid",
+                    )
+                    .map_err(db)?;
+                let rows = stmt
+                    .query_map([&running, &waiting], |row| row.get(0))
+                    .map_err(db)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(db)?
+            };
+            let now = now_ms();
+            let mut out = Vec::with_capacity(ids.len());
+            let mut update = tx
+                .prepare_cached("UPDATE sessions SET state = ?1, updated_at = ?2 WHERE id = ?3")
                 .map_err(db)?;
-            let rows = stmt
-                .query_map([&running, &waiting], |row| row.get(0))
-                .map_err(db)?;
-            rows.collect::<rusqlite::Result<_>>().map_err(db)?
-        };
-        let now = now_ms();
-        let mut out = Vec::with_capacity(ids.len());
-        for id in &ids {
-            tx.execute(
-                "UPDATE sessions SET state = ?1, updated_at = ?2 WHERE id = ?3",
-                params![interrupted, now, id],
-            )
-            .map_err(db)?;
-            out.push(session_in(&tx, id)?);
-        }
-        tx.commit().map_err(db)?;
-        Ok(out)
+            for id in &ids {
+                update.execute(params![interrupted, now, id]).map_err(db)?;
+                out.push(session_in(tx, id)?);
+            }
+            Ok(out)
+        })
     }
 
     /// `(turn_id, call_id)` of every `ToolCall` in the session that has no matching
     /// `ToolResult`, oldest first.
     pub fn open_tool_calls(&self, session_id: &str) -> Result<Vec<(TurnId, String)>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.turn_id, c.call_id FROM events c
-                 WHERE c.session_id = ?1 AND c.kind = 'tool_call'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM events r
-                     WHERE r.session_id = c.session_id AND r.call_id = c.call_id
-                       AND r.kind = 'tool_result')
-                 ORDER BY c.seq",
-            )
-            .map_err(db)?;
-        let rows = stmt
-            .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
-            .map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(SQL_OPEN_TOOL_CALLS).map_err(db)?;
+            let rows = stmt
+                .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
+    }
+
+    /// Appends several events of one session in one transaction, with consecutive
+    /// sequence numbers. An empty `bodies` appends nothing and returns nothing.
+    pub fn append_events(
+        &self,
+        session_id: &str,
+        agent_path: &[String],
+        bodies: Vec<EventBody>,
+    ) -> Result<Vec<Event>> {
+        if bodies.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Serialize before taking the lock.
+        let encoded = bodies
+            .iter()
+            .map(EncodedEvent::new)
+            .collect::<Result<Vec<_>>>()?;
+        let path_json = to_json(&agent_path)?;
+        let n = encoded.len() as i64;
+        let (first, at) = self.write(|tx| {
+            let at = now_ms();
+            let last = bump_seq(tx, session_id, n, at)?;
+            let first = last - n + 1;
+            let mut insert = tx.prepare_cached(SQL_INSERT_EVENT).map_err(db)?;
+            for (i, event) in encoded.iter().enumerate() {
+                event.insert(&mut insert, session_id, first + i as i64, at, &path_json)?;
+            }
+            Ok((first, at))
+        })?;
+        Ok(bodies
+            .into_iter()
+            .enumerate()
+            .map(|(i, body)| Event {
+                session_id: session_id.to_string(),
+                seq: (first + i as i64) as u64,
+                at,
+                agent_path: agent_path.to_vec(),
+                body,
+            })
+            .collect())
     }
 
     fn blob_path(dir: &Path, hash: &str) -> PathBuf {
         dir.join(&hash[..2]).join(hash)
     }
 
+    /// Filesystem I/O: callers do not hold the writer lock.
     fn write_blob(&self, hash: &str, bytes: &[u8]) -> Result<()> {
         match &self.blobs {
             Blobs::Memory(map) => {
@@ -419,6 +798,13 @@ impl SqliteStore {
 /// Applies every migration past the database's `user_version`, each in its own
 /// transaction. Safe to call on an up-to-date database and from two processes at once.
 fn migrate(conn: &mut Connection) -> Result<()> {
+    // Fast path: an up-to-date database needs no write lock.
+    let current: u32 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(db)?;
+    if current as usize == MIGRATIONS.len() {
+        return Ok(());
+    }
     loop {
         let tx = begin(conn)?;
         let version: u32 = tx
@@ -445,107 +831,101 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 
 impl SessionStore for SqliteStore {
     fn create_session(&self, new: NewSession) -> Result<SessionInfo> {
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let created: u64 = tx
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'sessions_created'",
-                [],
-                |row| row.get::<_, i64>(0),
+        self.write(|tx| {
+            let created: u64 = tx
+                .prepare_cached("SELECT value FROM meta WHERE key = 'sessions_created'")
+                .map_err(db)?
+                .query_row([], |row| row.get::<_, i64>(0))
+                .optional()
+                .map_err(db)?
+                .unwrap_or(0) as u64;
+            tx.prepare_cached(
+                "INSERT INTO meta(key, value) VALUES ('sessions_created', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             )
-            .optional()
             .map_err(db)?
-            .unwrap_or(0) as u64;
-        tx.execute(
-            "INSERT INTO meta(key, value) VALUES ('sessions_created', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            [(created + 1) as i64],
-        )
-        .map_err(db)?;
-        let now = now_ms();
-        let info = SessionInfo {
-            id: new_id("ses"),
-            title: new.title,
-            cwd: new.cwd,
-            parent_id: new.parent_id,
-            state: SessionState::Idle,
-            preset: new.preset,
-            engine: new.engine,
-            provider: new.provider,
-            model: new.model,
-            color: (created % PALETTE_SIZE) as u8,
-            last_seq: 0,
-            created_at: now,
-            updated_at: now,
-        };
-        tx.execute(
-            &format!(
-                "INSERT INTO sessions({SESSION_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
-            ),
-            params![
-                info.id,
-                info.title,
-                info.cwd,
-                info.parent_id,
-                to_text(&info.state)?,
-                to_text(&info.preset)?,
-                to_text(&info.engine)?,
-                info.provider,
-                info.model,
-                info.color,
-                info.last_seq as i64,
-                info.created_at,
-                info.updated_at,
-            ],
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
-        Ok(info)
+            .execute([(created + 1) as i64])
+            .map_err(db)?;
+            let now = now_ms();
+            let info = SessionInfo {
+                id: new_id("ses"),
+                title: new.title,
+                cwd: new.cwd,
+                parent_id: new.parent_id,
+                state: SessionState::Idle,
+                preset: new.preset,
+                engine: new.engine,
+                provider: new.provider,
+                model: new.model,
+                color: (created % PALETTE_SIZE) as u8,
+                last_seq: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            tx.prepare_cached(SQL_INSERT_SESSION)
+                .map_err(db)?
+                .execute(params![
+                    info.id,
+                    info.title,
+                    info.cwd,
+                    info.parent_id,
+                    to_text(&info.state)?,
+                    to_text(&info.preset)?,
+                    to_text(&info.engine)?,
+                    info.provider,
+                    info.model,
+                    info.color,
+                    info.last_seq as i64,
+                    info.created_at,
+                    info.updated_at,
+                ])
+                .map_err(db)?;
+            Ok(info)
+        })
     }
 
     fn session(&self, id: &str) -> Result<SessionInfo> {
-        session_in(&self.conn.lock(), id)
+        self.read(|conn| session_in(conn, id))
     }
 
     fn sessions(&self, include_archived: bool) -> Result<Vec<SessionInfo>> {
-        let conn = self.conn.lock();
         if include_archived {
-            sessions_where(&conn, "", &[])
+            self.read(|conn| sessions_in(conn, SQL_SESSIONS_ALL, &[]))
         } else {
             let archived = to_text(&SessionState::Archived)?;
-            sessions_where(&conn, "WHERE state != ?1", &[&archived])
+            self.read(|conn| sessions_in(conn, SQL_SESSIONS_LIVE, &[&archived]))
         }
     }
 
     fn update_session(&self, id: &str, patch: SessionPatch) -> Result<SessionInfo> {
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let mut info = session_in(&tx, id)?;
-        if let Some(title) = patch.title {
-            info.title = title;
-        }
-        if let Some(cwd) = patch.cwd {
-            info.cwd = cwd;
-        }
-        if let Some(state) = patch.state {
-            info.state = state;
-        }
-        if let Some(preset) = patch.preset {
-            info.preset = preset;
-        }
-        if let Some(provider) = patch.provider {
-            info.provider = provider;
-        }
-        if let Some(model) = patch.model {
-            info.model = model;
-        }
-        info.updated_at = now_ms();
-        tx.execute(
-            "UPDATE sessions SET title = ?1, cwd = ?2, state = ?3, preset = ?4, provider = ?5,
-                 model = ?6, updated_at = ?7
-             WHERE id = ?8",
-            params![
+        self.write(|tx| {
+            let mut info = session_in(tx, id)?;
+            if let Some(title) = patch.title {
+                info.title = title;
+            }
+            if let Some(cwd) = patch.cwd {
+                info.cwd = cwd;
+            }
+            if let Some(state) = patch.state {
+                info.state = state;
+            }
+            if let Some(preset) = patch.preset {
+                info.preset = preset;
+            }
+            if let Some(provider) = patch.provider {
+                info.provider = provider;
+            }
+            if let Some(model) = patch.model {
+                info.model = model;
+            }
+            info.updated_at = now_ms();
+            tx.prepare_cached(
+                "UPDATE sessions SET title = ?1, cwd = ?2, state = ?3, preset = ?4,
+                     provider = ?5, model = ?6, updated_at = ?7
+                 WHERE id = ?8",
+            )
+            .map_err(db)?
+            .execute(params![
                 info.title,
                 info.cwd,
                 to_text(&info.state)?,
@@ -554,63 +934,91 @@ impl SessionStore for SqliteStore {
                 info.model,
                 info.updated_at,
                 id,
-            ],
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
-        Ok(info)
+            ])
+            .map_err(db)?;
+            Ok(info)
+        })
     }
 
     fn child_sessions(&self, id: &str) -> Result<Vec<SessionInfo>> {
-        sessions_where(&self.conn.lock(), "WHERE parent_id = ?1", &[id])
+        self.read(|conn| sessions_in(conn, SQL_CHILD_SESSIONS, &[id]))
     }
 }
 
 // ---------------------------------------------------------------------------
 // EventLog
 
+/// The stored columns of one event body, computed outside the writer lock.
+struct EncodedEvent {
+    kind: String,
+    turn_id: Option<String>,
+    call_id: Option<String>,
+    body: String,
+}
+
+impl EncodedEvent {
+    fn new(body: &EventBody) -> Result<Self> {
+        let value = serde_json::to_value(body).map_err(json_err)?;
+        let field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+        Ok(Self {
+            kind: field("type").unwrap_or_default(),
+            turn_id: field("turn_id"),
+            call_id: field("call_id"),
+            body: value.to_string(),
+        })
+    }
+
+    fn insert(
+        &self,
+        stmt: &mut rusqlite::CachedStatement<'_>,
+        session_id: &str,
+        seq: i64,
+        at: Millis,
+        path_json: &str,
+    ) -> Result<()> {
+        stmt.execute(params![
+            session_id,
+            seq,
+            at,
+            path_json,
+            self.kind,
+            self.turn_id,
+            self.call_id,
+            self.body
+        ])
+        .map_err(db)?;
+        Ok(())
+    }
+}
+
+/// Reserves `n` sequence numbers of the session and returns the last one.
+fn bump_seq(tx: &Transaction<'_>, session_id: &str, n: i64, at: Millis) -> Result<i64> {
+    tx.prepare_cached(SQL_BUMP_SEQ)
+        .map_err(db)?
+        .query_row(params![n, at, session_id], |row| row.get(0))
+        .optional()
+        .map_err(db)?
+        .ok_or_else(|| CoreError::NotFound(format!("session {session_id}")))
+}
+
 impl EventLog for SqliteStore {
+    /// Two statements in one transaction: bump `last_seq` (returning it), insert.
     fn append_event(
         &self,
         session_id: &str,
         agent_path: &[String],
         body: EventBody,
     ) -> Result<Event> {
-        let value = serde_json::to_value(&body).map_err(json_err)?;
-        let field = |name: &str| value.get(name).and_then(|v| v.as_str()).map(str::to_owned);
-        let kind = field("type").unwrap_or_default();
-        let turn_id = field("turn_id");
-        let call_id = field("call_id");
-        let body_json = value.to_string();
+        let encoded = EncodedEvent::new(&body)?;
         let path_json = to_json(&agent_path)?;
-
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let last: i64 = tx
-            .query_row(
-                "SELECT last_seq FROM sessions WHERE id = ?1",
-                [session_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db)?
-            .ok_or_else(|| CoreError::NotFound(format!("session {session_id}")))?;
-        let seq = last + 1;
-        let at = now_ms();
-        tx.execute(
-            "INSERT INTO events(session_id, seq, at, agent_path, kind, turn_id, call_id, body)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                session_id, seq, at, path_json, kind, turn_id, call_id, body_json
-            ],
-        )
-        .map_err(db)?;
-        tx.execute(
-            "UPDATE sessions SET last_seq = ?1, updated_at = ?2 WHERE id = ?3",
-            params![seq, at, session_id],
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
+        let (seq, at) = self.write(|tx| {
+            // Taken under the lock so `at` never goes backwards as `seq` grows.
+            let at = now_ms();
+            let seq = bump_seq(tx, session_id, 1, at)?;
+            let mut insert = tx.prepare_cached(SQL_INSERT_EVENT).map_err(db)?;
+            encoded.insert(&mut insert, session_id, seq, at, &path_json)?;
+            Ok((seq, at))
+        })?;
         Ok(Event {
             session_id: session_id.to_string(),
             seq: seq as u64,
@@ -621,27 +1029,15 @@ impl EventLog for SqliteStore {
     }
 
     fn events(&self, session_id: &str, after_seq: u64, limit: u32) -> Result<Vec<Event>> {
-        let conn = self.conn.lock();
         // SQLite treats a negative LIMIT as no limit.
         let limit: i64 = if limit == 0 { -1 } else { limit as i64 };
-        let mut stmt = conn
-            .prepare(
-                "SELECT session_id, seq, at, agent_path, body FROM events
-                 WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
-            )
-            .map_err(db)?;
-        let rows = stmt
-            .query_map(params![session_id, after_seq as i64, limit], |row| {
-                Ok(Event {
-                    session_id: row.get(0)?,
-                    seq: row.get::<_, i64>(1)? as u64,
-                    at: row.get(2)?,
-                    agent_path: json_col(row, 3)?,
-                    body: json_col(row, 4)?,
-                })
-            })
-            .map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(SQL_EVENTS).map_err(db)?;
+            let rows = stmt
+                .query_map(params![session_id, after_seq as i64, limit], event_row)
+                .map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 }
 
@@ -664,197 +1060,232 @@ impl Inbox for SqliteStore {
             delivery,
             created_at: now_ms(),
         };
-        let conn = self.conn.lock();
-        conn.execute(
-            &format!("INSERT INTO inbox({INBOX_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
-            params![
+        let source = to_json(&item.source)?;
+        let delivery = to_text(&item.delivery)?;
+        self.writer()
+            .prepare_cached(SQL_PUSH_INBOX)
+            .map_err(db)?
+            .execute(params![
                 item.id,
                 item.session_id,
-                to_json(&item.source)?,
+                source,
                 item.text,
-                to_text(&item.delivery)?,
+                delivery,
                 item.created_at,
-            ],
-        )
-        .map_err(db)?;
+            ])
+            .map_err(db)?;
         Ok(item)
     }
 
     fn take_inbox(&self, session_id: &str, steer_only: bool) -> Result<Vec<InboxItem>> {
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let (clause, args): (&str, Vec<String>) = if steer_only {
-            (
-                "session_id = ?1 AND delivery = ?2",
-                vec![session_id.to_string(), to_text(&Delivery::Steer)?],
-            )
+        let steer = to_text(&Delivery::Steer)?;
+        let (sql, args): (&str, Vec<&str>) = if steer_only {
+            (SQL_TAKE_INBOX_STEER, vec![session_id, &steer])
         } else {
-            ("session_id = ?1", vec![session_id.to_string()])
+            (SQL_TAKE_INBOX_ALL, vec![session_id])
         };
-        let items = {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "SELECT {INBOX_COLUMNS} FROM inbox WHERE {clause} ORDER BY seq"
-                ))
-                .map_err(db)?;
+        // One statement: delete and return the rows.
+        let mut items: Vec<(i64, InboxItem)> = {
+            let conn = self.writer();
+            let mut stmt = conn.prepare_cached(sql).map_err(db)?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(&args), inbox_row)
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    let seq = row.get(0)?;
+                    let item = InboxItem {
+                        id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        source: json_col(row, 3)?,
+                        text: row.get(4)?,
+                        delivery: text_col(row, 5)?,
+                        created_at: row.get(6)?,
+                    };
+                    Ok((seq, item))
+                })
                 .map_err(db)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?
+            rows.collect::<rusqlite::Result<_>>().map_err(db)?
         };
-        tx.execute(
-            &format!("DELETE FROM inbox WHERE {clause}"),
-            rusqlite::params_from_iter(&args),
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
-        Ok(items)
+        items.sort_unstable_by_key(|(seq, _)| *seq);
+        Ok(items.into_iter().map(|(_, item)| item).collect())
     }
 
     fn sessions_with_inbox(&self) -> Result<Vec<SessionId>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT session_id FROM inbox GROUP BY session_id ORDER BY MIN(seq)")
-            .map_err(db)?;
-        let rows = stmt.query_map([], |row| row.get(0)).map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(SQL_SESSIONS_WITH_INBOX).map_err(db)?;
+            let rows = stmt.query_map([], |row| row.get(0)).map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 }
 
 // ---------------------------------------------------------------------------
 // TaskStore
 
-fn terminal_states() -> Result<Vec<String>> {
-    [
-        TaskState::Succeeded,
-        TaskState::Failed,
-        TaskState::Stopped,
-        TaskState::Lost,
-    ]
-    .iter()
-    .inspect(|state| debug_assert!(state.is_terminal()))
-    .map(to_text)
-    .collect()
+/// Every task state. The closure below fails to compile when a state is added, so the
+/// open/terminal split stays complete.
+const TASK_STATES: [TaskState; 7] = [
+    TaskState::Queued,
+    TaskState::Running,
+    TaskState::Waiting,
+    TaskState::Succeeded,
+    TaskState::Failed,
+    TaskState::Stopped,
+    TaskState::Lost,
+];
+const _: fn(TaskState) = |state| match state {
+    TaskState::Queued
+    | TaskState::Running
+    | TaskState::Waiting
+    | TaskState::Succeeded
+    | TaskState::Failed
+    | TaskState::Stopped
+    | TaskState::Lost => {}
+};
+
+/// Wire names of the (open, terminal) states.
+static TASK_STATE_SETS: LazyLock<(Vec<String>, Vec<String>)> = LazyLock::new(|| {
+    let name = |state: &TaskState| to_text(state).expect("task states serialize");
+    let (terminal, open): (Vec<_>, Vec<_>) = TASK_STATES.iter().partition(|s| s.is_terminal());
+    (
+        open.into_iter().map(name).collect(),
+        terminal.into_iter().map(name).collect(),
+    )
+});
+
+/// `?2, ?3, ...` for `count` parameters starting at `first`.
+fn placeholders(first: usize, count: usize) -> String {
+    (first..first + count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The SQL and arguments of `tasks(filter)`. An explicit `state` filter wins over
+/// `include_finished`; "not finished" is `state IN (open states)` so the state index
+/// serves it.
+fn tasks_query(filter: &TaskFilter) -> Result<(String, Vec<String>)> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<String> = Vec::new();
+    let mut push = |column: &str, value: String, args: &mut Vec<String>| {
+        args.push(value);
+        clauses.push(format!("{column} = ?{}", args.len()));
+    };
+    if let Some(session_id) = &filter.session_id {
+        push("session_id", session_id.clone(), &mut args);
+    }
+    if let Some(turn_id) = &filter.turn_id {
+        push("turn_id", turn_id.clone(), &mut args);
+    }
+    if let Some(kind) = &filter.kind {
+        push("kind", to_text(kind)?, &mut args);
+    }
+    if let Some(state) = &filter.state {
+        push("state", to_text(state)?, &mut args);
+    } else if !filter.include_finished {
+        let open = &TASK_STATE_SETS.0;
+        clauses.push(format!(
+            "state IN ({})",
+            placeholders(args.len() + 1, open.len())
+        ));
+        args.extend(open.iter().cloned());
+    }
+    let clause = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        concat!(
+            "SELECT ",
+            task_columns!(),
+            " FROM tasks {} ORDER BY created_at, rowid"
+        ),
+        clause
+    );
+    Ok((sql, args))
+}
+
+/// The WHERE clause and arguments of `prune_tasks(before)`.
+fn prune_clause(before: Millis) -> (String, Vec<rusqlite::types::Value>) {
+    let terminal = &TASK_STATE_SETS.1;
+    let clause = format!(
+        "ended_at IS NOT NULL AND ended_at < ?1 AND state IN ({})",
+        placeholders(2, terminal.len())
+    );
+    let mut args: Vec<rusqlite::types::Value> = vec![before.into()];
+    args.extend(terminal.iter().cloned().map(Into::into));
+    (clause, args)
 }
 
 impl TaskStore for SqliteStore {
     fn put_task(&self, record: &TaskRecord) -> Result<()> {
         let info = &record.info;
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO tasks(id, session_id, turn_id, kind, state, created_at, ended_at,
-                 info, pgid, start_token, output_path, env)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
-             ON CONFLICT(id) DO UPDATE SET
-                 session_id = excluded.session_id, turn_id = excluded.turn_id,
-                 kind = excluded.kind, state = excluded.state,
-                 created_at = excluded.created_at, ended_at = excluded.ended_at,
-                 info = excluded.info, pgid = excluded.pgid,
-                 start_token = excluded.start_token, output_path = excluded.output_path,
-                 env = excluded.env",
-            params![
+        let (kind, state) = (to_text(&info.kind)?, to_text(&info.state)?);
+        let (info_json, env_json) = (to_json(info)?, to_json(&record.env)?);
+        self.writer()
+            .prepare_cached(SQL_PUT_TASK)
+            .map_err(db)?
+            .execute(params![
                 info.id,
                 info.origin.session_id,
                 info.origin.turn_id,
-                to_text(&info.kind)?,
-                to_text(&info.state)?,
+                kind,
+                state,
                 info.created_at,
                 info.ended_at,
-                to_json(info)?,
+                info_json,
                 record.pgid,
                 record.start_token,
                 record.output_path,
-                to_json(&record.env)?,
-            ],
-        )
-        .map_err(db)?;
+                env_json,
+            ])
+            .map_err(db)?;
         Ok(())
     }
 
     fn task(&self, id: &str) -> Result<TaskRecord> {
-        let conn = self.conn.lock();
-        conn.query_row(
-            &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
-            [id],
-            task_row,
-        )
-        .optional()
-        .map_err(db)?
-        .ok_or_else(|| CoreError::NotFound(format!("task {id}")))
+        self.read(|conn| {
+            conn.prepare_cached(SQL_TASK)
+                .map_err(db)?
+                .query_row([id], task_row)
+                .optional()
+                .map_err(db)?
+                .ok_or_else(|| CoreError::NotFound(format!("task {id}")))
+        })
     }
 
     /// An explicit `state` filter wins over `include_finished`.
     fn tasks(&self, filter: &TaskFilter) -> Result<Vec<TaskRecord>> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut args: Vec<String> = Vec::new();
-        let mut push = |clause: &str, value: String, args: &mut Vec<String>| {
-            args.push(value);
-            clauses.push(clause.replace('?', &format!("?{}", args.len())));
-        };
-        if let Some(session_id) = &filter.session_id {
-            push("session_id = ?", session_id.clone(), &mut args);
-        }
-        if let Some(turn_id) = &filter.turn_id {
-            push("turn_id = ?", turn_id.clone(), &mut args);
-        }
-        if let Some(kind) = &filter.kind {
-            push("kind = ?", to_text(kind)?, &mut args);
-        }
-        if let Some(state) = &filter.state {
-            push("state = ?", to_text(state)?, &mut args);
-        } else if !filter.include_finished {
-            for state in terminal_states()? {
-                push("state != ?", state, &mut args);
-            }
-        }
-        let clause = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {TASK_COLUMNS} FROM tasks {clause} ORDER BY created_at, rowid"
-            ))
-            .map_err(db)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(&args), task_row)
-            .map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        let (sql, args) = tasks_query(filter)?;
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(&sql).map_err(db)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(&args), task_row)
+                .map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 
     fn prune_tasks(&self, before: Millis) -> Result<Vec<TaskId>> {
-        let terminal = terminal_states()?;
-        let marks = (0..terminal.len())
-            .map(|i| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let clause = format!("ended_at IS NOT NULL AND ended_at < ?1 AND state IN ({marks})");
-        let mut args: Vec<rusqlite::types::Value> = vec![before.into()];
-        args.extend(terminal.into_iter().map(Into::into));
-
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let ids = {
-            let mut stmt = tx
-                .prepare(&format!(
-                    "SELECT id FROM tasks WHERE {clause} ORDER BY ended_at, rowid"
-                ))
-                .map_err(db)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(&args), |row| row.get(0))
-                .map_err(db)?;
-            rows.collect::<rusqlite::Result<Vec<TaskId>>>()
+        let (clause, args) = prune_clause(before);
+        self.write(|tx| {
+            let ids = {
+                let mut stmt = tx
+                    .prepare_cached(&format!(
+                        "SELECT id FROM tasks WHERE {clause} ORDER BY ended_at, rowid"
+                    ))
+                    .map_err(db)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(&args), |row| row.get(0))
+                    .map_err(db)?;
+                rows.collect::<rusqlite::Result<Vec<TaskId>>>()
+                    .map_err(db)?
+            };
+            tx.prepare_cached(&format!("DELETE FROM tasks WHERE {clause}"))
                 .map_err(db)?
-        };
-        tx.execute(
-            &format!("DELETE FROM tasks WHERE {clause}"),
-            rusqlite::params_from_iter(&args),
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)?;
-        Ok(ids)
+                .execute(rusqlite::params_from_iter(&args))
+                .map_err(db)?;
+            Ok(ids)
+        })
     }
 }
 
@@ -863,56 +1294,53 @@ impl TaskStore for SqliteStore {
 
 impl GrantStore for SqliteStore {
     fn add_grant(&self, grant: &Grant) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO grants(id, session_id, cwd, tool, pattern, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
+        self.writer()
+            .prepare_cached(SQL_ADD_GRANT)
+            .map_err(db)?
+            .execute(params![
                 grant.id,
                 grant.session_id,
                 grant.cwd,
                 grant.tool,
                 grant.pattern,
                 grant.created_at,
-            ],
-        )
-        .map_err(|error| match error {
-            rusqlite::Error::SqliteFailure(e, _)
-                if e.code == rusqlite::ErrorCode::ConstraintViolation =>
-            {
-                CoreError::Conflict(format!("grant {} already exists", grant.id))
-            }
-            other => db(other),
-        })?;
+            ])
+            .map_err(|error| match error {
+                rusqlite::Error::SqliteFailure(e, _)
+                    if e.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    CoreError::Conflict(format!("grant {} already exists", grant.id))
+                }
+                other => db(other),
+            })?;
         Ok(())
     }
 
     fn grants(&self) -> Result<Vec<Grant>> {
-        let conn = self.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, session_id, cwd, tool, pattern, created_at FROM grants ORDER BY seq",
-            )
-            .map_err(db)?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(Grant {
-                    id: row.get(0)?,
-                    session_id: row.get(1)?,
-                    cwd: row.get(2)?,
-                    tool: row.get(3)?,
-                    pattern: row.get(4)?,
-                    created_at: row.get(5)?,
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(SQL_GRANTS).map_err(db)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(Grant {
+                        id: row.get(0)?,
+                        session_id: row.get(1)?,
+                        cwd: row.get(2)?,
+                        tool: row.get(3)?,
+                        pattern: row.get(4)?,
+                        created_at: row.get(5)?,
+                    })
                 })
-            })
-            .map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+                .map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 
     fn revoke_grant(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        let n = conn
-            .execute("DELETE FROM grants WHERE id = ?1", [id])
+        let n = self
+            .writer()
+            .prepare_cached("DELETE FROM grants WHERE id = ?1")
+            .map_err(db)?
+            .execute([id])
             .map_err(db)?;
         if n == 0 {
             return Err(CoreError::NotFound(format!("grant {id}")));
@@ -924,6 +1352,16 @@ impl GrantStore for SqliteStore {
 // ---------------------------------------------------------------------------
 // Journal
 
+fn journal_exists(conn: &Connection, session_id: &str, turn_id: &str, path: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(SQL_JOURNAL_EXISTS)
+        .map_err(db)?
+        .query_row(params![session_id, turn_id, path], |_| Ok(()))
+        .optional()
+        .map_err(db)?
+        .is_some())
+}
+
 impl Journal for SqliteStore {
     fn record_change(
         &self,
@@ -933,60 +1371,56 @@ impl Journal for SqliteStore {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
     ) -> Result<()> {
-        // Blobs first: a journal row never points at a missing blob.
+        // Blobs first and outside the writer lock: a journal row never points at a
+        // missing blob, and file I/O never blocks other writers.
         let after_hash = after.map(|bytes| self.put_blob(bytes)).transpose()?;
-        let mut conn = self.conn.lock();
-        let tx = begin(&mut conn)?;
-        let exists = tx
-            .query_row(
-                "SELECT 1 FROM file_journal WHERE session_id = ?1 AND turn_id = ?2 AND path = ?3",
-                params![session_id, turn_id, path],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(db)?
-            .is_some();
-        if exists {
-            tx.execute(
-                "UPDATE file_journal SET after_hash = ?1
-                 WHERE session_id = ?2 AND turn_id = ?3 AND path = ?4",
-                params![after_hash, session_id, turn_id, path],
-            )
-            .map_err(db)?;
-        } else {
-            // Writing a blob under the connection lock is fine: it is the first change
-            // of this path in the turn and the store serializes everything anyway.
-            let before_hash = before.map(|bytes| self.put_blob(bytes)).transpose()?;
-            tx.execute(
-                &format!(
-                    "INSERT INTO file_journal({JOURNAL_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
-                ),
-                params![session_id, turn_id, path, before_hash, after_hash, now_ms()],
-            )
-            .map_err(db)?;
-        }
-        tx.commit().map_err(db)?;
-        Ok(())
+        // The before blob is only needed for the first change of the path in the turn.
+        let known = self.read(|conn| journal_exists(conn, session_id, turn_id, path))?;
+        let before_hash = match before {
+            Some(bytes) if !known => Some(self.put_blob(bytes)?),
+            Some(bytes) => Some(sha256_hex(bytes)),
+            None => None,
+        };
+        self.write(|tx| {
+            let updated = tx
+                .prepare_cached(SQL_JOURNAL_UPDATE)
+                .map_err(db)?
+                .execute(params![after_hash, session_id, turn_id, path])
+                .map_err(db)?;
+            if updated == 0 {
+                if known && let (Some(bytes), Some(hash)) = (before, &before_hash) {
+                    // The row was seen but is gone (not done by this crate today): its
+                    // before blob was skipped above, so write it now, under the lock.
+                    self.write_blob(hash, bytes)?;
+                }
+                tx.prepare_cached(SQL_JOURNAL_INSERT)
+                    .map_err(db)?
+                    .execute(params![
+                        session_id,
+                        turn_id,
+                        path,
+                        before_hash,
+                        after_hash,
+                        now_ms()
+                    ])
+                    .map_err(db)?;
+            }
+            Ok(())
+        })
     }
 
     fn journal(&self, session_id: &str, turn_id: Option<&str>) -> Result<Vec<JournalEntry>> {
-        let conn = self.conn.lock();
-        let (clause, args): (&str, Vec<&str>) = match turn_id {
-            Some(turn_id) => (
-                "session_id = ?1 AND turn_id = ?2",
-                vec![session_id, turn_id],
-            ),
-            None => ("session_id = ?1", vec![session_id]),
+        let (sql, args): (&str, Vec<&str>) = match turn_id {
+            Some(turn_id) => (SQL_JOURNAL_TURN, vec![session_id, turn_id]),
+            None => (SQL_JOURNAL_SESSION, vec![session_id]),
         };
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT {JOURNAL_COLUMNS} FROM file_journal WHERE {clause} ORDER BY seq"
-            ))
-            .map_err(db)?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(args), journal_row)
-            .map_err(db)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(sql).map_err(db)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(args), journal_row)
+                .map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 
     fn blob(&self, hash: &str) -> Result<Vec<u8>> {
@@ -1016,15 +1450,13 @@ impl Journal for SqliteStore {
 
 impl SqliteStore {
     fn try_acquire(&self, path: &str, session_id: &str) -> Result<Option<SessionId>> {
-        let mut conn = self.conn.lock();
+        let mut conn = self.writer.lock();
         let tx = begin(&mut conn)?;
         let now = now_ms();
         let holder: Option<(String, Millis)> = tx
-            .query_row(
-                "SELECT session_id, renewed_at FROM leases WHERE path = ?1",
-                [path],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare_cached("SELECT session_id, renewed_at FROM leases WHERE path = ?1")
+            .map_err(db)?
+            .query_row([path], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()
             .map_err(db)?;
         if let Some((holder, renewed_at)) = holder
@@ -1032,11 +1464,9 @@ impl SqliteStore {
             && now - renewed_at < LEASE_TTL_MS
         {
             let state: Option<SessionState> = tx
-                .query_row(
-                    "SELECT state FROM sessions WHERE id = ?1",
-                    [&holder],
-                    |row| text_col(row, 0),
-                )
+                .prepare_cached("SELECT state FROM sessions WHERE id = ?1")
+                .map_err(db)?
+                .query_row([&holder], |row| text_col(row, 0))
                 .optional()
                 .map_err(db)?;
             let live = matches!(state, Some(state) if state != SessionState::Archived);
@@ -1044,7 +1474,7 @@ impl SqliteStore {
                 return Ok(Some(holder));
             }
         }
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO leases(path, session_id, acquired_at, renewed_at)
              VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(path) DO UPDATE SET
@@ -1052,8 +1482,9 @@ impl SqliteStore {
                      THEN leases.acquired_at ELSE excluded.acquired_at END,
                  session_id = excluded.session_id,
                  renewed_at = excluded.renewed_at",
-            params![path, session_id, now],
         )
+        .map_err(db)?
+        .execute(params![path, session_id, now])
         .map_err(db)?;
         tx.commit().map_err(db)?;
         Ok(None)
@@ -1072,8 +1503,10 @@ impl Leases for SqliteStore {
     }
 
     fn release_leases(&self, session_id: &str) -> Result<()> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM leases WHERE session_id = ?1", [session_id])
+        self.writer()
+            .prepare_cached("DELETE FROM leases WHERE session_id = ?1")
+            .map_err(db)?
+            .execute([session_id])
             .map_err(db)?;
         Ok(())
     }
@@ -1083,7 +1516,7 @@ impl Leases for SqliteStore {
 impl SqliteStore {
     /// Backdates every lease, for the stale-holder test.
     fn age_leases(&self, by: Millis) {
-        self.conn
+        self.writer
             .lock()
             .execute("UPDATE leases SET renewed_at = renewed_at - ?1", [by])
             .unwrap();
