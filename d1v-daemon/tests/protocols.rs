@@ -214,7 +214,10 @@ async fn fixture(path: &str, model_id: &str, replies: Vec<String>) -> Fixture {
 async fn run_shell_turn(fx: &mut Fixture) {
     let session = fx
         .client
-        .call("sessions.create", json!({"cwd": fx.project, "title": "Protocol test"}))
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "title": "Protocol test"}),
+        )
         .await
         .unwrap();
     let id = session["id"].as_str().unwrap().to_string();
