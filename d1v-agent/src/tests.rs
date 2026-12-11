@@ -999,3 +999,223 @@ async fn subagent_numbering_continues_per_session() {
     assert_eq!(agent.next_subagent_index(&harness.session.id), 5);
     assert_eq!(agent.next_subagent_index(&harness.session.id), 6);
 }
+
+#[tokio::test]
+async fn content_filter_calls_are_not_executed() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::new(vec![with_finish(
+        calls(&[("c1", "read", "{\"path\":\"a\"}")]),
+        FinishReason::ContentFilter,
+    )]));
+    harness.send("go");
+    let agent = agent(
+        &harness,
+        registry(vec![probe("read", true, &log)]),
+        AgentConfig::default(),
+    );
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Failed);
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "unconfirmed calls never run"
+    );
+    let results = results(&harness.events());
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].1, ToolStatus::Error);
+    assert!(results[0].2.starts_with(crate::agent::INCOMPLETE_ARGUMENTS));
+}
+
+#[tokio::test]
+async fn bash_runs_as_shell_with_a_repair_note() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "bash", "{\"command\":\"ls\"}")]),
+        text("done"),
+    ]));
+    harness.send("go");
+    let agent = agent(
+        &harness,
+        registry(vec![probe("shell", false, &log)]),
+        AgentConfig::default(),
+    );
+    assert_eq!(
+        agent
+            .run_turn(&harness.session.id, CancellationToken::new())
+            .await,
+        TurnOutcome::Completed
+    );
+    assert_eq!(*log.lock().unwrap(), ["start:shell", "end:shell"]);
+    let results = results(&harness.events());
+    assert_eq!(results[0].1, ToolStatus::Ok);
+    assert!(
+        results[0].2.starts_with(
+            "<tool-repair>There is no \"bash\" tool, so this ran as \"shell\". Call \"shell\" next time.</tool-repair>\nshell "
+        ),
+        "{}",
+        results[0].2
+    );
+    // The model's own call stays in its history under the name it used.
+    let replayed = harness.llm.requests()[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::Assistant { tool_calls, .. } if !tool_calls.is_empty() => {
+                Some(tool_calls[0].name.clone())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(replayed, "bash");
+}
+
+#[tokio::test]
+async fn bash_without_a_shell_tool_is_unknown() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "bash", "{}")]),
+        text("done"),
+    ]));
+    harness.send("go");
+    let agent = agent(
+        &harness,
+        registry(vec![probe("read", true, &log)]),
+        AgentConfig::default(),
+    );
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert!(
+        results(&harness.events())[0]
+            .2
+            .starts_with("unknown tool \"bash\"")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeouts_are_retried_at_most_three_times() {
+    let timeout = || {
+        Reply::Err(LlmError::Transport(
+            "no data from the provider for 300 s".into(),
+        ))
+    };
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        timeout(),
+        timeout(),
+        timeout(),
+        timeout(),
+        text("never reached"),
+    ]));
+    harness.send("go");
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Failed);
+    assert_eq!(harness.llm.requests().len(), 4, "one try and three retries");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreachable_provider_has_its_own_retry_budget() {
+    let dns = || {
+        Reply::Err(LlmError::Transport(
+            "error sending request: dns error: failed to lookup address information".into(),
+        ))
+    };
+    // More failures than the 10 general retries, then an answer.
+    let mut script: Vec<Reply> = (0..12).map(|_| dns()).collect();
+    script.push(text("back online"));
+    let harness = Harness::new(ScriptedLlm::new(script));
+    harness.send("go");
+    let first = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    let begin = tokio::time::Instant::now();
+    let outcome = first
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(harness.llm.requests().len(), 13);
+    // 2, 4, 8, 16 s, then 30 s (±20%) gaps: well past the 10 s cap of general retries.
+    assert!(begin.elapsed() >= Duration::from_secs(200));
+
+    // The window closes after an hour of failures.
+    let script: Vec<Reply> = (0..200).map(|_| dns()).collect();
+    let harness = Harness::new(ScriptedLlm::new(script));
+    harness.send("go");
+    let closing = agent(
+        &harness,
+        ToolRegistry::new(),
+        AgentConfig {
+            unreachable_window: Duration::from_secs(120),
+            ..AgentConfig::default()
+        },
+    );
+    let outcome = closing
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Failed);
+    assert!(harness.llm.requests().len() < 20);
+}
+
+#[tokio::test]
+async fn payload_too_large_compacts_and_retries_the_step() {
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        Reply::Err(LlmError::Http {
+            status: 413,
+            body: "Request Entity Too Large".into(),
+        }),
+        text("## Objective\n- x"),
+        text("answered"),
+    ]));
+    seed_history(&harness, 6, 2_000);
+    harness.send("new question");
+    let config = AgentConfig {
+        keep_tokens: 600,
+        ..AgentConfig::default()
+    };
+    let agent = agent(&harness, ToolRegistry::new(), config);
+    let outcome = agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert_eq!(outcome, TurnOutcome::Completed);
+    assert_eq!(harness.llm.requests().len(), 3);
+    assert!(
+        harness
+            .events()
+            .iter()
+            .any(|event| kind(event) == "compacted")
+    );
+}
+
+#[tokio::test]
+async fn output_cap_uses_the_measured_size_of_the_last_reply() {
+    let log: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut first = calls(&[("c1", "read", "{\"path\":\"a\"}")]);
+    if let Reply::Ok { response, .. } = &mut first {
+        response.usage = d1v_proto::Usage {
+            input_tokens: 59_000,
+            output_tokens: 1_000,
+            cached_tokens: 0,
+        };
+    }
+    let harness = Harness::with_window(
+        ScriptedLlm::new(vec![first, text("done")]),
+        100_000,
+        64_000,
+        Vec::new(),
+    );
+    harness.send("go");
+    let agent = agent(
+        &harness,
+        registry(vec![probe("read", true, &log)]),
+        AgentConfig::default(),
+    );
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let requests = harness.llm.requests();
+    assert_eq!(requests.len(), 2);
+    // floor(100k × 0.99) − 60k measured − the small estimate of the tool result.
+    let cap = requests[1].max_output_tokens;
+    assert!((38_900..39_000).contains(&cap), "{cap}");
+}

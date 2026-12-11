@@ -89,7 +89,15 @@ pub fn ceiling(context_window: u32, max_output_tokens: u32) -> Option<u64> {
 }
 
 /// OC `outputLimit`: the configured cap (or 32k), fitted to the room left in the window.
-pub fn output_limit(max_output_tokens: u32, context_window: u32, estimated_input: u64) -> u32 {
+/// `measured_input` is the provider-reported size of the last request and reply,
+/// `estimated_input` the estimate of everything else; only the estimate gets OC's 15%
+/// error margin.
+pub fn output_limit(
+    max_output_tokens: u32,
+    context_window: u32,
+    measured_input: u64,
+    estimated_input: u64,
+) -> u32 {
     let requested = if max_output_tokens > 0 {
         max_output_tokens
     } else {
@@ -100,6 +108,7 @@ pub fn output_limit(max_output_tokens: u32, context_window: u32, estimated_input
         return requested;
     }
     let room = (context_window as f64 * (1.0 - WINDOW_HEADROOM)).floor()
+        - measured_input as f64
         - (estimated_input as f64 * (1.0 + ESTIMATE_ERROR)).ceil();
     let room = room.max(OUTPUT_TOKEN_MIN as f64) as u32;
     requested.min(room)
@@ -282,9 +291,14 @@ mod tests {
 
     #[test]
     fn output_limit_fits_window() {
-        assert_eq!(output_limit(0, 0, 0), 32_000);
-        assert_eq!(output_limit(8_000, 100_000, 10_000), 8_000);
-        assert_eq!(output_limit(8_000, 10_000, 9_000), OUTPUT_TOKEN_MIN);
+        assert_eq!(output_limit(0, 0, 0, 0), 32_000);
+        assert_eq!(output_limit(300_000, 0, 0, 0), OUTPUT_TOKEN_MAX);
+        assert_eq!(output_limit(8_000, 100_000, 0, 10_000), 8_000);
+        assert_eq!(output_limit(8_000, 10_000, 0, 9_000), OUTPUT_TOKEN_MIN);
+        // floor(100k × 0.99) − 80k measured − ceil(10k × 1.15) = 7,500: the measured
+        // part is taken as is, only the estimate gets the 15% margin.
+        assert_eq!(output_limit(32_000, 100_000, 80_000, 10_000), 7_500);
+        assert_eq!(output_limit(32_000, 100_000, 0, 90_000), OUTPUT_TOKEN_MIN);
     }
 
     #[test]

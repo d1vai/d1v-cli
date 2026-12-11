@@ -27,6 +27,7 @@ use crate::{
     history::{self, History, NOT_DISPATCHED, OUTCOME_UNKNOWN, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
     subagent::SubagentTool,
+    transport,
     wrap_up::{self, WRAP_UP_TOOL, WrapUpTool},
 };
 
@@ -55,6 +56,9 @@ pub const LENGTH_PROMPT: &str = "Your last response hit the output token limit (
 
 pub const MALFORMED_ARGUMENTS: &str = "The tool input could not be parsed as JSON, so the call was not executed. Reissue the call with valid JSON arguments.";
 pub const TRUNCATED_ARGUMENTS: &str = "The tool call was not executed because the output token limit (stop reason: length) was reached before you could complete the arguments. Break large payloads into smaller tool calls and reissue the call with complete arguments.";
+/// OC `INPUT_FAILURES.incomplete`: calls of a reply the provider cut off for another
+/// reason than the output limit (its content filter).
+pub const INCOMPLETE_ARGUMENTS: &str = "Tool call arguments were not completed and were not executed. Reissue the call with complete arguments.";
 pub const TOOLS_DISABLED: &str = "Tools are disabled after the maximum agent steps";
 pub const INTERRUPTED_BY_USER: &str = "Tool execution was interrupted by the user before it reported back. Its outcome is unknown: verify external state before retrying anything that may have side effects.";
 
@@ -67,13 +71,16 @@ pub const EXCLUSIVE_TOOLS: [&str; 4] = ["shell", "edit", "write", "apply_patch"]
 const REPEAT_EXCLUDED: [&str; 4] = ["todo", "todo_write", WRAP_UP_TOOL, "question"];
 /// Tool whose call ends the turn while the user answers.
 pub const QUESTION_TOOL: &str = "question";
+/// OC `MAX_TIMEOUT_RETRIES`: a request that timed out is retried at most this often.
+pub const MAX_TIMEOUT_RETRIES: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     /// Steps per turn; at the last one tools are disabled and the model is asked for a
     /// summary. `0` means no limit (OC and DSH have none by default).
     pub max_steps: u32,
-    /// Subagents running at the same time, across all sessions.
+    /// Subagents running at the same time, across all sessions (DSH
+    /// `maxActiveSubagents`: 8).
     pub subagent_concurrency: usize,
     /// Read-only tool calls of one step running at the same time (DSH default 10).
     pub tool_concurrency: usize,
@@ -83,6 +90,11 @@ pub struct AgentConfig {
     pub retry_max_delay: Duration,
     /// A provider `retry-after` is honoured up to this long.
     pub retry_after_max: Duration,
+    /// OC `UNREACHABLE_WINDOW`: how long "no network path" failures (DNS, no route) are
+    /// retried, on their own budget that does not use up `max_retries`.
+    pub unreachable_window: Duration,
+    /// OC `UNREACHABLE_GAP_MAX`: the longest pause between those retries.
+    pub unreachable_max_delay: Duration,
     /// Tokens of recent conversation kept verbatim by compaction.
     pub keep_tokens: u64,
     pub instructions_max_bytes: usize,
@@ -98,12 +110,14 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_steps: 0,
-            subagent_concurrency: 4,
+            subagent_concurrency: 8,
             tool_concurrency: 10,
             max_retries: 10,
             retry_initial_delay: Duration::from_secs(2),
             retry_max_delay: Duration::from_secs(10),
             retry_after_max: Duration::from_secs(15 * 60),
+            unreachable_window: Duration::from_secs(60 * 60),
+            unreachable_max_delay: Duration::from_secs(30),
             keep_tokens: compaction::KEEP_TOKENS,
             instructions_max_bytes: prompt::INSTRUCTIONS_MAX_BYTES,
             repeat_thresholds: vec![3, 5, 8],
@@ -187,6 +201,8 @@ const IMAGE_UNSEEN_NOTE: &str = "\n[The current model cannot view pictures, so t
 struct Planned {
     call_id: String,
     name: String,
+    /// The tool that ran instead of `name` (OC input repair: `bash` runs as `shell`).
+    alias_of: Option<&'static str>,
     arguments: Value,
     action: Action,
     exclusive: bool,
@@ -588,7 +604,11 @@ impl Agent {
                     .await
                 {
                     Ok(true) => match self.history(&run, &mut log) {
-                        Ok(rebuilt) => history = rebuilt,
+                        Ok(rebuilt) => {
+                            history = rebuilt;
+                            // The last measured size predates the compaction.
+                            measured = None;
+                        }
                         Err(error) => {
                             self.fail(
                                 &run,
@@ -621,8 +641,29 @@ impl Agent {
                         text: format!("{SYSTEM_PREFIX}\n{MAX_STEPS_PROMPT}"),
                     });
                 }
-                let estimate = compaction::estimate_messages(&messages)
-                    + compaction::estimate_tools(&request_tools);
+                // OC `outputLimit`: the provider-measured size of the last request
+                // and reply, plus an estimate of what was added since.
+                let (measured_input, estimated_input) = match measured {
+                    Some((tokens, through)) => (
+                        tokens,
+                        history
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.first_seq > through)
+                            .map(|entry| compaction::estimate_message(&entry.message))
+                            .sum::<u64>()
+                            + if last_step {
+                                compaction::estimate_text(MAX_STEPS_PROMPT)
+                            } else {
+                                0
+                            },
+                    ),
+                    None => (
+                        0,
+                        compaction::estimate_messages(&messages)
+                            + compaction::estimate_tools(&request_tools),
+                    ),
+                };
                 let request = ChatRequest {
                     model: model.model.clone(),
                     messages,
@@ -630,7 +671,8 @@ impl Agent {
                     max_output_tokens: compaction::output_limit(
                         model.max_output_tokens,
                         model.context_window,
-                        estimate,
+                        measured_input,
+                        estimated_input,
                     ),
                     // Read with the session at this step, so a change applies at once.
                     effort: session.effort,
@@ -642,8 +684,10 @@ impl Agent {
                         result.outcome = TurnOutcome::Interrupted;
                         return result;
                     }
-                    Err(StepError::Llm(LlmError::ContextOverflow(message)))
-                        if !overflow_recovered =>
+                    // OC: a context overflow or an oversized request body is compacted
+                    // away once per step, and retried only if the history shrank (DSH).
+                    Err(StepError::Llm(error))
+                        if !overflow_recovered && transport::needs_compaction(&error) =>
                     {
                         overflow_recovered = true;
                         let before = compaction::estimate_messages(&history.messages());
@@ -659,6 +703,7 @@ impl Agent {
                                     && compaction::estimate_messages(&rebuilt.messages()) < before
                                 {
                                     history = rebuilt;
+                                    measured = None;
                                     continue;
                                 }
                             }
@@ -668,11 +713,7 @@ impl Agent {
                             }
                             Ok(false) | Err(StepError::Llm(_)) => {}
                         }
-                        self.fail(
-                            &run,
-                            &mut result,
-                            LlmError::ContextOverflow(message).to_string(),
-                        );
+                        self.fail(&run, &mut result, error.to_string());
                         return result;
                     }
                     Err(StepError::Llm(error)) => {
@@ -715,6 +756,8 @@ impl Agent {
             }
 
             let truncated = response.finish == FinishReason::Length;
+            // OC: calls of a reply stopped by the content filter are not confirmed either.
+            let filtered = response.finish == FinishReason::ContentFilter;
             let mut planned = Vec::with_capacity(response.tool_calls.len());
             let mut only_wrap_up = !response.tool_calls.is_empty();
             for call in &response.tool_calls {
@@ -738,6 +781,7 @@ impl Agent {
                 if call.name != WRAP_UP_TOOL {
                     only_wrap_up = false;
                 }
+                let alias_of = tool_alias(&call.name, &run, &all_tools);
                 let action = if recorded.is_none() {
                     // Log before effect: a call that could not be recorded does not run.
                     Action::Done(ToolOutput::error(
@@ -746,6 +790,11 @@ impl Agent {
                 } else if truncated {
                     Action::Done(ToolOutput::error(with_excerpt(
                         TRUNCATED_ARGUMENTS,
+                        &call.arguments,
+                    )))
+                } else if filtered {
+                    Action::Done(ToolOutput::error(with_excerpt(
+                        INCOMPLETE_ARGUMENTS,
                         &call.arguments,
                     )))
                 } else if last_step {
@@ -768,16 +817,22 @@ impl Agent {
                                 }
                             }
                         }
-                        Ok(_) => self.resolve_tool(&run, &call.name, &all_tools),
+                        Ok(_) => {
+                            self.resolve_tool(&run, alias_of.unwrap_or(&call.name), &all_tools)
+                        }
                     }
                 };
                 let exclusive = match &action {
                     Action::Done(_) => false,
-                    _ => is_exclusive(&call.name, &all_tools),
+                    _ => is_exclusive(alias_of.unwrap_or(&call.name), &all_tools),
                 };
                 planned.push(Planned {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
+                    alias_of: match &action {
+                        Action::Done(_) => None,
+                        _ => alias_of,
+                    },
                     arguments: logged,
                     action,
                     exclusive,
@@ -1075,6 +1130,17 @@ impl Agent {
     }
 
     async fn call_tool(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
+        let mut output = self.run_action(ctx, call).await;
+        if let Some(target) = call.alias_of {
+            output.output = format!(
+                "<tool-repair>There is no \"{}\" tool, so this ran as \"{target}\". Call \"{target}\" next time.</tool-repair>\n{}",
+                call.name, output.output
+            );
+        }
+        output
+    }
+
+    async fn run_action(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
         match &call.action {
             Action::Done(output) => output.clone(),
             Action::Local(tool) => tool.call(ctx, call.arguments.clone()).await,
@@ -1129,6 +1195,9 @@ impl Agent {
         forward: bool,
     ) -> Result<ChatResponse, StepError> {
         let mut attempt: u32 = 0;
+        let mut timeouts: u32 = 0;
+        // "No network path" failures: when they started, and how many were retried.
+        let mut unreachable: Option<(tokio::time::Instant, u32)> = None;
         let mut empty_retried = false;
         loop {
             if run.cancel.is_cancelled() {
@@ -1179,7 +1248,35 @@ impl Agent {
                 }
                 Ok(response) => return Ok(response),
                 Err(LlmError::Cancelled) => return Err(StepError::Cancelled),
+                // OC: no route to the provider has its own budget, an hour of retries
+                // spaced up to 30 s apart, and leaves the general retries alone.
+                Err(error) if transport::is_unreachable(&error) => {
+                    let (since, retried) =
+                        unreachable.get_or_insert_with(|| (tokio::time::Instant::now(), 0));
+                    if since.elapsed() >= self.config.unreachable_window {
+                        return Err(StepError::Llm(error));
+                    }
+                    *retried += 1;
+                    let delay = backoff(
+                        self.config.retry_initial_delay,
+                        self.config.unreachable_max_delay,
+                        *retried,
+                    );
+                    tracing::info!(%error, retried = *retried, delay_ms = delay.as_millis() as u64, "the provider is unreachable; retrying");
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = run.cancel.cancelled() => return Err(StepError::Cancelled),
+                    }
+                }
                 Err(error) if error.is_retryable() && attempt < self.config.max_retries => {
+                    if transport::is_timeout(&error) {
+                        timeouts += 1;
+                        // OC: a provider that keeps timing out is not held for the whole
+                        // retry budget.
+                        if timeouts > MAX_TIMEOUT_RETRIES {
+                            return Err(StepError::Llm(error));
+                        }
+                    }
                     attempt += 1;
                     let delay = self.retry_delay(attempt, &error);
                     tracing::info!(%error, attempt, delay_ms = delay.as_millis() as u64, "retrying the model request");
@@ -1196,11 +1293,11 @@ impl Agent {
     /// OC: exponential from 2 s capped at 10 s, ×0.8–1.2 jitter, at least the provider's
     /// `retry-after` (capped at 15 minutes).
     fn retry_delay(&self, attempt: u32, error: &LlmError) -> Duration {
-        let base = self.config.retry_initial_delay.as_millis() as f64
-            * 2f64.powi(attempt.saturating_sub(1).min(20) as i32);
-        let base = base.min(self.config.retry_max_delay.as_millis() as f64);
-        let jitter = 0.8 + 0.4 * pseudo_random();
-        let scheduled = Duration::from_millis((base * jitter) as u64);
+        let scheduled = backoff(
+            self.config.retry_initial_delay,
+            self.config.retry_max_delay,
+            attempt,
+        );
         let requested = match error {
             LlmError::RateLimited {
                 retry_after_ms: Some(ms),
@@ -1404,6 +1501,24 @@ fn cap_output(mut output: ToolOutput, max_bytes: usize) -> ToolOutput {
     output
 }
 
+/// Exponential from `initial`, doubling per attempt (1-based), capped at `max`, with
+/// OC's ×0.8–1.2 jitter.
+fn backoff(initial: Duration, max: Duration, attempt: u32) -> Duration {
+    let base = initial.as_millis() as f64 * 2f64.powi(attempt.saturating_sub(1).min(20) as i32);
+    let base = base.min(max.as_millis() as f64);
+    let jitter = 0.8 + 0.4 * pseudo_random();
+    Duration::from_millis((base * jitter) as u64)
+}
+
+/// OC input repair: a call to `bash` / `Bash` runs as `shell` when this agent has a
+/// `shell` tool and no tool of the called name.
+fn tool_alias(name: &str, run: &Run, available: &[ToolDescriptor]) -> Option<&'static str> {
+    let aliased = matches!(name, "bash" | "Bash")
+        && !available.iter().any(|tool| tool.name == name)
+        && run.tools.get("shell").is_some();
+    aliased.then_some("shell")
+}
+
 /// Cheap jitter source; no cryptographic use.
 fn pseudo_random() -> f64 {
     let nanos = std::time::SystemTime::now()
@@ -1507,6 +1622,47 @@ mod unit_tests {
         );
         assert!(parse_arguments("{bad").is_err());
         assert!(parse_arguments("[1]").is_err());
+    }
+
+    #[test]
+    fn defaults_follow_the_spec() {
+        let config = AgentConfig::default();
+        // DSH `maxActiveSubagents`.
+        assert_eq!(config.subagent_concurrency, 8);
+        // OC schedule.
+        assert_eq!(config.max_retries, 10);
+        assert_eq!(config.retry_initial_delay, Duration::from_secs(2));
+        assert_eq!(config.retry_max_delay, Duration::from_secs(10));
+        assert_eq!(config.retry_after_max, Duration::from_secs(15 * 60));
+        assert_eq!(config.unreachable_window, Duration::from_secs(3_600));
+        assert_eq!(config.unreachable_max_delay, Duration::from_secs(30));
+        // OC retries 409 and 5xx, not other 4xx.
+        assert!(
+            LlmError::Http {
+                status: 409,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+        assert!(
+            !LlmError::Http {
+                status: 404,
+                body: String::new()
+            }
+            .is_retryable()
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let second = Duration::from_secs(1);
+        for (attempt, expected) in [(1, 2), (2, 4), (3, 8), (4, 10), (9, 10)] {
+            let delay = backoff(2 * second, 10 * second, attempt);
+            let expected = Duration::from_secs(expected);
+            assert!(delay >= expected.mul_f64(0.8) && delay <= expected.mul_f64(1.2));
+        }
+        let delay = backoff(2 * second, 30 * second, 9);
+        assert!(delay >= Duration::from_secs(24) && delay <= Duration::from_secs(36));
     }
 
     #[test]

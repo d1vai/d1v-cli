@@ -66,8 +66,9 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
     lines.push("- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.".into());
     if has("shell") {
         lines.push("- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.".into());
+        lines.push("- Do not chain shell commands with separators like `echo \"====\";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.".into());
         lines.push(
-            "- Check the exit code on every shell result; investigate failures before moving on."
+            "- Check the [exit code: N] marker on every shell result; investigate failures before moving on."
                 .into(),
         );
     }
@@ -75,20 +76,20 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
         lines.push("- Use the read tool, not shell commands like cat, sed, head, or tail, to inspect text files. Use offset and limit to read a line range or continue a large file.".into());
     }
     if has("write") {
-        lines.push("- Use the write tool to create files or completely replace their content. Read an existing file before overwriting it.".into());
+        lines.push("- Use the write tool to create files or completely replace their content. Read an existing file before overwriting it, and prefer the edit tool for targeted changes.".into());
     }
     if has("edit") {
-        lines.push("- Use the edit tool for targeted changes to existing text files. Read a file before editing it unless you just created or edited it.".into());
+        lines.push("- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence. Read a file before editing it unless you just created or edited it.".into());
     }
     if has("apply_patch") {
-        lines.push("- Prefer apply_patch over separate edit calls for changes across files or separated regions. Give every hunk enough context lines to match one place in the current file.".into());
+        lines.push("- Prefer apply_patch over separate edit calls for changes across files or separated regions. Give every hunk enough surrounding context lines to match one place in the current file. The whole patch is checked first (syntax, hunk matching, missing files) and a rejected patch changes nothing; once applying starts, operations run in order, stop at the first failure, and are not rolled back, so re-read affected files before retrying when needed.".into());
     }
     if has("glob") {
         lines
             .push("- Use the glob tool, not shell find, to discover files by path pattern.".into());
     }
     if has("grep") {
-        lines.push("- Use the grep tool, not shell grep or rg, to search file contents.".into());
+        lines.push("- Use the grep tool, not shell grep or rg, to search file contents. Use read on a matched file when you need surrounding context.".into());
     }
     if has("todo") {
         lines.push("- Use the todo tool to plan and show progress on work with three or more steps; skip it for simple tasks.".into());
@@ -146,7 +147,7 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
                 SubagentKind::Plan => "- Investigate and produce a concrete, step-by-step plan: the files to change, the approach, and the risks. You cannot change files or run commands that change anything.".into(),
                 SubagentKind::General => "- Complete the task end to end, then verify it.".into(),
             });
-            lines.push("- Your final answer is returned to the agent that started you. Include the result and relevant evidence in it; the parent does not receive your transcript, tool output, or reasoning.".into());
+            lines.push("- Your final answer is delivered automatically to the agent that started you. Include the result and relevant evidence in that answer; the parent does not receive your full transcript, tool output, or reasoning.".into());
         }
     }
 
@@ -184,9 +185,10 @@ pub fn git_root(cwd: &Path) -> Option<PathBuf> {
 /// The second system block: date, `<env>`, instruction files.
 pub fn context_prompt(env: &Environment, max_bytes: usize) -> String {
     let mut text = format!(
-        "Today's date: {}\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: {}\n  Is directory a git repo: {}\n  Platform: {}\n</env>",
+        "Today's date: {}\n\nHere is some useful information about the environment you are running in:\n<env>\n  Working directory: {}\n  Workspace root folder: {}\n  Is directory a git repo: {}\n  Platform: {}\n</env>",
         env.date,
         env.cwd.display(),
+        env.git_root.as_deref().unwrap_or(&env.cwd).display(),
         if env.git_root.is_some() { "yes" } else { "no" },
         env.platform,
     );
@@ -299,8 +301,26 @@ mod tests {
         let prompt = base_prompt(PromptRole::Main, &[tool("shell"), tool("subagent")], 4);
         assert!(prompt.contains("run_in_background"));
         assert!(prompt.contains("At most 4 run at a time"));
+        assert!(prompt.contains("[exit code: N] marker"));
+        assert!(prompt.contains("Do not chain shell commands"));
+        let prompt = base_prompt(
+            PromptRole::Main,
+            &[
+                tool("write"),
+                tool("edit"),
+                tool("apply_patch"),
+                tool("grep"),
+            ],
+            8,
+        );
+        assert!(prompt.contains("prefer the edit tool for targeted changes"));
+        assert!(prompt.contains("set `replaceAll` to true"));
+        assert!(prompt.contains("a rejected patch changes nothing"));
+        assert!(prompt.contains("are not rolled back"));
+        assert!(prompt.contains("Use read on a matched file"));
         let sub = base_prompt(PromptRole::Subagent(SubagentKind::Explore), &[], 4);
         assert!(sub.contains("explore subagent"));
+        assert!(sub.contains("Your final answer is delivered automatically"));
         assert!(!sub.contains("wrap_up"));
     }
 
@@ -326,6 +346,7 @@ mod tests {
         assert_eq!(contents, ["b claude", "b d1v", "root rules"]);
         let prompt = context_prompt(&env, 1000);
         assert!(prompt.contains("Is directory a git repo: yes"));
+        assert!(prompt.contains(&format!("Workspace root folder: {}", root.display())));
         assert!(prompt.contains("Today's date: 2026-12-11"));
         // Budget: broader files are dropped first.
         let files = instruction_files(&cwd, env.git_root.as_deref(), 12);

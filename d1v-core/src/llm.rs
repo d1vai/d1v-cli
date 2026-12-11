@@ -117,7 +117,8 @@ impl LlmError {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::RateLimited { .. } | Self::Transport(_) => true,
-            Self::Http { status, .. } => *status >= 500,
+            // OC also retries 409 (a conflicting request in flight).
+            Self::Http { status, .. } => *status >= 500 || *status == 409,
             _ => false,
         }
     }

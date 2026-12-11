@@ -322,6 +322,54 @@ pub fn is_context_overflow(text: &str) -> bool {
     !NOT_OVERFLOW.is_match(text) && (OVERFLOW.is_match(text) || OVERFLOW_CODES.is_match(text))
 }
 
+/// OC: a context overflow and an oversized request body (413, or a payload-size message
+/// on anything but a 429) both go to compaction rather than to the retry policy.
+pub(crate) fn needs_compaction(error: &LlmError) -> bool {
+    match error {
+        LlmError::ContextOverflow(_) => true,
+        LlmError::Http { status: 413, .. } => true,
+        LlmError::Http { status, body } => *status != 429 && PAYLOAD_TOO_LARGE.is_match(body),
+        _ => false,
+    }
+}
+
+/// Wording of OC's `UNREACHABLE_CODES` (`ENOTFOUND`, `EAI_AGAIN`, `ENETUNREACH`,
+/// `EHOSTUNREACH`, `ENETDOWN`) as the system and the HTTP client report them. A refused
+/// connection is not among them.
+static UNREACHABLE: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(
+        [
+            r"dns error",
+            r"failed to lookup address",
+            r"nodename nor servname provided",
+            r"name or service not known",
+            r"temporary failure in name resolution",
+            r"network is unreachable",
+            r"no route to host",
+            r"host is unreachable",
+            r"network is down",
+            r"\b(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b",
+        ]
+        .map(|pattern| format!("(?i){pattern}")),
+    )
+    .expect("unreachable patterns compile")
+});
+
+/// True when no network path to the provider exists (OC's separate one-hour budget).
+pub(crate) fn is_unreachable(error: &LlmError) -> bool {
+    matches!(error, LlmError::Transport(message) if UNREACHABLE.is_match(message))
+}
+
+/// True for a request that timed out: a 408, the client's own timeout, or a stream that
+/// went quiet for longer than the idle timeout (OC `MAX_TIMEOUT_RETRIES`).
+pub(crate) fn is_timeout(error: &LlmError) -> bool {
+    let LlmError::Transport(message) = error else {
+        return false;
+    };
+    let message = message.to_lowercase();
+    message.contains("timed out") || message.starts_with("no data from the provider for")
+}
+
 pub(crate) fn excerpt(text: &str) -> String {
     let text = text.trim();
     if text.len() <= ERROR_BODY_MAX {
@@ -513,6 +561,41 @@ mod tests {
         let mut framer = SseFramer::default();
         framer.feed(b" {\"error\":1}");
         assert_eq!(framer.plain_body().as_deref(), Some("{\"error\":1}"));
+    }
+
+    #[test]
+    fn failure_classes_for_retry_and_recovery() {
+        let transport = |text: &str| LlmError::Transport(text.into());
+        assert!(is_unreachable(&transport(
+            "error sending request: client error (Connect): dns error: failed to lookup address information: nodename nor servname provided, or not known"
+        )));
+        assert!(is_unreachable(&transport(
+            "connect error: Network is unreachable (os error 51)"
+        )));
+        assert!(!is_unreachable(&transport(
+            "connect error: Connection refused (os error 61)"
+        )));
+        assert!(!is_unreachable(&LlmError::Http {
+            status: 502,
+            body: "dns error".into()
+        }));
+        assert!(is_timeout(&transport("request timed out (408): ")));
+        assert!(is_timeout(&transport(
+            "no data from the provider for 300 s"
+        )));
+        assert!(!is_timeout(&transport("connection reset by peer")));
+        assert!(needs_compaction(&LlmError::ContextOverflow("x".into())));
+        assert!(needs_compaction(&classify_http(413, None, "nginx says no")));
+        assert!(needs_compaction(&classify_http(
+            400,
+            None,
+            r#"{"error":{"message":"request body too large"}}"#
+        )));
+        assert!(!needs_compaction(&classify_http(429, None, "slow down")));
+        assert!(!needs_compaction(&LlmError::Http {
+            status: 429,
+            body: "request too large".into()
+        }));
     }
 
     #[test]
