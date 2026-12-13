@@ -37,22 +37,30 @@ pub async fn serve(listener: UnixListener, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: C
             },
             _ = stop.cancelled() => return,
         };
-        if !same_user(&stream) {
-            tracing::warn!("refused a connection from another user");
-            continue;
+        match peer_uid(&stream) {
+            Some(uid) if uid == current_uid() => {}
+            Some(uid) => {
+                tracing::warn!(uid, "refused a connection from another user");
+                continue;
+            }
+            // Gone before it could be identified: a client checking that the socket listens.
+            None => {
+                tracing::debug!("a connection closed before it could be identified");
+                continue;
+            }
         }
         tokio::spawn(connection(stream, hub.clone(), rpc.clone(), stop.clone()));
     }
 }
 
 /// The socket is 0600 already; this also covers a root process connecting.
-fn same_user(stream: &UnixStream) -> bool {
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    stream.peer_cred().ok().map(|cred| cred.uid())
+}
+
+fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
-    let me = unsafe { libc::geteuid() };
-    stream
-        .peer_cred()
-        .map(|cred| cred.uid() == me)
-        .unwrap_or(false)
+    unsafe { libc::geteuid() }
 }
 
 async fn connection(stream: UnixStream, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {

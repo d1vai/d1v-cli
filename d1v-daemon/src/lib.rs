@@ -222,6 +222,22 @@ impl Daemon {
     }
 }
 
+/// A process keeps the signal mask of the thread that started it. The macOS app starts the
+/// daemon from a GCD thread, which blocks most signals, so SIGTERM and SIGINT would stay
+/// pending forever and nothing could stop the daemon short of SIGKILL. `run` executes on the
+/// main thread; unblocking them there is enough for the kernel to deliver them.
+fn accept_stop_signals() {
+    // SAFETY: plain libc calls on a local, initialized sigset.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 /// Holds an exclusive lock for the life of the process, so two daemons never share a root.
 fn single_instance(paths: &Paths) -> anyhow::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
@@ -243,6 +259,7 @@ fn single_instance(paths: &Paths) -> anyhow::Result<std::fs::File> {
 
 /// Runs until SIGINT or SIGTERM.
 pub async fn run(config: DaemonConfig) -> anyhow::Result<()> {
+    accept_stop_signals();
     let daemon = Daemon::start(config).await?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
