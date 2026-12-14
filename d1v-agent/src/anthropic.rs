@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    openai::{default_http, tool_parameters},
+    openai::tool_parameters,
     transport::{
         Delta, ReplayMemo, STREAM_IDLE_TIMEOUT, SseEvent, SseFramer, StreamDecoder, classify_http,
         excerpt, stream_request,
@@ -91,7 +91,9 @@ impl AnthropicClient {
         api_key: impl Into<String>,
         options: AnthropicOptions,
     ) -> Self {
-        Self::with_http(default_http(), base_url, api_key, options)
+        let base_url = base_url.into();
+        let http = crate::address::http_client_for(&base_url);
+        Self::with_http(http, base_url, api_key, options)
     }
 
     /// Same as [`AnthropicClient::new`] with a caller-built HTTP client.

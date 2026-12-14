@@ -19,7 +19,7 @@ use std::{
 use async_trait::async_trait;
 use d1v_agent::{
     AnthropicAuth, AnthropicClient, AnthropicOptions, OpenAiClient, OpenAiOptions, ResponsesClient,
-    ResponsesOptions,
+    ResponsesOptions, cannot_connect,
     catalog::{CatalogApi, list_models},
     supports_effort,
 };
@@ -559,8 +559,13 @@ impl Models {
             session.model.clone()
         };
         let kind = self.kind(Protocol::Auto, base_url, &model, false, KeyHeader::ApiKey);
+        // PAI is in the cloud: offline, say so at once instead of retrying for an hour.
+        let client: Arc<dyn LlmClient> = Arc::new(CloudEndpoint {
+            base_url: base_url.to_string(),
+            inner: self.client(base_url, key, kind),
+        });
         ResolvedModel {
-            client: self.client(base_url, key, kind),
+            client,
             model,
             context_window: default_context_window(),
             max_output_tokens: default_max_output(),
@@ -650,14 +655,16 @@ impl Models {
         }
     }
 
-    fn resolve_profile(&self, profile: &Profile, session: &SessionInfo) -> Result<ResolvedModel> {
+    async fn resolve_profile(
+        &self,
+        profile: &Profile,
+        session: &SessionInfo,
+    ) -> Result<ResolvedModel> {
         let key = profile.key();
         let model = if !session.model.is_empty() {
             session.model.clone()
         } else {
-            profile.models.first().cloned().ok_or_else(|| {
-                CoreError::Unavailable(format!("profile {} lists no model", profile.name))
-            })?
+            self.profile_default_model(profile).await?
         };
         let kind = self.kind(
             profile.protocol,
@@ -731,11 +738,19 @@ impl Models {
         api: CatalogApi,
         first: &str,
     ) -> Vec<ModelEntry> {
+        self.listed(base_url, key, api)
+            .await
+            .unwrap_or_else(|| builtin_models(first))
+    }
+
+    /// The models the endpoint itself lists, from the cache when fresh; `None` when it
+    /// did not answer with a non-empty list (nothing is cached then).
+    async fn listed(&self, base_url: &str, key: &str, api: CatalogApi) -> Option<Vec<ModelEntry>> {
         let cache_key = (base_url.to_string(), key_hash(key), api);
         if let Some((at, models)) = self.catalog.lock().unwrap().get(&cache_key)
             && at.elapsed() < self.catalog_ttl
         {
-            return models.clone();
+            return Some(models.clone());
         }
         match list_models(base_url, key, api, CATALOG_TIMEOUT).await {
             Ok(listed) if !listed.is_empty() => {
@@ -747,15 +762,42 @@ impl Models {
                     .lock()
                     .unwrap()
                     .insert(cache_key, (Instant::now(), models.clone()));
-                models
+                Some(models)
             }
-            Ok(_) => builtin_models(first),
+            Ok(_) => None,
             Err(error) => {
                 // The key is never part of the message.
                 tracing::debug!(base_url, %error, "could not list the endpoint's models");
-                builtin_models(first)
+                None
             }
         }
+    }
+
+    /// The model of a session on `profile` that names none: the first pinned model, else
+    /// the first the endpoint lists (a local server such as Ollama, added without a model
+    /// list, serves whatever it has pulled), as `models.list` shows it.
+    async fn profile_default_model(&self, profile: &Profile) -> Result<String> {
+        if let Some(first) = profile.models.first() {
+            return Ok(first.clone());
+        }
+        let wire = select_protocol(profile.protocol, &profile.base_url, "");
+        let api = match wire {
+            Wire::Anthropic => CatalogApi::Anthropic {
+                bearer: profile.auth == KeyHeader::Bearer,
+            },
+            _ => CatalogApi::OpenAi,
+        };
+        self.listed(&profile.base_url, &profile.key(), api)
+            .await
+            .and_then(|models| models.into_iter().next())
+            .map(|model| model.id)
+            .ok_or_else(|| {
+                CoreError::Unavailable(format!(
+                    "profile {} lists no model, and {} did not answer with its models; \
+                     is the server running?",
+                    profile.name, profile.base_url
+                ))
+            })
     }
 
     /// Providers and their models for the app's picker; see `models.list`.
@@ -903,7 +945,7 @@ impl ModelResolver for Models {
                 .iter()
                 .find(|profile| &profile.id == id)
                 .ok_or_else(|| CoreError::NotFound(format!("provider profile {id}")))?;
-            return self.resolve_profile(profile, session);
+            return self.resolve_profile(profile, session).await;
         }
         let env = project_env(Path::new(&session.cwd));
         if let Some(key) = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()) {
@@ -919,7 +961,7 @@ impl ModelResolver for Models {
             .as_ref()
             .and_then(|id| file.profiles.iter().find(|p| &p.id == id))
         {
-            return self.resolve_profile(profile, session);
+            return self.resolve_profile(profile, session).await;
         }
         if let Some(account) = self.load_account().default_env {
             return Ok(self.resolve_pai(
@@ -934,6 +976,51 @@ impl ModelResolver for Models {
              (a D1V_PAI_API_KEY in .env) or choose a provider profile"
                 .into(),
         ))
+    }
+}
+
+/// D1V's cloud model endpoint (PAI). A request that cannot reach it at all (no network
+/// path, connection refused) fails at once with [`LlmError::Unreachable`] and a message
+/// pointing at local models, instead of the agent's hour of unreachable retries. Anything
+/// else (rate limits, server errors, a dropped stream) passes through unchanged.
+pub struct CloudEndpoint {
+    pub base_url: String,
+    pub inner: Arc<dyn LlmClient>,
+}
+
+/// The message of a session whose cloud model cannot be reached.
+pub fn cloud_unreachable_message(base_url: &str, detail: &str) -> String {
+    let host = host_of(base_url);
+    format!(
+        "D1V's model service ({host}) can't be reached, so this Mac seems to be offline \
+         ({detail}). To keep working offline, choose a local or LAN model in the model \
+         menu, or add one in Settings > Model Providers, for example Ollama at \
+         http://localhost:11434/v1 or LM Studio at http://localhost:1234/v1."
+    )
+}
+
+#[async_trait]
+impl LlmClient for CloudEndpoint {
+    async fn chat(
+        &self,
+        request: ChatRequest,
+        deltas: UnboundedSender<(StreamChannel, String)>,
+        cancel: CancellationToken,
+    ) -> std::result::Result<ChatResponse, LlmError> {
+        match self.inner.chat(request, deltas, cancel).await {
+            Err(error) if cannot_connect(&error) => {
+                let detail = match &error {
+                    LlmError::Transport(message) => message.clone(),
+                    other => other.to_string(),
+                };
+                tracing::info!(base_url = %self.base_url, %error, "the cloud model endpoint cannot be reached");
+                Err(LlmError::Unreachable(cloud_unreachable_message(
+                    &self.base_url,
+                    &detail,
+                )))
+            }
+            other => other,
+        }
     }
 }
 
@@ -1503,6 +1590,63 @@ mod tests {
             })
             .await;
         assert!(!bad.ok && bad.error.is_some());
+    }
+
+    /// Answers every request with the same error.
+    struct Failing(LlmError);
+
+    #[async_trait]
+    impl LlmClient for Failing {
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+            _deltas: UnboundedSender<(StreamChannel, String)>,
+            _cancel: CancellationToken,
+        ) -> std::result::Result<ChatResponse, LlmError> {
+            Err(self.0.clone())
+        }
+    }
+
+    async fn through_cloud_endpoint(error: LlmError) -> LlmError {
+        let endpoint = CloudEndpoint {
+            base_url: PAI_BASE_URL.into(),
+            inner: Arc::new(Failing(error)),
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        endpoint
+            .chat(ChatRequest::default(), tx, CancellationToken::new())
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn an_offline_cloud_endpoint_fails_at_once_and_points_at_local_models() {
+        for transport in [
+            "error sending request: dns error: failed to lookup address information: nodename nor servname provided, or not known",
+            "error sending request: client error (Connect): tcp connect error: Network is unreachable (os error 51)",
+            "error sending request: client error (Connect): tcp connect error: Connection refused (os error 61)",
+        ] {
+            let error = through_cloud_endpoint(LlmError::Transport(transport.into())).await;
+            let LlmError::Unreachable(message) = &error else {
+                panic!("expected Unreachable, got {error:?}");
+            };
+            assert!(!error.is_retryable());
+            assert!(message.contains("pai.d1v.ai"), "{message}");
+            assert!(message.contains("Model Providers"), "{message}");
+            assert!(message.contains("http://localhost:11434/v1"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn other_cloud_errors_pass_through() {
+        let error = through_cloud_endpoint(LlmError::Http {
+            status: 500,
+            body: "boom".into(),
+        })
+        .await;
+        assert!(matches!(error, LlmError::Http { status: 500, .. }));
+        let error = through_cloud_endpoint(LlmError::Transport("stream ended early".into())).await;
+        assert!(matches!(error, LlmError::Transport(_)));
     }
 
     #[tokio::test]

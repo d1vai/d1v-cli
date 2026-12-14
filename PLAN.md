@@ -186,6 +186,33 @@
       sends its first message with an `@parser.rs` mention after creating an environment.
     - Not yet: no real provider has received a user picture; attachment folders are not removed when a session is archived; changing a
       field A → B → A quickly can still show B briefly.
+  - [x] Offline use with local and LAN models (no wire change; `PROTOCOL_VERSION` 1):
+    a profile without pinned models runs on the first model its endpoint lists
+    (`GET {base}/models`, as `models.list` shows it) instead of failing with "lists no
+    model"; requests to localhost, private, link-local and `*.local` addresses skip the
+    system proxy (`d1v_agent::is_local_address`); PAI (folder key or account default)
+    that cannot be reached at all (DNS, no route, refused) fails the turn at once with
+    `LlmError::Unreachable` and a message pointing at Settings > Model Providers, instead
+    of the hour of unreachable retries. Keyless profiles already worked (no
+    `Authorization` header when the key is empty).
+    - Evidence: `cargo test --workspace` (773 passed, 0 failed, 1 ignored). New:
+      `d1v-daemon/tests/local_models.rs`
+      `an_offline_account_default_fails_fast_then_a_keyless_local_model_runs_the_session`
+      over the real socket against a keyless fake OpenAI-compatible server on 127.0.0.1
+      that refuses any request carrying a key (account default on a closed port fails in
+      under 10 s with the hint; `providers.test` and `models.list` discover its models;
+      `providers.save` without a key and `make_default`; a session naming no model and one
+      naming the second model both complete; no key in `providers.json`);
+      `an_offline_cloud_endpoint_fails_at_once_and_points_at_local_models` and
+      `other_cloud_errors_pass_through` in `d1v-daemon/src/models.rs`;
+      `local_and_lan_addresses` and `internet_addresses` in `d1v-agent/src/address.rs`.
+    - App side (d1vai_app, uncommitted): connectivity monitor, offline gating of cloud
+      screens, offline launch, local-only workbench without an account, Local and LAN
+      Models presets in Settings > Model Providers. `xcodebuild test` (Direct flags) ran
+      582 tests, 19 skipped, 0 failed apart from the known-flaky
+      `testTaskChangedPipelineRealTime`, which passed on rerun.
+    - Not yet: tried against a real Ollama / LM Studio / vLLM server; Anthropic-protocol
+      LAN servers are untested offline (code path unchanged).
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not

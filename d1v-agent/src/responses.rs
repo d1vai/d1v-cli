@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{
-    openai::{default_http, replay_arguments, tool_parameters},
+    openai::{replay_arguments, tool_parameters},
     transport::{
         Delta, QUOTA, ReplayMemo, STREAM_IDLE_TIMEOUT, SseEvent, SseFramer, StreamDecoder,
         classify_http, classify_stream_error, excerpt, stream_request,
@@ -76,7 +76,9 @@ impl ResponsesClient {
         api_key: impl Into<String>,
         options: ResponsesOptions,
     ) -> Self {
-        Self::with_http(default_http(), base_url, api_key, options)
+        let base_url = base_url.into();
+        let http = crate::address::http_client_for(&base_url);
+        Self::with_http(http, base_url, api_key, options)
     }
 
     /// Same as [`ResponsesClient::new`] with a caller-built HTTP client.

@@ -87,7 +87,9 @@ impl OpenAiClient {
         api_key: impl Into<String>,
         options: OpenAiOptions,
     ) -> Self {
-        Self::with_http(default_http(), base_url, api_key, options)
+        let base_url = base_url.into();
+        let http = crate::address::http_client_for(&base_url);
+        Self::with_http(http, base_url, api_key, options)
     }
 
     /// Same as [`OpenAiClient::new`] with a caller-built HTTP client.
@@ -112,14 +114,6 @@ impl OpenAiClient {
             MaxTokensField::Auto => self.base_url.contains("api.openai.com"),
         }
     }
-}
-
-/// The HTTP client every model client builds by default.
-pub(crate) fn default_http() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .unwrap_or_default()
 }
 
 #[async_trait]

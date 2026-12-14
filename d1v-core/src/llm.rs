@@ -194,6 +194,10 @@ pub enum LlmError {
     },
     #[error("connection failed: {0}")]
     Transport(String),
+    /// The endpoint cannot be reached and waiting will not help soon (a cloud endpoint
+    /// while this machine is offline). Not retried; the message is for the user as is.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("cancelled")]
     Cancelled,
 }

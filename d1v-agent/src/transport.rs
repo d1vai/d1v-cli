@@ -360,6 +360,20 @@ pub(crate) fn is_unreachable(error: &LlmError) -> bool {
     matches!(error, LlmError::Transport(message) if UNREACHABLE.is_match(message))
 }
 
+/// True when the request never reached the endpoint: no network path (see
+/// [`is_unreachable`]), or the connection itself failed (refused, or the TCP connect
+/// gave up). Nothing was sent, so nothing was streamed.
+pub fn cannot_connect(error: &LlmError) -> bool {
+    if is_unreachable(error) {
+        return true;
+    }
+    let LlmError::Transport(message) = error else {
+        return false;
+    };
+    let message = message.to_ascii_lowercase();
+    message.contains("connection refused") || message.contains("tcp connect error")
+}
+
 /// True for a request that timed out: a 408, the client's own timeout, or a stream that
 /// went quiet for longer than the idle timeout (OC `MAX_TIMEOUT_RETRIES`).
 pub(crate) fn is_timeout(error: &LlmError) -> bool {

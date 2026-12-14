@@ -41,9 +41,14 @@ pub async fn list_models(
     api: CatalogApi,
     timeout: Duration,
 ) -> Result<Vec<ListedModel>, String> {
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(timeout)
-        .connect_timeout(timeout)
+        .connect_timeout(timeout);
+    // A server on this Mac or the LAN is never behind the system proxy.
+    if crate::address::is_local_address(base_url) {
+        builder = builder.no_proxy();
+    }
+    let http = builder
         .build()
         .map_err(|error| format!("could not build the HTTP client: {error}"))?;
     let mut request = http.get(models_url(base_url, api));

@@ -4,6 +4,7 @@
 //!
 //! See docs/local-daemon/ARCHITECTURE.md and docs/local-daemon/agent-loop-spec.md.
 
+pub mod address;
 pub mod agent;
 pub mod anthropic;
 pub mod bus;
@@ -21,11 +22,13 @@ pub mod title;
 mod transport;
 pub mod wrap_up;
 
+pub use address::is_local_address;
 pub use agent::{Agent, AgentConfig};
 pub use anthropic::{AnthropicAuth, AnthropicClient, AnthropicOptions};
 pub use effort::{ClaudeThinking, claude_thinking, supports_effort};
 pub use openai::{MaxTokensField, OpenAiClient, OpenAiOptions};
 pub use responses::{ResponsesClient, ResponsesOptions};
+pub use transport::cannot_connect;
 
 #[cfg(test)]
 mod testing;
