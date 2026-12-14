@@ -524,6 +524,75 @@ impl Agent {
         }
     }
 
+    /// `sessions.rewind`: the conversation goes back to the state right after event
+    /// `through_seq` (see [`crate::rewind`]). Appends a `Rewound` event, then whatever
+    /// closes the turns, tool calls and approvals the rewind left open, and returns the
+    /// `Rewound` event. Only the conversation changes: files on disk stay as they are.
+    ///
+    /// The caller keeps turns from starting meanwhile (the runner holds the session's
+    /// slot). Refused for side and subagent sessions (`invalid`), archived, running or
+    /// waiting sessions and while a subagent of the session works (`conflict`), and for a
+    /// point at or beyond the end of the log or with nothing in effect after it
+    /// (`invalid`). Pending inbox items stay where they are.
+    pub fn rewind(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<Event> {
+        let store = &self.services.store;
+        let session = store.session(session_id)?;
+        if session.side_of.is_some() || session.parent_id.is_some() {
+            return Err(CoreError::Invalid(
+                "only a main session can be rewound, not a side question or a subagent".into(),
+            ));
+        }
+        match session.state {
+            SessionState::Archived => {
+                return Err(CoreError::Conflict("the session is archived".into()));
+            }
+            SessionState::Running | SessionState::Waiting => {
+                return Err(CoreError::Conflict(
+                    "the session is in the middle of a turn; rewind it when the turn ends".into(),
+                ));
+            }
+            _ => {}
+        }
+        if through_seq >= session.last_seq {
+            return Err(CoreError::Invalid(format!(
+                "nothing to rewind: the log ends at {}",
+                session.last_seq
+            )));
+        }
+        let working = self
+            .services
+            .tasks
+            .list(&d1v_core::TaskFilter {
+                session_id: Some(session_id.to_string()),
+                kind: Some(d1v_proto::TaskKind::Subagent),
+                ..d1v_core::TaskFilter::default()
+            })?
+            .into_iter()
+            .any(|task| !task.state.is_terminal());
+        if working {
+            return Err(CoreError::Conflict(
+                "a subagent of this session is still working; stop it or wait for it first".into(),
+            ));
+        }
+        let events = store.events(session_id, 0, 0)?;
+        if crate::rewind::visible(&events)
+            .last()
+            .is_none_or(|event| event.seq <= through_seq)
+        {
+            return Err(CoreError::Invalid(format!(
+                "nothing to rewind: nothing after {through_seq} is in effect"
+            )));
+        }
+        let closing = crate::rewind::closing_events(&events, through_seq);
+        let main = vec![MAIN_AGENT.to_string()];
+        let rewound = store.append_event(session_id, &main, EventBody::Rewound { through_seq })?;
+        self.services.sink.event(&rewound);
+        for (path, body) in closing {
+            self.append(session_id, &path, body);
+        }
+        Ok(rewound)
+    }
+
     /// The session was archived: sessions waiting for it to go idle are told it will
     /// not reply, and its own idle subscriptions end.
     pub fn session_archived(&self, session_id: &str) {
@@ -543,7 +612,10 @@ impl Agent {
     /// Called once at daemon start for sessions that were interrupted: closes
     /// `ToolCall` events that have no `ToolResult` with `ToolStatus::Interrupted`.
     pub fn repair_interrupted(&self, session_id: &str) -> d1v_core::Result<()> {
-        let events = self.services.store.events(session_id, 0, 0)?;
+        let log = self.services.store.events(session_id, 0, 0)?;
+        // Calls a rewind undid stay as they are: a result for them would show up after
+        // the rewind without its call.
+        let events = crate::rewind::visible(&log);
         let answered: HashSet<&str> = events
             .iter()
             .filter_map(|event| match &event.body {

@@ -576,15 +576,15 @@ impl SessionBus {
 /// The last `last` user and assistant texts of a session's main agent, oldest first:
 /// each cut to [`READ_MESSAGE_CHARS`], all of them to about [`READ_TOTAL_CHARS`] (older
 /// ones are dropped first).
+const MAIN_AGENT_PATH: &str = "main";
+
 pub(crate) fn readable_messages(events: &[Event], last: usize) -> Vec<(&'static str, String)> {
     let mut out: Vec<(&'static str, String)> = Vec::new();
     let mut total = 0;
-    for event in events.iter().rev() {
+    let main = [MAIN_AGENT_PATH.to_string()];
+    for event in crate::rewind::visible_on(events, &main).into_iter().rev() {
         if out.len() >= last {
             break;
-        }
-        if event.agent_path != ["main"] {
-            continue;
         }
         let (role, text) = match &event.body {
             EventBody::Message { source, text, .. } => {
@@ -1418,6 +1418,29 @@ mod tests {
         let output = read(&bed, &bed.me(), json!({"id": other, "last": 2})).await;
         assert!(!output.output.contains("first answer"));
         assert!(output.output.contains("third question"));
+    }
+
+    #[tokio::test]
+    async fn session_read_leaves_out_what_a_rewind_undid() {
+        let bed = Bed::new();
+        let other = bed.session("Helper", SessionState::Idle);
+        log(
+            &bed,
+            &other,
+            vec![
+                message(MessageSource::User, "kept question"),
+                reply("kept answer"),
+                message(MessageSource::User, "undone question"),
+                reply("undone answer"),
+                EventBody::Rewound { through_seq: 2 },
+                message(MessageSource::User, "edited question"),
+            ],
+        );
+        let output = read(&bed, &bed.me(), json!({"id": other})).await;
+        let text = &output.output;
+        assert!(text.contains("kept answer") && text.contains("edited question"));
+        assert!(!text.contains("undone"), "{text}");
+        assert_eq!(output.detail.unwrap()["messages"], 3);
     }
 
     #[tokio::test]

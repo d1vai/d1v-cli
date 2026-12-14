@@ -17,6 +17,7 @@ pub mod openai;
 pub mod prompt;
 pub mod repair;
 pub mod responses;
+pub mod rewind;
 pub mod subagent;
 pub mod title;
 mod transport;

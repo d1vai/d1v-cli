@@ -14,9 +14,9 @@ use d1v_proto::{
     MessageSource, ModelsListParams, PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams,
     ProvidersRemoveParams, ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams,
     SessionInfo, SessionRef, SessionState, SessionsCreateParams, SessionsForkParams,
-    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
-    SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult,
-    TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
+    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsRewindParams,
+    SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams,
+    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -45,6 +45,13 @@ pub trait SessionControl: Send + Sync {
     /// One-shot `<session-idle>` notice for `subscriber` when `target` next ends a turn
     /// or is archived.
     fn watch_idle(&self, _subscriber: &str, _target: &str) {}
+    /// Rewinds the session's conversation to just after event `through_seq`; refused
+    /// while a turn runs. Returns the `rewound` event.
+    fn rewind(&self, _session_id: &str, _through_seq: u64) -> Result<d1v_proto::Event> {
+        Err(CoreError::Unavailable(
+            "rewinding is not supported here".into(),
+        ))
+    }
     /// Compacts the session's history now; refused while a turn runs. False when there
     /// was nothing to compact.
     fn compact(&self, _session_id: &str) -> BoxFuture<Result<bool>> {
@@ -616,6 +623,15 @@ impl Rpc {
                 }
                 reply(json!({}))
             }
+            methods::SESSIONS_REWIND => {
+                let params: SessionsRewindParams = parse(params)?;
+                store.session(&params.session_id)?;
+                let rewound = self
+                    .control
+                    .rewind(&params.session_id, params.through_seq)?;
+                self.retitle_after_rewind(&params.session_id);
+                reply(rewound)
+            }
             methods::INBOX_LIST => {
                 let params: SessionRef = parse(params)?;
                 store.session(&params.session_id)?;
@@ -699,6 +715,40 @@ impl Rpc {
         let session = store.session(&session.id)?;
         self.services.sink.session_changed(&session);
         Ok(session)
+    }
+
+    /// After a rewind to before the session's first message from the user, a generated
+    /// title no longer describes anything: the session gets its placeholder back (title
+    /// text kept until then), so the next first message names it again. A title the user
+    /// set stays (the patch is automatic).
+    fn retitle_after_rewind(&self, session_id: &str) {
+        let store = &self.services.store;
+        let Ok(session) = store.session(session_id) else {
+            return;
+        };
+        if session.title_source != TitleSource::Auto {
+            return;
+        }
+        let Ok(events) = store.events(session_id, 0, 0) else {
+            return;
+        };
+        let main = ["main".to_string()];
+        let spoken = d1v_agent::rewind::visible_on(&events, &main)
+            .iter()
+            .any(|event| {
+                matches!(&event.body, d1v_proto::EventBody::Message { source, .. } if source.can_authorize())
+            });
+        if spoken {
+            return;
+        }
+        let patch = SessionPatch {
+            title_source: Some(TitleSource::Placeholder),
+            automatic: true,
+            ..SessionPatch::default()
+        };
+        if let Ok(session) = store.update_session(session_id, patch) {
+            self.services.sink.session_changed(&session);
+        }
     }
 
     /// Archives a side session with its parent.

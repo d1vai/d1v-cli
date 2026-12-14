@@ -945,6 +945,7 @@ name = "d1v-agent"
 version = "0.1.50"
 dependencies = [
  "async-trait",
+ "criterion",
  "d1v-core",
  "d1v-proto",
  "futures-util",

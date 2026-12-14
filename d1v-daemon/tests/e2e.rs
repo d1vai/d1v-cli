@@ -2433,3 +2433,214 @@ async fn an_unwatched_session_gets_no_inbox_notices_and_lists_an_empty_inbox_whe
     }
     fx.daemon.shutdown(true).await;
 }
+
+// ---------------------------------------------------------------------------
+// sessions.rewind
+
+async fn rewind(client: &mut Client, session_id: &str, through_seq: u64) -> Result<Value, Value> {
+    client
+        .call(
+            "sessions.rewind",
+            json!({"session_id": session_id, "through_seq": through_seq}),
+        )
+        .await
+}
+
+/// The last turn request's text.
+fn last_request(model: &FakeModel) -> String {
+    request_text(model.requests.lock().unwrap().last().unwrap())
+}
+
+/// Rewinding to before the second message: the next request carries the first exchange
+/// and not the second; watchers get the `rewound` event; a fork afterwards does not copy
+/// the rewound part; a rewind to before the first message gives a generated title back
+/// to the next first message.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_leaves_the_undone_exchange_out_of_the_next_request_and_of_forks() {
+    let mut fx = composer_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Names", "ask").await;
+    fx.client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    send_and_finish(&mut fx.client, &id, "my name is Ada").await;
+    let events = send_and_finish(&mut fx.client, &id, "my dog is called Byron").await;
+    let second = user_message_seq(&events, "my dog is called Byron").unwrap();
+    let last_seq = events.last().unwrap()["seq"].as_u64().unwrap();
+
+    let rewound = rewind(&mut fx.client, &id, second - 1).await.unwrap();
+    assert_eq!(rewound["type"], "rewound");
+    assert_eq!(rewound["through_seq"], second - 1);
+    assert_eq!(rewound["seq"], last_seq + 1);
+    assert_eq!(rewound["agent_path"], json!(["main"]));
+    let notified = fx.client.event("rewound").await;
+    assert_eq!(notified, rewound);
+    // The log keeps everything: nothing was deleted or renumbered.
+    let log = all_events(&mut fx.client, &id).await;
+    assert_eq!(log.len() as u64, last_seq + 1);
+    assert_eq!(&log[..events.len()], &events[..]);
+
+    send_and_finish(&mut fx.client, &id, "what do you know about me?").await;
+    let text = last_request(&fx.model);
+    assert!(text.contains("my name is Ada"), "{text}");
+    assert!(!text.contains("Byron"), "{text}");
+
+    let fork = fx
+        .client
+        .call("sessions.fork", json!({"session_id": id}))
+        .await
+        .unwrap();
+    let copied = all_events(&mut fx.client, fork["id"].as_str().unwrap()).await;
+    let copied = serde_json::to_string(&copied).unwrap();
+    assert!(copied.contains("my name is Ada") && copied.contains("what do you know"));
+    assert!(!copied.contains("Byron") && !copied.contains("rewound"));
+
+    // Back to before the first message: the generated title goes back to a placeholder,
+    // so the next first message names the session again. A user's title would stay.
+    let untitled = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project, "preset": "ask"}),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    send_and_finish(&mut fx.client, &untitled, "fix the login page").await;
+    let named = fx
+        .client
+        .call("sessions.get", json!({"session_id": untitled}))
+        .await
+        .unwrap();
+    assert_eq!(named["session"]["title_source"], "auto");
+    rewind(&mut fx.client, &untitled, 0).await.unwrap();
+    let reset = fx
+        .client
+        .call("sessions.get", json!({"session_id": untitled}))
+        .await
+        .unwrap();
+    assert_eq!(reset["session"]["title_source"], "placeholder");
+    assert_eq!(reset["session"]["title"], named["session"]["title"]);
+    rewind(&mut fx.client, &id, 0).await.unwrap();
+    let kept = fx
+        .client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(kept["session"]["title"], "Names");
+    assert_eq!(kept["session"]["title_source"], "user");
+    fx.daemon.shutdown(true).await;
+}
+
+/// Refused while a turn waits for an approval (and so while it runs), for a point at or
+/// past the end of the log, with nothing left to undo, for unknown and side sessions.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_is_refused_mid_turn_and_for_points_it_cannot_reach() {
+    let mut fx = held_turn_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Rewind", "ask").await;
+    fx.client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    let events = send_and_finish(&mut fx.client, &id, "hello").await;
+    let end = events.last().unwrap()["seq"].as_u64().unwrap();
+
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "run the build"}),
+        )
+        .await
+        .unwrap();
+    let asked = fx.client.event("approval_requested").await;
+    let error = rewind(&mut fx.client, &id, end).await.unwrap_err();
+    assert_eq!(error["code"], "conflict", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("turn"));
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": asked["approval"]["id"], "decision": "reject"}),
+        )
+        .await
+        .unwrap();
+    let events = settled(&mut fx.client, &id).await;
+    let last = events.last().unwrap()["seq"].as_u64().unwrap();
+
+    for through in [last, last + 5] {
+        let error = rewind(&mut fx.client, &id, through).await.unwrap_err();
+        assert_eq!(error["code"], "invalid_params", "{through}: {error}");
+    }
+    // Rewinding twice to the same point: the second has nothing left to undo.
+    rewind(&mut fx.client, &id, end).await.unwrap();
+    let error = rewind(&mut fx.client, &id, end).await.unwrap_err();
+    assert_eq!(error["code"], "invalid_params", "{error}");
+    // Nothing of the refused calls reached the log.
+    let after = all_events(&mut fx.client, &id).await;
+    assert_eq!(after.len() as u64, last + 1);
+
+    let error = rewind(&mut fx.client, "ses_nope", 0).await.unwrap_err();
+    assert_eq!(error["code"], "not_found");
+    let side = fx
+        .client
+        .call("sessions.side", json!({"session_id": id, "text": "why?"}))
+        .await
+        .unwrap();
+    let side_id = side["id"].as_str().unwrap().to_string();
+    settled(&mut fx.client, &side_id).await;
+    let error = rewind(&mut fx.client, &side_id, 1).await.unwrap_err();
+    assert_eq!(error["code"], "invalid_params", "{error}");
+    fx.daemon.shutdown(true).await;
+}
+
+/// Compaction then a rewind to before it: the summary is undone with it and the next
+/// request carries the full history again. A rewind then a compaction: the summary is
+/// made from what is left, never from the undone part.
+#[tokio::test(flavor = "multi_thread")]
+async fn rewinds_and_compactions_compose_in_either_order() {
+    let mut fx = composer_fixture().await;
+    let facts = "please remember these facts about the project ".repeat(80);
+
+    let id = create_session(&mut fx.client, &fx.project, "Compact first", "ask").await;
+    send_and_finish(&mut fx.client, &id, &facts).await;
+    send_and_finish(&mut fx.client, &id, "and one more").await;
+    fx.client
+        .call("sessions.compact", json!({"session_id": id}))
+        .await
+        .unwrap();
+    let events = all_events(&mut fx.client, &id).await;
+    let compacted = events
+        .iter()
+        .find(|event| event["type"] == "compacted")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    rewind(&mut fx.client, &id, compacted - 1).await.unwrap();
+    send_and_finish(&mut fx.client, &id, "go on").await;
+    let text = last_request(&fx.model);
+    assert!(!text.contains("<compacted-summary>"), "{text}");
+    assert!(text.contains("please remember these facts") && text.contains("and one more"));
+
+    let id = create_session(&mut fx.client, &fx.project, "Rewind first", "ask").await;
+    send_and_finish(&mut fx.client, &id, &facts).await;
+    let events = send_and_finish(&mut fx.client, &id, "the secret is Zanzibar").await;
+    let secret = user_message_seq(&events, "the secret is Zanzibar").unwrap();
+    rewind(&mut fx.client, &id, secret - 1).await.unwrap();
+    send_and_finish(&mut fx.client, &id, "and one more").await;
+    let before = fx.model.requests.lock().unwrap().len();
+    fx.client
+        .call("sessions.compact", json!({"session_id": id}))
+        .await
+        .unwrap();
+    let summary_request = request_text(&fx.model.requests.lock().unwrap()[before]);
+    assert!(summary_request.contains("please remember these facts"));
+    assert!(!summary_request.contains("Zanzibar"), "{summary_request}");
+    send_and_finish(&mut fx.client, &id, "go on").await;
+    let text = last_request(&fx.model);
+    assert!(
+        text.contains("<compacted-summary>") && !text.contains("Zanzibar"),
+        "{text}"
+    );
+    fx.daemon.shutdown(true).await;
+}

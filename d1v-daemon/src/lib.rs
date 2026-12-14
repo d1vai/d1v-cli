@@ -89,6 +89,10 @@ impl TurnEngine for AgentEngine {
     async fn compact(&self, session_id: &str, cancel: CancellationToken) -> d1v_core::Result<bool> {
         self.0.compact_now(session_id, cancel).await
     }
+
+    fn rewind(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<d1v_proto::Event> {
+        self.0.rewind(session_id, through_seq)
+    }
 }
 
 /// The supervisor is built before the runner it wakes, so the link is filled in later.

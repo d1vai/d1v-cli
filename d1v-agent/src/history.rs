@@ -64,13 +64,11 @@ pub struct History {
 
 impl History {
     /// History of the agent at `own_path`: only its own events (a parent never sees
-    /// its subagents' events), from the latest `Compacted` boundary on. Every assistant
-    /// tool call is followed by exactly one tool message, in call order.
+    /// its subagents' events) that no rewind has undone (see [`crate::rewind`]), from
+    /// the latest `Compacted` boundary on. Every assistant tool call is followed by
+    /// exactly one tool message, in call order.
     pub fn build(events: &[Event], own_path: &[String]) -> Self {
-        let own: Vec<&Event> = events
-            .iter()
-            .filter(|event| event.agent_path == own_path)
-            .collect();
+        let own = crate::rewind::visible_on(events, own_path);
         let (summary, boundary) = own
             .iter()
             .rev()
@@ -734,6 +732,192 @@ mod tests {
                 text: "new".into(),
                 images: Vec::new(),
             }
+        );
+    }
+
+    fn user(text: &str) -> EventBody {
+        EventBody::Message {
+            source: MessageSource::User,
+            text: text.into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+        }
+    }
+
+    fn reply(text: &str) -> EventBody {
+        EventBody::AssistantText {
+            turn_id: "t".into(),
+            text: text.into(),
+        }
+    }
+
+    fn texts(events: &[Event]) -> Vec<String> {
+        History::build(events, &main())
+            .messages()
+            .into_iter()
+            .map(|message| match message {
+                ChatMessage::User { text, .. } if text.contains("<compacted-summary>") => {
+                    "summary".to_string()
+                }
+                ChatMessage::User { text, .. } | ChatMessage::Assistant { text, .. } => text,
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_rewound_exchange_is_not_in_the_history() {
+        let mut events = vec![
+            event(1, &["main"], user("first")),
+            event(2, &["main"], reply("one")),
+            event(3, &["main"], user("second")),
+            event(4, &["main"], call("a")),
+            event(5, &["main"], result("a", "A")),
+            event(6, &["main"], reply("two")),
+            event(7, &["main"], EventBody::Rewound { through_seq: 2 }),
+        ];
+        assert_eq!(texts(&events), ["first", "one"]);
+        events.push(event(8, &["main"], user("second, edited")));
+        events.push(event(9, &["main"], reply("two, again")));
+        assert_eq!(
+            texts(&events),
+            ["first", "one", "second, edited", "two, again"]
+        );
+        // Rewinding into the edited exchange again, and then to the very start.
+        events.push(event(10, &["main"], EventBody::Rewound { through_seq: 8 }));
+        assert_eq!(texts(&events), ["first", "one", "second, edited"]);
+        events.push(event(11, &["main"], EventBody::Rewound { through_seq: 0 }));
+        assert!(texts(&events).is_empty());
+    }
+
+    #[test]
+    fn rewinds_and_compactions_in_either_order() {
+        // Compaction, then a rewind to before the compaction was written: the summary
+        // goes with it and the full history is back.
+        let compacted = vec![
+            event(1, &["main"], user("first")),
+            event(2, &["main"], reply("one")),
+            event(3, &["main"], user("second")),
+            event(4, &["main"], reply("two")),
+            event(
+                5,
+                &["main"],
+                EventBody::Compacted {
+                    through_seq: 2,
+                    summary: "## Objective\n- x".into(),
+                },
+            ),
+            event(6, &["main"], user("third")),
+            event(7, &["main"], reply("three")),
+        ];
+        assert_eq!(
+            texts(&compacted),
+            ["summary", "second", "two", "third", "three"]
+        );
+        let mut before = compacted.clone();
+        before.push(event(8, &["main"], EventBody::Rewound { through_seq: 4 }));
+        assert_eq!(texts(&before), ["first", "one", "second", "two"]);
+        // A rewind to after the compaction keeps the summary.
+        let mut after = compacted.clone();
+        after.push(event(8, &["main"], EventBody::Rewound { through_seq: 5 }));
+        assert_eq!(texts(&after), ["summary", "second", "two"]);
+
+        // A rewind, then a compaction of what is left plus new messages: the rewound
+        // part is in neither the summary's range nor the history.
+        let mut rewound = vec![
+            event(1, &["main"], user("first")),
+            event(2, &["main"], reply("one")),
+            event(3, &["main"], user("gone")),
+            event(4, &["main"], reply("gone too")),
+            event(5, &["main"], EventBody::Rewound { through_seq: 2 }),
+            event(6, &["main"], user("second")),
+            event(7, &["main"], reply("two")),
+        ];
+        assert_eq!(texts(&rewound), ["first", "one", "second", "two"]);
+        rewound.push(event(
+            8,
+            &["main"],
+            EventBody::Compacted {
+                through_seq: 5,
+                summary: "## Objective\n- y".into(),
+            },
+        ));
+        assert_eq!(texts(&rewound), ["summary", "second", "two"]);
+    }
+
+    /// A long session: tens of thousands of events, rewound once near the end and in a
+    /// second variant a thousand times. Building the history after the rewinds must not
+    /// take longer than without them (the visible part is smaller), and in particular must
+    /// not grow with the number of rewinds times the number of events.
+    #[test]
+    fn rewinds_do_not_slow_down_a_long_history() {
+        const TURNS: u64 = 8_000;
+        let mut plain = Vec::new();
+        let mut seq = 0;
+        let mut push = |events: &mut Vec<Event>, body: EventBody| {
+            seq += 1;
+            events.push(event(seq, &["main"], body));
+        };
+        for turn in 0..TURNS {
+            let id = format!("c{turn}");
+            push(&mut plain, user("question"));
+            push(&mut plain, call(&id));
+            push(&mut plain, result(&id, "output"));
+            push(&mut plain, reply("answer"));
+        }
+        let len = plain.len() as u64;
+        let mut once = plain.clone();
+        once.push(event(
+            len + 1,
+            &["main"],
+            EventBody::Rewound {
+                through_seq: len - 40,
+            },
+        ));
+        // Every 40th event a rewind of the 4 events before it.
+        let mut many = Vec::with_capacity(plain.len() * 41 / 40);
+        let mut next = 0;
+        for (index, original) in plain.iter().enumerate() {
+            next += 1;
+            let mut copy = original.clone();
+            copy.seq = next;
+            many.push(copy);
+            if index % 40 == 39 {
+                next += 1;
+                many.push(event(
+                    next,
+                    &["main"],
+                    EventBody::Rewound {
+                        through_seq: next - 5,
+                    },
+                ));
+            }
+        }
+        let fastest = |events: &[Event]| {
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(History::build(events, &main()));
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let base = fastest(&plain);
+        let after_one = fastest(&once);
+        let after_many = fastest(&many);
+        eprintln!(
+            "history of {} events: {base:?}; one rewind {after_one:?}; {} rewinds {after_many:?}",
+            plain.len(),
+            many.len() - plain.len()
+        );
+        let bound = base * 2 + std::time::Duration::from_millis(20);
+        assert!(after_one <= bound, "{after_one:?} against {base:?}");
+        assert!(after_many <= bound, "{after_many:?} against {base:?}");
+        // Four entries a turn (question, call, result, answer), the last 40 rewound.
+        assert_eq!(
+            History::build(&once, &main()).entries.len() as u64,
+            TURNS * 4 - 40
         );
     }
 

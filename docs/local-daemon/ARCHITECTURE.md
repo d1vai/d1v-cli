@@ -151,8 +151,9 @@ Wire additions (protocol 1, additive): `MessageSource::Session` gains an optiona
 Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash commands
 (`commands.list` / `commands.expand`), `sessions.fork`, side questions
 (`sessions.side`), linked subtasks (`sessions.create` with `report_to`),
-`sessions.compact` and pending messages (`inbox.list` / `inbox.cancel` /
-`inbox.promote`, notification `inbox.changed`). The wire contract, with the exact shapes, is
+`sessions.compact`, pending messages (`inbox.list` / `inbox.cancel` /
+`inbox.promote`, notification `inbox.changed`) and rewinds (`sessions.rewind`, event
+`rewound`). The wire contract, with the exact shapes, is
 [composer-protocol.md](composer-protocol.md).
 
 - Pictures and PDFs are copied into `<home>/attachments/<session_id>/` at send time and
@@ -170,6 +171,10 @@ Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash co
 - `sessions.compact` holds the session's runner slot while it runs, so no turn starts
   meanwhile; it summarises with `Compaction::Manual` (the conversation as messages, a
   forced cut that keeps the newest exchange).
+- A rewind appends `Rewound { through_seq }`; the log stays append-only. Everything
+  that derives state from the log reads it through `d1v_agent::rewind::visible` /
+  `visible_on` (one pass, a binary-searched tail cut per rewind). `sessions.rewind`
+  holds the runner slot like compaction. Files on disk are not restored.
 
 ## Conventions
 

@@ -10,7 +10,8 @@ compact).
 
 Types: `d1v-proto/src/composer.rs`. Handlers: `d1v-daemon/src/rpc.rs`,
 `attachments.rs`, `files.rs`, `commands.rs`. Seeding of forks and side sessions:
-`d1v-agent/src/fork.rs`. `session_read`: `d1v-agent/src/bus.rs`.
+`d1v-agent/src/fork.rs`. `session_read`: `d1v-agent/src/bus.rs`. Rewinds:
+`d1v-agent/src/rewind.rs`.
 
 ## 1. `sessions.send` gains attachments and mentions
 
@@ -150,6 +151,8 @@ session exists, in which case the sent `title` is kept).
   source that still has its placeholder title gives a placeholder fork that gets a
   generated title on its first message; a given `title` is the user's.
 - Subagent sessions cannot be forked (`invalid_params`).
+- Events a rewind undid (section 10) are not copied, nor the `rewound` events; with
+  `through_seq`, rewinds after that point do not count.
 
 How the history is copied: the source's main-agent events are copied into the new log
 (not rendered into a text snapshot), so the fork's history is built by the same code as
@@ -273,6 +276,57 @@ session takes everything at once). Clients can see, cancel and hurry those items
   lock, so the last `inbox.changed` a client gets is always the current list. Old clients
   ignore the notification.
 - No change to the store schema: the `inbox` table already had the columns.
+
+## 10. Rewind: `sessions.rewind` and the `rewound` event
+
+"Rewind" and in-place "Edit" of a user message: the conversation goes back to the state
+right after an earlier event. The log stays append-only; nothing is deleted or renumbered.
+
+```jsonc
+// sessions.rewind params / result: the appended event
+{"session_id": "ses_…", "through_seq": 41}
+{"session_id": "ses_…", "seq": 57, "at": 1765000000000, "agent_path": ["main"],
+ "type": "rewound", "through_seq": 41}
+```
+
+- Semantics: an event is in effect unless some later `rewound` event has a `through_seq`
+  below its `seq`. So a rewind hides every event (of any agent path) with `seq` in
+  `(through_seq, seq of the rewound event)`. Rewinds compose without looking at each
+  other: a later rewind to an earlier point hides everything after that point, earlier
+  rewinds included; a rewind to a point inside a range that is already hidden hides that
+  range's successors too. To undo a user message and everything after it, rewind to the
+  message's `seq - 1`. `rewound` events themselves are never "in effect".
+- Clients: on a `rewound` event, drop everything shown for events after `through_seq`
+  (and the state those events changed on earlier rows) and keep going; replaying the log
+  from `seq` 1 gives the same result. Clients that do not know the kind ignore it, so
+  they keep showing the undone part until they are updated.
+- Daemon side (`d1v-agent/src/rewind.rs`): the model's history, forks and side
+  questions (`sessions.fork`, also with `through_seq`), `session_read`, title
+  generation, the crash repair and subagent follow-ups read the log through one
+  filter. It is one forward pass: kept events form a list sorted by `seq`, a rewind is a
+  binary-searched tail cut, so the cost does not depend on the number of rewinds.
+  Compaction needs nothing special: a `compacted` event inside a rewound range is
+  undone with it (the summary before it, if any, applies again); a compaction after a
+  rewind summarises only what is in effect.
+- When the point is inside a turn (a message sent while the turn ran) or while a
+  subagent's call was open, the daemon appends, right after the `rewound` event, what
+  closes what the rewind left open: `approval_resolved` (`cancelled`), `tool_result`
+  (`interrupted`), `turn_finished` (`interrupted`). Things that were already open before
+  (a turn the daemon died in) are left alone.
+- Titles: a rewind to before the first user message turns an `auto` title back into
+  `placeholder` (the text stays) so the next first message names the session again; a
+  title the user set is kept.
+- Errors: unknown session `not_found`; a side question or subagent session
+  `invalid_params`; `through_seq` at or past the end of the log, or nothing after it
+  still in effect `invalid_params`; archived, running, waiting for an approval, mid
+  compaction, or a subagent of the session still working `conflict`. The check and the
+  append hold the session's runner slot, so no turn starts in between; a message sent
+  meanwhile starts its turn right after. Pending inbox items are left as they are.
+- Files are not touched: only the conversation goes back. The file journal records
+  only what the edit tools (`edit`, `write`, `apply_patch`) changed, per turn and path,
+  not what shell commands, background tasks or the user did, and a rewind point inside a
+  turn cannot be told apart in it; restoring files from it would be partial, so it is
+  not offered. The journal is unchanged, so a later "restore files" can build on it.
 
 ## Built-in slash commands (app side, for reference)
 

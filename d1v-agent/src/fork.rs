@@ -10,6 +10,8 @@
 //!
 //! - Only the main agent's events are copied; a subagent's own events never reach its
 //!   parent's model anyway (its result arrives as a message in the main path).
+//! - Events a rewind undid are not copied, nor the `Rewound` events (see
+//!   [`crate::rewind`]).
 //! - A turn that has not finished is left out, with the messages it took: a session
 //!   forked mid-turn continues from its last finished turn.
 //! - When the source was compacted, the copy starts with a `Compacted` event carrying
@@ -26,10 +28,8 @@ use crate::{agent::MAIN_AGENT, history::xml_attribute};
 /// The events to append to a new session, in order, from the source's full log.
 pub fn seed(events: &[Event]) -> Vec<(Vec<String>, EventBody)> {
     let main = vec![MAIN_AGENT.to_string()];
-    let own: Vec<&Event> = events
-        .iter()
-        .filter(|event| event.agent_path == main)
-        .collect();
+    // What rewinds undid is not copied, nor are the `Rewound` events themselves.
+    let own = crate::rewind::visible_on(events, &main);
 
     // An unfinished turn: the last `TurnStarted` without a `TurnFinished` after it. It
     // and the messages taken just before it are left out.
@@ -296,6 +296,45 @@ mod tests {
         assert_eq!(before, after);
         assert!(!after.iter().any(|message| matches!(message,
             ChatMessage::User { text, .. } if text == "old question")));
+    }
+
+    #[test]
+    fn a_rewound_part_is_not_copied() {
+        let main: &[&str] = &["main"];
+        let mut bodies: Vec<(&[&str], EventBody)> = vec![(main, user("first"))];
+        bodies.extend(turn("t1", "one").into_iter().map(|body| (main, body)));
+        let through = bodies.len() as u64;
+        bodies.push((main, user("rewound question")));
+        bodies.extend(
+            turn("t2", "rewound answer")
+                .into_iter()
+                .map(|body| (main, body)),
+        );
+        bodies.push((
+            main,
+            EventBody::Rewound {
+                through_seq: through,
+            },
+        ));
+        bodies.push((main, user("edited question")));
+        bodies.extend(
+            turn("t3", "new answer")
+                .into_iter()
+                .map(|body| (main, body)),
+        );
+        let source = log(bodies);
+        let seeded = seed(&source);
+        assert!(!seeded.iter().any(|(_, body)| matches!(body,
+            EventBody::TurnStarted { turn_id } if turn_id == "t2")));
+        let text = serde_json::to_string(&seeded.iter().map(|(_, body)| body).collect::<Vec<_>>())
+            .unwrap();
+        assert!(!text.contains("rewound"), "{text}");
+        assert!(text.contains("edited question") && text.contains("new answer"));
+        let main_path = vec!["main".to_string()];
+        assert_eq!(
+            History::build(&source, &main_path).messages(),
+            History::build(&reseq(seeded), &main_path).messages()
+        );
     }
 
     #[test]

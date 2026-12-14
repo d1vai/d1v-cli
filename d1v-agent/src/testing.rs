@@ -806,6 +806,7 @@ pub fn kind(event: &Event) -> &'static str {
         EventBody::ApprovalResolved { .. } => "approval_resolved",
         EventBody::Todo { .. } => "todo",
         EventBody::Compacted { .. } => "compacted",
+        EventBody::Rewound { .. } => "rewound",
         EventBody::TaskNote { .. } => "task_note",
         EventBody::TurnFinished { .. } => "turn_finished",
         EventBody::Error { .. } => "error",

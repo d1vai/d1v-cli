@@ -8,7 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use d1v_core::{CancellationToken, EventSink, SessionPatch, SessionWaker, Store};
-use d1v_proto::{EventBody, SessionState, TurnOutcome};
+use d1v_proto::{Event, EventBody, SessionState, TurnOutcome};
 
 use crate::rpc::SessionControl;
 
@@ -32,6 +32,13 @@ pub trait TurnEngine: Send + Sync {
     ) -> d1v_core::Result<bool> {
         Err(d1v_core::CoreError::Unavailable(
             "compaction is not supported here".into(),
+        ))
+    }
+    /// Rewinds the session's conversation to just after event `through_seq`; returns
+    /// the `rewound` event. Called with the session's slot held.
+    fn rewind(&self, _session_id: &str, _through_seq: u64) -> d1v_core::Result<Event> {
+        Err(d1v_core::CoreError::Unavailable(
+            "rewinding is not supported here".into(),
         ))
     }
 }
@@ -210,6 +217,10 @@ impl SessionControl for Runner {
         self.engine.watch_idle(subscriber, target);
     }
 
+    fn rewind(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<Event> {
+        self.rewind_session(session_id, through_seq)
+    }
+
     fn compact(&self, session_id: &str) -> crate::rpc::BoxFuture<d1v_core::Result<bool>> {
         let me = self.me.upgrade();
         let session_id = session_id.to_string();
@@ -251,6 +262,38 @@ impl SessionControl for Runner {
             }
             result
         })
+    }
+}
+
+impl Runner {
+    /// `sessions.rewind`. Holds the session's slot like a turn, so no turn starts while
+    /// the log is rewound; refused when a turn (or a compaction) has the slot. A message
+    /// sent meanwhile waits and starts a turn right after.
+    pub fn rewind_session(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<Event> {
+        {
+            let mut slots = self.slots.lock().unwrap();
+            let slot = slots.entry(session_id.to_string()).or_default();
+            if slot.running.is_some() {
+                return Err(d1v_core::CoreError::Conflict(
+                    "the session is in the middle of a turn; rewind it when the turn ends".into(),
+                ));
+            }
+            slot.running = Some(CancellationToken::new());
+        }
+        let result = self.engine.rewind(session_id, through_seq);
+        if let Some(slot) = self.slots.lock().unwrap().get_mut(session_id) {
+            slot.running = None;
+        }
+        if self
+            .store
+            .sessions_with_inbox()
+            .unwrap_or_default()
+            .iter()
+            .any(|id| id == session_id)
+        {
+            self.start(session_id, true);
+        }
+        result
     }
 }
 

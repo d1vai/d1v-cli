@@ -150,6 +150,15 @@ pub struct SessionsForkParams {
     pub through_seq: Option<u64>,
 }
 
+/// `sessions.rewind`. Result: the appended `rewound` [`crate::Event`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsRewindParams {
+    pub session_id: SessionId,
+    /// The conversation goes back to the state right after this event; to undo a user
+    /// message and everything after it, the message's `seq - 1`.
+    pub through_seq: u64,
+}
+
 /// `sessions.side`. Result: the side session's `SessionInfo`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsSideParams {
@@ -189,6 +198,16 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&session).unwrap(),
             json!({"kind": "session", "session_id": "ses_1", "title": "Helper", "state": "idle"})
+        );
+    }
+
+    #[test]
+    fn rewind_params_on_the_wire() {
+        let params: SessionsRewindParams =
+            serde_json::from_value(json!({"session_id": "ses_1", "through_seq": 7})).unwrap();
+        assert_eq!(params.through_seq, 7);
+        assert!(
+            serde_json::from_value::<SessionsRewindParams>(json!({"session_id": "ses_1"})).is_err()
         );
     }
 }

@@ -165,16 +165,17 @@ impl Titles {
 
     fn final_assistant_text(&self, session_id: &str) -> Option<String> {
         let events = self.store.events(session_id, 0, 0).ok()?;
-        events.into_iter().rev().find_map(|event| match event.body {
-            EventBody::AssistantText { text, .. }
-                if event.agent_path.len() == 1
-                    && event.agent_path[0] == MAIN_AGENT
-                    && !text.trim().is_empty() =>
-            {
-                Some(text)
-            }
-            _ => None,
-        })
+        let main = [MAIN_AGENT.to_string()];
+        // Not text a rewind undid.
+        d1v_agent::rewind::visible_on(&events, &main)
+            .into_iter()
+            .rev()
+            .find_map(|event| match &event.body {
+                EventBody::AssistantText { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
     }
 
     fn spawn_job(&self, session_id: &str, user_text: String, assistant: Option<String>) {

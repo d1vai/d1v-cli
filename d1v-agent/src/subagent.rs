@@ -209,13 +209,13 @@ impl Agent {
                 let kind = name
                     .split_once('#')
                     .and_then(|(kind, _)| SubagentKind::parse(kind));
-                let logged = self
+                // Not one a rewind undid: its context would be gone.
+                let events = self
                     .services
                     .store
                     .events(&ctx.session_id, 0, 0)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|event| event.agent_path == path);
+                    .unwrap_or_default();
+                let logged = !crate::rewind::visible_on(&events, &path).is_empty();
                 match kind.filter(|_| logged) {
                     Some(kind) => {
                         children.insert(

@@ -98,6 +98,16 @@ pub enum EventBody {
         through_seq: u64,
         summary: String,
     },
+    /// The conversation went back to the state right after event `through_seq`
+    /// (`sessions.rewind`). Every event of the session (any agent path) with a sequence
+    /// number between `through_seq` and this event's own is no longer in effect: the
+    /// model's history, forks and everything else derived from the log leave it out.
+    /// The events stay in the log. Rewinds compose: an event is in effect unless some
+    /// later `Rewound` event has a `through_seq` below it, so a client drops its rows
+    /// after `through_seq` and keeps going. Clients that do not know the kind ignore it.
+    Rewound {
+        through_seq: u64,
+    },
     /// A background task started by this session changed state.
     TaskNote {
         task_id: TaskId,
@@ -221,4 +231,25 @@ pub struct StreamDelta {
 pub enum StreamChannel {
     Text,
     Reasoning,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_rewind_on_the_wire() {
+        let event = Event {
+            session_id: "ses_1".into(),
+            seq: 12,
+            at: 5,
+            agent_path: vec!["main".into()],
+            body: EventBody::Rewound { through_seq: 4 },
+        };
+        let wire = json!({"session_id": "ses_1", "seq": 12, "at": 5, "agent_path": ["main"],
+                          "type": "rewound", "through_seq": 4});
+        assert_eq!(serde_json::to_value(&event).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+    }
 }

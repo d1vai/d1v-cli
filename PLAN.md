@@ -242,6 +242,30 @@
       real daemon, 5 new store tests in `LocalAgentStoreTests` and
       `testInboxShapesRoundTrip`; the iOS Simulator build succeeds. Not yet looked at in
       the running app.
+  - [x] Rewind (wire additive, `PROTOCOL_VERSION` 1; contract in
+    `docs/local-daemon/composer-protocol.md` section 10): `sessions.rewind {session_id,
+    through_seq}` appends `rewound {through_seq}` (the result and a notification like any
+    event); every event after `through_seq` and before the rewind leaves what is derived
+    from the log (`rewind::visible`, one forward pass: history, fork seed, `session_read`,
+    subagent follow-ups, interrupted-turn repair, titles). Nested and overlapping rewinds
+    compose (union). Turns, calls and approvals the cut leaves open get closing events.
+    Refused while running or waiting (`conflict`), with a running subagent task, for side
+    and subagent sessions and for points with nothing after them (`invalid_params`). The
+    inbox is left alone. Files are not restored (conversation only).
+    - Evidence: `cargo test --workspace` (793 passed, 0 failed, 1 ignored). New: proto
+      `a_rewind_on_the_wire`, `rewind_params_on_the_wire`; `rewind` unit tests (5, incl.
+      300 random logs against the definition); history, fork and `session_read` tests;
+      `rewinds_do_not_slow_down_a_long_history` (32,000 events: none / 1 / 800 rewinds
+      within noise); criterion bench `d1v-agent/benches/history.rs`; three e2e tests
+      (next request and forks leave the undone exchange out, refusals, rewind and
+      compaction in either order).
+    - App side (d1vai_app, uncommitted): the transcript cuts its tail and undoes later
+      in-place changes (no rebuild; replay == live, 300 random logs); Rewind (confirmation,
+      message back into the composer) and in-place Edit (rewind, then send) on user
+      messages; quick custom captions and thinner icons on all action buttons.
+      `xcodebuild test` (Direct flags, real `d1vd`) ran 610 tests, 19 skipped, 0 failed
+      apart from the known-flaky `testTaskChangedPipelineRealTime` (passed alone, twice);
+      iOS Simulator build succeeds. Not yet looked at in the running app.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not

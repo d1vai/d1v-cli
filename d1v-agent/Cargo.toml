@@ -20,5 +20,10 @@ tokio = { version = "1.52", features = ["sync", "time", "macros", "rt"] }
 tracing = "0.1"
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
 tokio = { version = "1.52", features = ["sync", "time", "macros", "rt", "rt-multi-thread", "test-util", "net", "io-util"] }
+
+[[bench]]
+name = "history"
+harness = false
