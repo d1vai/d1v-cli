@@ -10,13 +10,13 @@ use d1v_proto::{
     AccountSetDefaultEnvParams, ApprovalsRespondParams, CommandsExpandParams, CommandsExpandResult,
     CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
     EventsListParams, EventsListResult, EventsSubscribeParams, FilesSearchParams, GrantsListResult,
-    GrantsRevokeParams, HelloParams, HelloResult, MessageSource, ModelsListParams,
-    PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams,
-    ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef,
-    SessionState, SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsListParams,
-    SessionsListResult, SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef,
-    TasksListParams, TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods,
-    notifications,
+    GrantsRevokeParams, HelloParams, HelloResult, InboxEntry, InboxItemRef, InboxListResult,
+    MessageSource, ModelsListParams, PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams,
+    ProvidersRemoveParams, ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams,
+    SessionInfo, SessionRef, SessionState, SessionsCreateParams, SessionsForkParams,
+    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsSendParams,
+    SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult,
+    TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -292,15 +292,17 @@ impl Rpc {
                         mentions,
                     }
                 };
-                store.push_inbox_with(
+                let item = store.push_inbox_with(
                     &params.session_id,
                     source_of(conn),
                     &params.text,
                     delivery,
                     extras,
                 )?;
+                self.services.sink.inbox_changed(&params.session_id);
                 self.control.wake(&params.session_id);
-                reply(json!({}))
+                // Additive: the pending item's id, for `inbox.cancel` / `inbox.promote`.
+                reply(json!({ "inbox_id": item.id }))
             }
             methods::SESSIONS_INTERRUPT => {
                 let params: SessionRef = parse(params)?;
@@ -597,6 +599,7 @@ impl Rpc {
                     )
                     .await?;
                 store.push_inbox(&session.id, source_of(conn), &question, Delivery::Queue)?;
+                self.services.sink.inbox_changed(&session.id);
                 self.control.wake(&session.id);
                 reply(session)
             }
@@ -612,6 +615,36 @@ impl Rpc {
                     ));
                 }
                 reply(json!({}))
+            }
+            methods::INBOX_LIST => {
+                let params: SessionRef = parse(params)?;
+                store.session(&params.session_id)?;
+                let items = store.pending_inbox(&params.session_id)?;
+                reply(InboxListResult {
+                    items: items.into_iter().map(InboxEntry::from).collect(),
+                })
+            }
+            methods::INBOX_CANCEL => {
+                let params: InboxItemRef = parse(params)?;
+                store.session(&params.session_id)?;
+                // Atomic against a turn taking it: whichever runs first wins, and the
+                // loser sees `not_found`.
+                let item = store.cancel_inbox(&params.session_id, &params.id)?;
+                self.services.sink.inbox_changed(&params.session_id);
+                reply(InboxEntry::from(item))
+            }
+            methods::INBOX_PROMOTE => {
+                let params: InboxItemRef = parse(params)?;
+                let session = store.session(&params.session_id)?;
+                if session.state == SessionState::Archived {
+                    return Err(CoreError::Conflict("the session is archived".into()));
+                }
+                // A running turn takes steer items before its next step; an idle session
+                // starts a turn with it, as `sessions.send` does.
+                let item = store.promote_inbox(&params.session_id, &params.id)?;
+                self.services.sink.inbox_changed(&params.session_id);
+                self.control.wake(&params.session_id);
+                reply(InboxEntry::from(item))
             }
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }

@@ -222,6 +222,58 @@ notices or subagents), each trimmed to 4,000 chars, total capped at 16,000 chars
 kept), oldest first, after a header with the session's id, title, state and folder. Not
 for side sessions, subagent sessions or the caller itself.
 
+## 9. Pending messages: `inbox.list`, `inbox.cancel`, `inbox.promote`, `inbox.changed`
+
+A message sent with `sessions.send` waits in the session's inbox until a turn takes it
+(`steer` items before the running turn's next step, `queue` items when it ends; an idle
+session takes everything at once). Clients can see, cancel and hurry those items.
+
+```jsonc
+// sessions.send result (was {}): the pending item the message became
+{"inbox_id": "inb_…"}
+
+// inbox.list params / result: oldest first
+{"session_id": "ses_…"}
+{"items": [{"id": "inb_…", "text": "…", "delivery": "queue", "source": {"kind": "user"},
+            "created_at": 1765000000000,
+            "attachments": [ /* as stored at send time, omitted when none */ ],
+            "mentions": [ /* resolved at send time, omitted when none */ ]}]}
+
+// inbox.cancel params / result: the removed item, so the client can put its text back
+{"session_id": "ses_…", "id": "inb_…"}
+{"id": "inb_…", "text": "…", "delivery": "queue", "source": {"kind": "user"}, "created_at": …}
+
+// inbox.promote params / result: "Send now", the item with delivery "steer"
+{"session_id": "ses_…", "id": "inb_…"}
+{"id": "inb_…", "text": "…", "delivery": "steer", "source": {"kind": "user"}, "created_at": …}
+
+// inbox.changed notification: the whole pending list after any change
+{"session_id": "ses_…", "items": [ /* as in inbox.list */ ]}
+```
+
+- The list holds every source: the user's messages, the relay's (`remote_user`), other
+  sessions' (`session`) and system notes (`system`, e.g. a finished background task).
+  Clients usually show only `user` and `remote_user` items.
+- `inbox.cancel` and a turn taking the item are one SQLite statement each on the single
+  writer, so exactly one wins. A cancel that loses gets `not_found`: the message is already
+  in the session (as a `message` event), too late to edit. The same holds for
+  `inbox.promote`. Unknown sessions are `not_found` too; promoting into an archived
+  session is `conflict`.
+- `inbox.promote` changes the delivery in place (the item keeps its place in the order).
+  A running turn takes it before its next model request; a turn whose model already
+  gave its final answer ends and the item starts the next turn at once. On an idle
+  session it starts a turn, as `sessions.send` does.
+- `inbox.changed` goes to the clients that get the session's events (subscribed to it,
+  or to all sessions), after every push (`sessions.send`, `sessions.side`, `session_send`,
+  idle notices, task notes), take, cancel and promote. When a turn takes items, their
+  `message` events are sent first and `inbox.changed` right after, so a client never sees
+  an item in neither place; a client that wants no moment with both can drop a pending
+  row when its `message` event arrives (same text and source, event `at` not before the
+  item's `created_at`). The daemon reads the list and queues the notification under one
+  lock, so the last `inbox.changed` a client gets is always the current list. Old clients
+  ignore the notification.
+- No change to the store schema: the `inbox` table already had the columns.
+
 ## Built-in slash commands (app side, for reference)
 
 `/btw <question>`, `/fork`, `/subtask <prompt>`, `/new`, `/compact`, `/model`, `/effort`,

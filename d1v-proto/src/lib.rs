@@ -6,6 +6,7 @@
 
 pub mod composer;
 pub mod event;
+pub mod inbox;
 pub mod method;
 pub mod rpc;
 pub mod session;
@@ -13,6 +14,7 @@ pub mod task;
 
 pub use composer::*;
 pub use event::*;
+pub use inbox::*;
 pub use method::*;
 pub use rpc::*;
 pub use session::*;

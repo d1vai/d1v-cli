@@ -291,7 +291,10 @@ impl SessionBus {
                 notice,
                 Delivery::Queue,
             ) {
-                Ok(_) => self.services.waker.wake(subscriber),
+                Ok(_) => {
+                    self.services.sink.inbox_changed(subscriber);
+                    self.services.waker.wake(subscriber);
+                }
                 Err(error) => {
                     tracing::warn!(subscriber, %error, "could not deliver a session-idle notice")
                 }
@@ -527,6 +530,7 @@ impl SessionBus {
         {
             return ToolOutput::error(format!("could not deliver the message: {error}"));
         }
+        self.services.sink.inbox_changed(&to);
         // Subscribe before the wake, so even a very short turn is noticed.
         if notify {
             self.subscribe(&ctx.session_id, &to);

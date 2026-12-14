@@ -355,6 +355,10 @@ impl EventSink for TitleSink {
     fn task_changed(&self, task: &TaskInfo) {
         self.inner.task_changed(task);
     }
+
+    fn inbox_changed(&self, session_id: &str) {
+        self.inner.inbox_changed(session_id);
+    }
 }
 
 /// Where a directory sits in git.

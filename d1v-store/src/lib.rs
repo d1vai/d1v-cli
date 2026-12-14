@@ -595,6 +595,19 @@ const SQL_TAKE_INBOX_STEER: &str = concat!(
 );
 const SQL_SESSIONS_WITH_INBOX: &str =
     "SELECT session_id FROM inbox GROUP BY session_id ORDER BY MIN(seq)";
+const SQL_PENDING_INBOX: &str = concat!(
+    "SELECT seq, ",
+    inbox_columns!(),
+    " FROM inbox WHERE session_id = ?1 ORDER BY seq"
+);
+const SQL_CANCEL_INBOX: &str = concat!(
+    "DELETE FROM inbox WHERE session_id = ?1 AND id = ?2 RETURNING seq, ",
+    inbox_columns!()
+);
+const SQL_PROMOTE_INBOX: &str = concat!(
+    "UPDATE inbox SET delivery = ?3 WHERE session_id = ?1 AND id = ?2 RETURNING seq, ",
+    inbox_columns!()
+);
 
 const SQL_PUT_TASK: &str = "INSERT INTO tasks(id, session_id, turn_id, kind, state, created_at,
          ended_at, info, pgid, start_token, output_path, env)
@@ -1275,24 +1288,7 @@ impl Inbox for SqliteStore {
             let conn = self.writer();
             let mut stmt = conn.prepare_cached(sql).map_err(db)?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(args), |row| {
-                    let seq = row.get(0)?;
-                    let extras: StoredExtras = match row.get::<_, Option<String>>(7)? {
-                        Some(text) => serde_json::from_str(&text).map_err(|e| column_err(7, e))?,
-                        None => StoredExtras::default(),
-                    };
-                    let item = InboxItem {
-                        id: row.get(1)?,
-                        session_id: row.get(2)?,
-                        source: json_col(row, 3)?,
-                        text: row.get(4)?,
-                        delivery: text_col(row, 5)?,
-                        created_at: row.get(6)?,
-                        attachments: extras.attachments,
-                        mentions: extras.mentions,
-                    };
-                    Ok((seq, item))
-                })
+                .query_map(rusqlite::params_from_iter(args), inbox_row)
                 .map_err(db)?;
             rows.collect::<rusqlite::Result<_>>().map_err(db)?
         };
@@ -1307,6 +1303,68 @@ impl Inbox for SqliteStore {
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
         })
     }
+
+    fn pending_inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
+        // The writer, not a reader: a list taken right after a push, take or cancel must
+        // see it, and the hub relies on that to announce the latest state last.
+        let conn = self.writer();
+        let mut stmt = conn.prepare_cached(SQL_PENDING_INBOX).map_err(db)?;
+        let rows = stmt
+            .query_map(params![session_id], |row| {
+                inbox_row(row).map(|(_, item)| item)
+            })
+            .map_err(db)?;
+        rows.collect::<rusqlite::Result<_>>().map_err(db)
+    }
+
+    fn cancel_inbox(&self, session_id: &str, id: &str) -> Result<InboxItem> {
+        let conn = self.writer();
+        let mut stmt = conn.prepare_cached(SQL_CANCEL_INBOX).map_err(db)?;
+        let found = stmt
+            .query_map(params![session_id, id], inbox_row)
+            .map_err(db)?
+            .next()
+            .transpose()
+            .map_err(db)?;
+        found
+            .map(|(_, item)| item)
+            .ok_or_else(|| CoreError::NotFound(format!("pending message {id}")))
+    }
+
+    fn promote_inbox(&self, session_id: &str, id: &str) -> Result<InboxItem> {
+        let steer = to_text(&Delivery::Steer)?;
+        let conn = self.writer();
+        let mut stmt = conn.prepare_cached(SQL_PROMOTE_INBOX).map_err(db)?;
+        let found = stmt
+            .query_map(params![session_id, id, steer], inbox_row)
+            .map_err(db)?
+            .next()
+            .transpose()
+            .map_err(db)?;
+        found
+            .map(|(_, item)| item)
+            .ok_or_else(|| CoreError::NotFound(format!("pending message {id}")))
+    }
+}
+
+/// One inbox row as `seq, ` followed by [`inbox_columns`].
+fn inbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, InboxItem)> {
+    let seq = row.get(0)?;
+    let extras: StoredExtras = match row.get::<_, Option<String>>(7)? {
+        Some(text) => serde_json::from_str(&text).map_err(|e| column_err(7, e))?,
+        None => StoredExtras::default(),
+    };
+    let item = InboxItem {
+        id: row.get(1)?,
+        session_id: row.get(2)?,
+        source: json_col(row, 3)?,
+        text: row.get(4)?,
+        delivery: text_col(row, 5)?,
+        created_at: row.get(6)?,
+        attachments: extras.attachments,
+        mentions: extras.mentions,
+    };
+    Ok((seq, item))
 }
 
 // ---------------------------------------------------------------------------

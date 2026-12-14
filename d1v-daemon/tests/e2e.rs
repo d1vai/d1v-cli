@@ -2214,3 +2214,222 @@ async fn files_search_commands_and_compact_round_trip() {
     assert!(!text.contains("please remember these facts"));
     fx.daemon.shutdown(true).await;
 }
+
+/// Holds a turn open on an approval: "run the build" asks to run a command; anything
+/// else is answered with "ok".
+async fn held_turn_fixture() -> Fixture {
+    let responder: Responder = Arc::new(|body| {
+        if last_role(body) == "tool" {
+            return text_reply("Done.");
+        }
+        if last_of_role(body, "user").contains("run the build") {
+            unique_tool_reply("shell", json!({"command": "echo built"}))
+        } else {
+            text_reply("ok")
+        }
+    });
+    fixture_on(fake_model_with(responder, no_title()).await).await
+}
+
+async fn send_with(client: &mut Client, session_id: &str, text: &str, delivery: &str) -> String {
+    let sent = client
+        .call(
+            "sessions.send",
+            json!({"session_id": session_id, "text": text, "delivery": delivery}),
+        )
+        .await
+        .unwrap();
+    sent["inbox_id"].as_str().expect("an inbox id").to_string()
+}
+
+async fn pending(client: &mut Client, session_id: &str) -> Vec<Value> {
+    client
+        .call("inbox.list", json!({"session_id": session_id}))
+        .await
+        .unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn texts(items: &[Value]) -> Vec<&str> {
+    items
+        .iter()
+        .map(|item| item["text"].as_str().unwrap())
+        .collect()
+}
+
+fn user_message_seq(events: &[Value], text: &str) -> Option<u64> {
+    messages_from(events, "user")
+        .into_iter()
+        .find(|event| event["text"] == text)
+        .map(|event| event["seq"].as_u64().unwrap())
+}
+
+/// While a turn waits for approval, queued messages are listed in order; one is
+/// cancelled and never reaches the model, one is promoted and joins the running turn,
+/// the last waits for the next turn. Every change is announced with `inbox.changed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_messages_can_be_listed_cancelled_and_promoted_during_a_turn() {
+    let mut fx = held_turn_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Queue", "ask").await;
+    fx.client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert!(pending(&mut fx.client, &id).await.is_empty());
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "run the build"}),
+        )
+        .await
+        .unwrap();
+    let asked = fx.client.event("approval_requested").await;
+
+    let later = send_with(&mut fx.client, &id, "after the build, tidy up", "queue").await;
+    let dropped = send_with(&mut fx.client, &id, "never mind this one", "queue").await;
+    let urgent = send_with(&mut fx.client, &id, "use the release profile", "queue").await;
+    let notes = fx
+        .client
+        .notes_until(|frame| {
+            frame["method"] == "inbox.changed"
+                && frame["params"]["items"].as_array().unwrap().len() == 3
+        })
+        .await;
+    let changed = &notes.last().unwrap()["params"];
+    assert_eq!(changed["session_id"], id.as_str());
+    let items = pending(&mut fx.client, &id).await;
+    assert_eq!(changed["items"], Value::Array(items.clone()));
+    assert_eq!(
+        texts(&items),
+        [
+            "after the build, tidy up",
+            "never mind this one",
+            "use the release profile"
+        ]
+    );
+    for item in &items {
+        assert_eq!(item["delivery"], "queue", "{item}");
+        assert_eq!(item["source"]["kind"], "user", "{item}");
+        assert!(item["created_at"].as_i64().unwrap() > 0, "{item}");
+    }
+    assert_eq!(items[0]["id"], later.as_str());
+
+    // Cancel hands the item back and it is gone; a second cancel is too late.
+    let cancelled = fx
+        .client
+        .call("inbox.cancel", json!({"session_id": id, "id": dropped}))
+        .await
+        .unwrap();
+    assert_eq!(cancelled["text"], "never mind this one");
+    assert_eq!(cancelled["id"], dropped.as_str());
+    let notes = fx
+        .client
+        .notes_until(|frame| frame["method"] == "inbox.changed")
+        .await;
+    assert_eq!(
+        texts(notes.last().unwrap()["params"]["items"].as_array().unwrap()),
+        ["after the build, tidy up", "use the release profile"]
+    );
+    for (method, params) in [
+        ("inbox.cancel", json!({"session_id": id, "id": dropped})),
+        ("inbox.promote", json!({"session_id": id, "id": dropped})),
+        ("inbox.cancel", json!({"session_id": id, "id": "inb_nope"})),
+        ("inbox.promote", json!({"session_id": id, "id": "inb_nope"})),
+        (
+            "inbox.cancel",
+            json!({"session_id": "ses_nope", "id": later}),
+        ),
+        ("inbox.list", json!({"session_id": "ses_nope"})),
+    ] {
+        let error = fx.client.call(method, params).await.unwrap_err();
+        assert_eq!(error["code"], "not_found", "{method}: {error}");
+    }
+
+    // "Send now": the item becomes a steer message, still pending until the turn's
+    // next step.
+    let promoted = fx
+        .client
+        .call("inbox.promote", json!({"session_id": id, "id": urgent}))
+        .await
+        .unwrap();
+    assert_eq!(promoted["delivery"], "steer");
+    let items = pending(&mut fx.client, &id).await;
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item["delivery"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["queue", "steer"]
+    );
+
+    fx.client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": asked["approval"]["id"], "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+    let events = events_until(&mut fx.client, &id, "both turns", |events| {
+        turns_finished(events) == 2
+    })
+    .await;
+    let first_end = events
+        .iter()
+        .find(|event| event["type"] == "turn_finished")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    let tool_result = tool_results(&events)[0]["seq"].as_u64().unwrap();
+    let urgent_seq = user_message_seq(&events, "use the release profile").expect("promoted");
+    assert!(
+        tool_result < urgent_seq && urgent_seq < first_end,
+        "the promoted message joins the running turn: {events:#?}"
+    );
+    let later_seq = user_message_seq(&events, "after the build, tidy up").expect("queued");
+    assert!(later_seq > first_end, "{events:#?}");
+    assert!(user_message_seq(&events, "never mind this one").is_none());
+    settled(&mut fx.client, &id).await;
+    assert!(
+        fx.model
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|body| !request_text(body).contains("never mind this one"))
+    );
+    assert!(pending(&mut fx.client, &id).await.is_empty());
+    // The last announcement is the empty list.
+    let notes = fx
+        .client
+        .notes_until(|frame| {
+            frame["method"] == "inbox.changed"
+                && frame["params"]["items"].as_array().unwrap().is_empty()
+        })
+        .await;
+    assert!(!notes.is_empty());
+    fx.daemon.shutdown(true).await;
+}
+
+/// An idle session's message is taken at once, so its inbox lists empty and the id is
+/// too late to promote; a client that does not watch the session hears nothing about
+/// its inbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwatched_session_gets_no_inbox_notices_and_lists_an_empty_inbox_when_idle() {
+    let mut fx = composer_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Quiet", "ask").await;
+    let events = send_and_finish(&mut fx.client, &id, "hello").await;
+    assert!(user_message_seq(&events, "hello").is_some());
+    assert!(pending(&mut fx.client, &id).await.is_empty());
+    let error = fx
+        .client
+        .call("inbox.promote", json!({"session_id": id, "id": "inb_gone"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error["code"], "not_found");
+    while let Ok(frame) = fx.client.notes.try_recv() {
+        assert_ne!(frame["method"], "inbox.changed", "{frame}");
+    }
+    fx.daemon.shutdown(true).await;
+}

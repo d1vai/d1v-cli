@@ -292,6 +292,80 @@ fn inbox_steer_and_queue() {
 }
 
 #[test]
+fn pending_inbox_lists_cancels_and_promotes() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let a = new_session(&store, "a");
+    let b = new_session(&store, "b");
+    let q1 = store
+        .push_inbox(&a.id, MessageSource::User, "first", Delivery::Queue)
+        .unwrap();
+    let q2 = store
+        .push_inbox_with(
+            &a.id,
+            MessageSource::User,
+            "second",
+            Delivery::Queue,
+            MessageExtras {
+                attachments: Vec::new(),
+                mentions: vec![d1v_proto::Mention::File {
+                    path: "src/a.rs".into(),
+                    resolved_path: None,
+                    exists: Some(true),
+                }],
+            },
+        )
+        .unwrap();
+    let q3 = store
+        .push_inbox(&a.id, MessageSource::User, "third", Delivery::Queue)
+        .unwrap();
+    store
+        .push_inbox(&b.id, MessageSource::User, "for b", Delivery::Queue)
+        .unwrap();
+
+    // Listing does not take anything.
+    assert_eq!(
+        store.pending_inbox(&a.id).unwrap(),
+        vec![q1.clone(), q2.clone(), q3.clone()]
+    );
+    assert_eq!(store.pending_inbox(&a.id).unwrap().len(), 3);
+    assert!(store.pending_inbox("ses_none").unwrap().is_empty());
+
+    // Cancel returns the item with its extras; a second cancel, or another session's
+    // id, is not found.
+    assert_eq!(store.cancel_inbox(&a.id, &q2.id).unwrap(), q2);
+    assert!(matches!(
+        store.cancel_inbox(&a.id, &q2.id),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.cancel_inbox(&b.id, &q1.id),
+        Err(CoreError::NotFound(_))
+    ));
+
+    // Promote turns a queued item into a steer one, keeping its place.
+    let promoted = store.promote_inbox(&a.id, &q3.id).unwrap();
+    assert_eq!(promoted.delivery, Delivery::Steer);
+    assert_eq!(promoted.text, "third");
+    assert_eq!(
+        store.pending_inbox(&a.id).unwrap(),
+        vec![q1.clone(), promoted.clone()]
+    );
+    assert_eq!(store.take_inbox(&a.id, true).unwrap(), vec![promoted]);
+    // Taken items are gone for cancel and promote alike.
+    assert!(matches!(
+        store.promote_inbox(&a.id, &q3.id),
+        Err(CoreError::NotFound(_))
+    ));
+    assert_eq!(store.take_inbox(&a.id, false).unwrap(), vec![q1.clone()]);
+    assert!(matches!(
+        store.cancel_inbox(&a.id, &q1.id),
+        Err(CoreError::NotFound(_))
+    ));
+    assert!(store.pending_inbox(&a.id).unwrap().is_empty());
+    assert_eq!(store.pending_inbox(&b.id).unwrap().len(), 1);
+}
+
+#[test]
 fn tasks_round_trip_filter_and_prune() {
     let store = SqliteStore::open_in_memory().unwrap();
     let running = task("task_1", "ses_a", TaskState::Running, None);
@@ -967,6 +1041,21 @@ fn queries_use_indexes() {
             "sessions_with_inbox".into(),
             SQL_SESSIONS_WITH_INBOX.into(),
             vec![],
+        ),
+        (
+            "pending_inbox".into(),
+            SQL_PENDING_INBOX.into(),
+            vec![text("s")],
+        ),
+        (
+            "cancel_inbox".into(),
+            SQL_CANCEL_INBOX.into(),
+            vec![text("s"), text("i")],
+        ),
+        (
+            "promote_inbox".into(),
+            SQL_PROMOTE_INBOX.into(),
+            vec![text("s"), text("i"), text("steer")],
         ),
         ("task".into(), SQL_TASK.into(), vec![text("t")]),
         (

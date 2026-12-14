@@ -150,8 +150,9 @@ Wire additions (protocol 1, additive): `MessageSource::Session` gains an optiona
 
 Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash commands
 (`commands.list` / `commands.expand`), `sessions.fork`, side questions
-(`sessions.side`), linked subtasks (`sessions.create` with `report_to`) and
-`sessions.compact`. The wire contract, with the exact shapes, is
+(`sessions.side`), linked subtasks (`sessions.create` with `report_to`),
+`sessions.compact` and pending messages (`inbox.list` / `inbox.cancel` /
+`inbox.promote`, notification `inbox.changed`). The wire contract, with the exact shapes, is
 [composer-protocol.md](composer-protocol.md).
 
 - Pictures and PDFs are copied into `<home>/attachments/<session_id>/` at send time and

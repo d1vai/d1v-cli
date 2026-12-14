@@ -123,6 +123,7 @@ impl Daemon {
         let sqlite = Arc::new(SqliteStore::open(&paths)?);
         let store: Arc<dyn Store> = sqlite.clone();
         let hub = Hub::new();
+        hub.set_store(store.clone());
         let waker = Arc::new(LateWaker::default());
         let supervisor = Supervisor::from_store(
             paths.clone(),

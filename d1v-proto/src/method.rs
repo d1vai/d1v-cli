@@ -48,6 +48,12 @@ pub mod methods {
     pub const SESSIONS_FORK: &str = "sessions.fork";
     pub const SESSIONS_SIDE: &str = "sessions.side";
     pub const SESSIONS_COMPACT: &str = "sessions.compact";
+    /// Params: [`crate::SessionRef`]; result: [`crate::InboxListResult`].
+    pub const INBOX_LIST: &str = "inbox.list";
+    /// Params: [`crate::InboxItemRef`]; result: the removed [`crate::InboxEntry`].
+    pub const INBOX_CANCEL: &str = "inbox.cancel";
+    /// Params: [`crate::InboxItemRef`]; result: the [`crate::InboxEntry`], now `steer`.
+    pub const INBOX_PROMOTE: &str = "inbox.promote";
 }
 
 pub mod notifications {
@@ -59,6 +65,8 @@ pub mod notifications {
     pub const SESSION_CHANGED: &str = "session.changed";
     /// Params: [`crate::TaskInfo`].
     pub const TASK_CHANGED: &str = "task.changed";
+    /// Params: [`crate::InboxChanged`].
+    pub const INBOX_CHANGED: &str = "inbox.changed";
 }
 
 pub mod provider {

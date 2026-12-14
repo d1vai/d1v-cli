@@ -3,16 +3,16 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 
-use d1v_core::{CancellationToken, CoreError, EventSink, Result};
+use d1v_core::{CancellationToken, CoreError, EventSink, Result, Store};
 use d1v_proto::{
-    Event, Frame, JsonRpc, Notification, Request, RpcError, SessionInfo, StreamDelta, TaskInfo,
-    notifications,
+    Event, Frame, InboxChanged, InboxEntry, JsonRpc, Notification, Request, RpcError, SessionInfo,
+    StreamDelta, TaskInfo, notifications,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -140,11 +140,22 @@ impl Conn {
 pub struct Hub {
     conns: RwLock<HashMap<u64, Arc<Conn>>>,
     next_conn: AtomicU64,
+    /// Where `inbox.changed` reads the pending list; unset in hubs without a store.
+    store: OnceLock<Arc<dyn Store>>,
+    /// Held while one `inbox.changed` is read and queued, so a list read after a later
+    /// change is always queued after one read before it: the last notification a
+    /// client gets is the current list.
+    inbox_order: Mutex<()>,
 }
 
 impl Hub {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Lets the hub read pending inbox items for `inbox.changed`.
+    pub fn set_store(&self, store: Arc<dyn Store>) {
+        let _ = self.store.set(store);
     }
 
     pub fn open(&self) -> (Arc<Conn>, mpsc::Receiver<String>) {
@@ -207,6 +218,33 @@ impl EventSink for Hub {
         self.each(|conn| {
             if conn.said_hello() {
                 conn.notify(notifications::TASK_CHANGED, task);
+            }
+        });
+    }
+
+    fn inbox_changed(&self, session_id: &str) {
+        let Some(store) = self.store.get() else {
+            return;
+        };
+        let _order = self.inbox_order.lock().unwrap();
+        // Nobody listening to the session: skip the read.
+        if !self.can_ask(session_id) {
+            return;
+        }
+        let items = match store.pending_inbox(session_id) {
+            Ok(items) => items.into_iter().map(InboxEntry::from).collect(),
+            Err(error) => {
+                tracing::warn!(session_id, %error, "could not list the inbox");
+                return;
+            }
+        };
+        let changed = InboxChanged {
+            session_id: session_id.to_string(),
+            items,
+        };
+        self.each(|conn| {
+            if conn.wants_session(session_id) {
+                conn.notify(notifications::INBOX_CHANGED, &changed);
             }
         });
     }

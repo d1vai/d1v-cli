@@ -593,6 +593,7 @@ impl Supervisor {
             self.sink.event(&event);
         }
         if let Some(session) = &target {
+            self.sink.inbox_changed(session);
             self.waker.wake(session);
         }
     }

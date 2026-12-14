@@ -28,6 +28,9 @@ pub trait EventSink: Send + Sync {
     fn delta(&self, delta: &StreamDelta);
     fn session_changed(&self, session: &SessionInfo);
     fn task_changed(&self, task: &TaskInfo);
+    /// The session's pending inbox changed: an item was added, taken, cancelled or
+    /// promoted. Implementations that tell clients read the list themselves.
+    fn inbox_changed(&self, _session_id: &str) {}
 }
 
 /// Asks the user. Implementations write the request and the answer to the session log,

@@ -215,6 +215,33 @@
       `testTaskChangedPipelineRealTime`, which passed on rerun.
     - Not yet: tried against a real Ollama / LM Studio / vLLM server; Anthropic-protocol
       LAN servers are untested offline (code path unchanged).
+  - [x] Pending messages (wire additive, `PROTOCOL_VERSION` 1; contract in
+    `docs/local-daemon/composer-protocol.md` section 9): `inbox.list`, `inbox.cancel`
+    (returns the item; `not_found` once a turn took it), `inbox.promote` ("Send now":
+    `queue` → `steer` in place, wakes an idle session), notification `inbox.changed
+    {session_id, items}` to the session's subscribers after every push, take, cancel and
+    promote (`EventSink::inbox_changed`, read and queued under one hub lock so the last one
+    is current; sent after the `message` events of a take); `sessions.send` answers
+    `{inbox_id}`. No schema change.
+    - Evidence: `cargo test --workspace` (778 passed, 0 failed, 1 ignored). New: proto
+      `pending_items_on_the_wire`; store `pending_inbox_lists_cancels_and_promotes` and the
+      three new statements in `queries_use_indexes`; two end-to-end tests in
+      `d1v-daemon/tests/e2e.rs` over the real socket:
+      `pending_messages_can_be_listed_cancelled_and_promoted_during_a_turn` (a turn held on
+      an approval; three queued items listed in order and announced; the cancelled one
+      never reaches the model or the log; the promoted one lands between the tool result
+      and the first `turn_finished`; the last queued one starts the second turn; unknown
+      ids and sessions are `not_found`; the last `inbox.changed` is empty) and
+      `an_unwatched_session_gets_no_inbox_notices_and_lists_an_empty_inbox_when_idle`. The
+      e2e suite (26 tests) ran 5 times in a row without a failure.
+    - App side (d1vai_app, uncommitted): pending rows under the transcript (dimmed dashed
+      bubble, "Queued" / "Sending…"), always-visible Send now, Cancel and edit (text back
+      into the composer before any started draft), Copy; silent on a daemon without
+      `inbox.list`. `xcodebuild test` (Direct flags, real `d1vd`) ran 602 tests, 19
+      skipped, 0 failed, including `testQueuedMessagesCanBeCancelledAndSentNow` against a
+      real daemon, 5 new store tests in `LocalAgentStoreTests` and
+      `testInboxShapesRoundTrip`; the iOS Simulator build succeeds. Not yet looked at in
+      the running app.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not

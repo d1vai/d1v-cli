@@ -339,6 +339,8 @@ impl Agent {
                 },
             );
         }
+        // After the `message` events, so a client never sees the item in neither place.
+        self.services.sink.inbox_changed(session_id);
         let side = self
             .services
             .store
@@ -751,6 +753,7 @@ impl Agent {
             if run.is_main() {
                 match self.services.store.take_inbox(&run.session_id, true) {
                     Ok(items) => {
+                        let took = !items.is_empty();
                         for item in items {
                             if item.source.can_authorize() {
                                 repeats.reset();
@@ -765,6 +768,9 @@ impl Agent {
                                     mentions: item.mentions,
                                 },
                             );
+                        }
+                        if took {
+                            self.services.sink.inbox_changed(&run.session_id);
                         }
                     }
                     Err(error) => tracing::warn!(%error, "could not read steer messages"),

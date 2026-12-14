@@ -159,6 +159,34 @@ pub trait Inbox {
     fn take_inbox(&self, session_id: &str, steer_only: bool) -> Result<Vec<InboxItem>>;
     /// Sessions that have pending items.
     fn sessions_with_inbox(&self) -> Result<Vec<SessionId>>;
+    /// The session's pending items, oldest first, without taking them.
+    fn pending_inbox(&self, _session_id: &str) -> Result<Vec<InboxItem>> {
+        Ok(Vec::new())
+    }
+    /// Removes one pending item and returns it. `NotFound` when it is not (or no longer)
+    /// pending: a turn took it first.
+    fn cancel_inbox(&self, _session_id: &str, id: &str) -> Result<InboxItem> {
+        Err(crate::CoreError::NotFound(format!("pending message {id}")))
+    }
+    /// Sets a pending item's delivery to `Steer`, so a running turn takes it before its
+    /// next step. `NotFound` as in [`Inbox::cancel_inbox`].
+    fn promote_inbox(&self, _session_id: &str, id: &str) -> Result<InboxItem> {
+        Err(crate::CoreError::NotFound(format!("pending message {id}")))
+    }
+}
+
+impl From<InboxItem> for d1v_proto::InboxEntry {
+    fn from(item: InboxItem) -> Self {
+        Self {
+            id: item.id,
+            text: item.text,
+            delivery: item.delivery,
+            source: item.source,
+            created_at: item.created_at,
+            attachments: item.attachments,
+            mentions: item.mentions,
+        }
+    }
 }
 
 /// A task as stored: what clients see plus what the supervisor needs to find the
