@@ -149,6 +149,8 @@
       `bad_sends_and_unknown_sessions_are_refused`,
       `a_side_question_answers_without_touching_or_waking_the_parent`,
       `a_fork_continues_with_the_source_history`,
+      `a_fork_from_an_earlier_turn_leaves_out_what_came_after` (`sessions.fork` takes an
+      optional `through_seq`: "Fork from here"),
       `a_linked_subtask_is_told_to_report_and_its_parent_hears_when_it_ends`,
       `files_search_commands_and_compact_round_trip`. The e2e suite (23 tests) ran 13
       times in a row without a failure.

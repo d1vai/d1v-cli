@@ -9,7 +9,10 @@ use std::{
 
 #[test]
 fn d1vd_stops_on_sigterm_when_started_with_it_blocked() {
-    let root = tempfile::Builder::new().prefix("d1v-sig").tempdir_in("/tmp").unwrap();
+    let root = tempfile::Builder::new()
+        .prefix("d1v-sig")
+        .tempdir_in("/tmp")
+        .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_d1vd"));
     command
         .env("D1V_LOCAL_HOME", root.path())

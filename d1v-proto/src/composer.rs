@@ -144,6 +144,10 @@ pub struct SessionsForkParams {
     pub session_id: SessionId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Fork from this point: only the source's events up to this sequence number are
+    /// copied ("Fork from here" on an earlier answer). Without it, the whole history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_seq: Option<u64>,
 }
 
 /// `sessions.side`. Result: the side session's `SessionInfo`.

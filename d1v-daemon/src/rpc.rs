@@ -560,6 +560,7 @@ impl Rpc {
                             ..NewSession::default()
                         },
                         note,
+                        params.through_seq,
                     )
                     .await?;
                 reply(session)
@@ -592,6 +593,7 @@ impl Rpc {
                             ..NewSession::default()
                         },
                         note,
+                        None,
                     )
                     .await?;
                 store.push_inbox(&session.id, source_of(conn), &question, Delivery::Queue)?;
@@ -619,14 +621,19 @@ impl Rpc {
 impl Rpc {
     /// A session seeded with `source`'s history (see `d1v_agent::fork`): same folder,
     /// provider, model and effort, a copy of the history the model sees, then `note`.
+    /// With `through_seq`, only the source's events up to that sequence number count.
     async fn seeded_session(
         &self,
         source: &SessionInfo,
         new: NewSession,
         note: d1v_proto::EventBody,
+        through_seq: Option<u64>,
     ) -> Result<SessionInfo> {
         let store = self.services.store.clone();
-        let events = store.events(&source.id, 0, 0)?;
+        let mut events = store.events(&source.id, 0, 0)?;
+        if let Some(through_seq) = through_seq {
+            events.retain(|event| event.seq <= through_seq);
+        }
         let mut seed = d1v_agent::fork::seed(&events);
         let seeded_through = seed.len() as u64;
         seed.push((vec!["main".to_string()], note));

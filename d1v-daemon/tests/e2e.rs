@@ -1964,6 +1964,30 @@ async fn a_side_question_answers_without_touching_or_waking_the_parent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_fork_from_an_earlier_turn_leaves_out_what_came_after() {
+    let mut fx = composer_fixture().await;
+    let source = create_session(&mut fx.client, &fx.project, "Names", "accept_edits").await;
+    let first = send_and_finish(&mut fx.client, &source, "my name is Ada").await;
+    let through = first.last().unwrap()["seq"].as_u64().unwrap();
+    send_and_finish(&mut fx.client, &source, "my dog is called Byron").await;
+
+    let fork = fx
+        .client
+        .call(
+            "sessions.fork",
+            json!({"session_id": source, "through_seq": through}),
+        )
+        .await
+        .unwrap();
+    let fork_id = fork["id"].as_str().unwrap().to_string();
+    let events = all_events(&mut fx.client, &fork_id).await;
+    assert_eq!(turns_finished(&events), 1, "only the first turn is copied");
+    let copied = serde_json::to_string(&events).unwrap();
+    assert!(copied.contains("my name is Ada"));
+    assert!(!copied.contains("Byron"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_fork_continues_with_the_source_history() {
     let mut fx = composer_fixture().await;
     let source = create_session(&mut fx.client, &fx.project, "Names", "accept_edits").await;
