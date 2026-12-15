@@ -48,6 +48,10 @@ pub enum Error {
     #[error("invalid base URL from {}: {} ({cause})", url.source(), url.as_str())]
     InvalidBaseUrl { url: BaseUrl, cause: String },
 
+    /// d1v Jobs Worker error or a local check before calling it.
+    #[error(transparent)]
+    Jobs(#[from] crate::jobs::JobsError),
+
     /// IO error.
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -86,6 +90,7 @@ impl Error {
             Self::Interrupted => Self::EXIT_INTERRUPTED,
             Self::RemoteExit(code) => u8::try_from(*code).unwrap_or(1).max(1),
             Self::Api(e) if e.is_network() => Self::EXIT_NETWORK,
+            Self::Jobs(e) if e.is_network() => Self::EXIT_NETWORK,
             _ => 1,
         }
     }
@@ -104,6 +109,7 @@ impl Error {
             Self::Api(_) => "api_client",
             Self::Config(_) | Self::InvalidBaseUrl { .. } => "config",
             Self::Token(_) => "token_storage",
+            Self::Jobs(e) => e.kind(),
             Self::Io(_) => "io",
             _ => "other",
         }
@@ -112,16 +118,20 @@ impl Error {
     /// Structured error object printed with `--format json`, so agents can branch on fields
     /// instead of parsing the message.
     pub fn to_json(&self) -> serde_json::Value {
-        let (code, status) = match self {
-            Self::Api(APIError::Api(err)) => (Some(err.code.raw()), None),
-            Self::Api(APIError::HttpStatus(err)) => (None, Some(err.status.as_u16())),
-            _ => (None, None),
+        use serde_json::{Value, json};
+        let (code, status, details) = match self {
+            Self::Api(APIError::Api(err)) => (json!(err.code.raw()), None, None),
+            Self::Api(APIError::HttpStatus(err)) => (Value::Null, Some(err.status.as_u16()), None),
+            // d1v Jobs codes are strings (`HOST_NOT_ALLOWED`, `PLAN_LIMIT`, ...).
+            Self::Jobs(err) => (json!(err.code()), err.status(), err.details()),
+            _ => (Value::Null, None, None),
         };
-        serde_json::json!({
+        json!({
             "error": self.localize().to_string(),
             "kind": self.kind(),
             "code": code,
             "status": status,
+            "details": details,
             "hint": self.hint(),
             "exit_code": self.exit_code_raw(),
         })
@@ -149,6 +159,7 @@ impl Error {
             }),
             Self::Api(APIError::Url(_)) | Self::Config(_) => Some(t!("hint-config")),
             Self::Token(_) => Some(t!("hint-token-storage")),
+            Self::Jobs(err) => err.hint(),
             _ => None,
         }
     }

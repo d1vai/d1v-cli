@@ -19,7 +19,7 @@ record = ["d1v-api/record"]
 mock = ["d1v-api/mock"]
 
 [dependencies]
-d1v-api = { version = "0.1.16", path = "../d1v-api" }
+d1v-api = { version = "0.1.17", path = "../d1v-api" }
 anstyle = "1.0"
 anstream = "1.0"
 anyhow = "1.0"
@@ -73,6 +73,7 @@ d1v-proto.workspace = true
 d1v-chrome.workspace = true
 
 [dev-dependencies]
+httpmock = "0.8"
 indoc = "2"
 tempfile = "3"
 

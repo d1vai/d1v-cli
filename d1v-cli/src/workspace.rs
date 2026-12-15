@@ -705,7 +705,7 @@ async fn sync_cloud_env(ctx: &Context, root: &Path, project_id: &str) -> Result<
     merge_provisioned_env(root, &variables)
 }
 
-fn parse_env_content(content: &str) -> HashMap<String, String> {
+pub(crate) fn parse_env_content(content: &str) -> HashMap<String, String> {
     content
         .lines()
         .filter_map(|raw_line| {

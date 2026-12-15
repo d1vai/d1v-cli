@@ -26,6 +26,7 @@ impl Localize for Error {
                 source = url.source().to_string(),
                 value = url.as_str()
             ),
+            Self::Jobs(err) => err.to_string(),
             Self::Io(_) | Self::Other(_) => format!("{self:#}"),
         }
     }

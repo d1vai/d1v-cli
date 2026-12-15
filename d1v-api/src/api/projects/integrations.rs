@@ -21,6 +21,7 @@ struct EnsureProjectIntegrationsRequest {
     resend: bool,
     analytics: bool,
     d1v_login: bool,
+    jobs: bool,
 }
 
 #[skip_serializing_none]
@@ -50,6 +51,9 @@ pub struct EnsureProjectIntegrationsResponse {
     pub analytics: EnsureProjectIntegrationStatus,
     #[serde(default = "default_integration_status")]
     pub d1v_login: EnsureProjectIntegrationStatus,
+    /// d1v Jobs (delayed HTTP callbacks and crons): D1V_JOBS_API_URL, D1V_JOBS_TOKEN, D1V_CRON_SECRET
+    #[serde(default = "default_integration_status")]
+    pub jobs: EnsureProjectIntegrationStatus,
     #[serde(default)]
     pub errors: Vec<String>,
 }
@@ -115,6 +119,7 @@ impl ProjectIntegrations {
         resend: bool,
         analytics: bool,
         #[builder(default)] d1v_login: bool,
+        #[builder(default)] jobs: bool,
     ) -> Result<EnsureProjectIntegrationsResponse, Error> {
         self.client
             .post(format!(
@@ -129,6 +134,7 @@ impl ProjectIntegrations {
                 resend,
                 analytics,
                 d1v_login,
+                jobs,
             })
             .ok()
             .await

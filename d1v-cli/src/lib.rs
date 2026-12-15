@@ -14,6 +14,7 @@ pub mod error;
 pub mod expose;
 pub mod github;
 pub mod i18n;
+pub mod jobs;
 pub mod localize;
 pub mod logging;
 pub mod node;

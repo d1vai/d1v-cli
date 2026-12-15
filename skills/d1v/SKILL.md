@@ -114,11 +114,12 @@ reference: https://www.d1v.ai/docs/environment
 | `STORAGE_BASE_URL`, `STORAGE_API_KEY`, `STORAGE_PUBLIC_BASE_URL` | d1v storage | Templates ship `uploadFile()` in `app/services/storage.server.ts`. Guide: https://storage.d1v.ai/docs/upload.md |
 | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Email | Resend SDK. |
 | `D1V_OAUTH_ISSUER`, `D1V_OAUTH_CLIENT_ID`, `D1V_OAUTH_CLIENT_SECRET`, `D1V_OAUTH_APP_ORIGINS` | "Sign in with d1v" | OAuth/OIDC client; templates already wire it. |
+| `D1V_JOBS_API_URL` (ends in `/v1`), `D1V_JOBS_TOKEN`, `D1V_CRON_SECRET` | d1v Jobs | Delayed callbacks and crons; see "Scheduled callbacks" below. |
 
 Turn on a missing service for an existing project (idempotent):
 
 ```bash
-d1v project ensure database pay pai storage email d1v-login --project-id <project_id> --format json
+d1v project ensure database pay pai storage email d1v-login jobs --project-id <project_id> --format json
 d1v pull   # or: d1v init . --project-id <project_id> to refresh .env
 ```
 
@@ -130,6 +131,74 @@ or a database to a project that did not have one.
 The default list output keeps sensitive values redacted. Do not use `--reveal`,
 `env get --reveal`, or `env export` unless the user explicitly asks for the
 secret material and has provided a safe destination outside version control.
+
+## Scheduled callbacks (d1v Jobs)
+
+d1v Jobs (`https://jobs.d1v.ai`) calls your app's HTTP routes later. Pick:
+
+- **Delayed job**: one call at a time or after a delay, retried until a 2xx
+  (reminders, follow-ups, "expire this in 24 h"). Schedule it from server code
+  with `POST $D1V_JOBS_API_URL/jobs` (`path`, `delay_seconds` or `run_at`,
+  `body`, `idempotency_key`). Spec: https://jobs.d1v.ai/openapi.json
+- **Cron**: the same route on a schedule (cleanup, digests, syncs). Declare it
+  in `d1v.json`.
+- **Neither**: work that finishes within the request, or that a user action
+  already triggers. Do not add jobs for that.
+
+```bash
+d1v project ensure jobs --format json   # D1V_JOBS_API_URL, D1V_JOBS_TOKEN, D1V_CRON_SECRET
+d1v pull                                # refresh .env
+```
+
+`D1V_JOBS_TOKEN` is a test token (`jobs_test_…`, calls the development URL,
+1,000 free deliveries a day) in dev and preview, and a live one in production.
+`D1V_CRON_SECRET` signs every delivery. Both are server-side secrets.
+
+`d1v.json` at the project root, then sync (replaces only crons from `d1v.json`;
+dashboard/API crons are kept):
+
+```json
+{ "crons": [
+  { "name": "cleanup", "path": "/api/cron/cleanup", "schedule": "*/5 * * * *" },
+  { "name": "digest", "path": "/api/cron/digest", "schedule": "0 9 * * 1", "timezone": "Asia/Shanghai" }
+] }
+```
+
+```bash
+d1v cron sync --dry-run --format json   # validate + diff
+d1v cron sync --format json             # prints created / updated / deleted
+```
+
+Schedules: 5-field cron, `@hourly|@daily|@weekly|@monthly`, or `every 5m`.
+Optional per cron: `target` (`production`|`development`), `method`
+(`POST`|`GET`), `body`, `retry` (default false: one attempt). Also
+`d1v cron ls|add|update|rm|run`.
+
+Every route that receives a delivery must:
+
+1. Verify it: `Authorization: Bearer $D1V_CRON_SECRET`, or `X-D1V-Signature:
+   t=<unix>,v1=<hex>` where `v1 = HMAC-SHA256(D1V_CRON_SECRET, t + "." + rawBody)`
+   and `|now - t| <= 300`. Reject otherwise with 401.
+2. Be idempotent: delivery is at least once; dedupe on `X-D1V-Job-Id`.
+3. Return 2xx on success. Non-2xx or a timeout (30 s) is retried; `410 Gone`
+   stops retries. Redirects count as failures.
+
+Test loop (uses the test token; the route must be deployed at the development
+URL, e.g. after `d1v deploy preview`):
+
+```bash
+d1v jobs schedule --path /api/jobs/remind --delay 10s --body '{"id":1}' --format json
+d1v cron logs --format json                  # status, error, responseSnippet per attempt
+d1v cron logs --status failed --format json
+d1v jobs get <job_id> --format json          # also: ls, cancel <id|--key>, replay <id>
+```
+
+The token comes from `--token`, `D1V_JOBS_TOKEN`, `.env.local`, `.env`, or the
+project env (logged in). Worker errors in JSON mode have `kind: "jobs_api"`
+and string codes: `HOST_NOT_ALLOWED` (`details.allowedHosts`), `PLAN_LIMIT`
+(`details.limit/value/plan`), `TEST_QUOTA_EXCEEDED`/`RATE_LIMITED`
+(`details.retry_after`), `UNAUTHORIZED`; `JOBS_TOKEN_MISSING` means run
+`d1v project ensure jobs`. Do not retry `PLAN_LIMIT` or `QUOTA_EXCEEDED`.
 
 ## Deployments
 
@@ -179,11 +248,11 @@ With `--format json`, failures print one JSON object to stderr and exit
 non-zero, including invalid arguments:
 
 ```json
-{"error": "...", "kind": "api", "code": 404, "status": null, "hint": null, "exit_code": 1}
+{"error": "...", "kind": "api", "code": 404, "status": null, "details": null, "hint": null, "exit_code": 1}
 ```
 
 Branch on `kind` (`usage`, `not_logged_in`, `token_expired`, `api`,
-`http_status`, `network`, `config`, ...) and `code`, not on the message text.
+`http_status`, `network`, `config`, `jobs_api`, `validation`, ...) and `code`, not on the message text.
 Exit codes: 2 usage/canceled, 3 network, 4 not logged in.
 
 ## Efficient agent loop

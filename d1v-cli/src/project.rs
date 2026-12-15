@@ -109,6 +109,9 @@ pub enum EnsureTarget {
     /// "Sign in with d1v" OAuth client: D1V_OAUTH_*
     #[value(name = "d1v-login", alias = "login", alias = "oauth")]
     D1vLogin,
+    /// d1v Jobs (delayed HTTP callbacks and crons): D1V_JOBS_API_URL, D1V_JOBS_TOKEN, D1V_CRON_SECRET
+    #[value(alias = "cron", alias = "scheduler")]
+    Jobs,
 }
 
 #[derive(Args)]
@@ -359,6 +362,7 @@ impl crate::text::Render for ProjectEnsureView<'_> {
                 "d1v login",
                 Some(&render_ensure_status(&self.result.d1v_login)),
             ),
+            field_opt("Jobs", Some(&render_ensure_status(&self.result.jobs))),
         ])
         .indent(2)
         .render(ctx)?;
@@ -568,6 +572,7 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
             let mut email = false;
             let mut analytics = false;
             let mut d1v_login = false;
+            let mut jobs = false;
             for target in args.targets {
                 match target {
                     EnsureTarget::Database => database = true,
@@ -577,6 +582,7 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
                     EnsureTarget::Email => email = true,
                     EnsureTarget::Analytics => analytics = true,
                     EnsureTarget::D1vLogin => d1v_login = true,
+                    EnsureTarget::Jobs => jobs = true,
                 }
             }
 
@@ -592,6 +598,7 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
                 .resend(email)
                 .analytics(analytics)
                 .d1v_login(d1v_login)
+                .jobs(jobs)
                 .call()
                 .await?;
 

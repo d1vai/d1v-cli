@@ -289,7 +289,8 @@ async fn ensure_project_integrations_includes_all_environment_services() {
             .header("content-type", "application/json")
             .json_body(json!({
                 "newapi": true, "storage": true, "pay": false,
-                "database": true, "resend": true, "analytics": false
+                "database": true, "resend": true, "analytics": false,
+                "d1v_login": false, "jobs": true
             }));
         then.status(200).header("content-type", "application/json").json_body(json!({
             "code": 0, "msg": "success", "data": {
@@ -299,7 +300,8 @@ async fn ensure_project_integrations_includes_all_environment_services() {
                 "pay": {"requested": false, "status": "not_requested", "changed": false, "message": "ok"},
                 "database": {"requested": true, "status": "enabled", "changed": true, "message": "ok"},
                 "resend": {"requested": true, "status": "enabled", "changed": true, "message": "ok"},
-                "analytics": {"requested": false, "status": "not_requested", "changed": false, "message": "ok"}
+                "analytics": {"requested": false, "status": "not_requested", "changed": false, "message": "ok"},
+                "jobs": {"requested": true, "status": "enabled", "changed": true, "message": "ok"}
             }
         }));
     });
@@ -314,12 +316,15 @@ async fn ensure_project_integrations_includes_all_environment_services() {
         .database(true)
         .resend(true)
         .analytics(false)
+        .jobs(true)
         .call()
         .await
         .unwrap();
 
     assert!(result.errors.is_empty());
     assert_eq!(result.resend.status, "enabled");
+    assert_eq!(result.jobs.status, "enabled");
+    assert_eq!(result.d1v_login.status, "unknown");
     mock.assert();
 }
 

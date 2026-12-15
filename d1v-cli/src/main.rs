@@ -14,7 +14,7 @@ use d1v_cli::error::Result;
 use d1v_cli::output::{Format, Output, format_duration};
 use d1v_cli::{
     BaseUrlCandidate, Context, agent, api_key, auth, base_url, config, db, debug, deploy, env,
-    expose, github, i18n, logging, node, project, runtime_install, session, shell, skill, t,
+    expose, github, i18n, jobs, logging, node, project, runtime_install, session, shell, skill, t,
     upgrade, user, workspace,
 };
 // The local daemon is Unix-only (process groups, Unix sockets).
@@ -81,6 +81,9 @@ fn should_load_token(command: Option<&Command>, quick_deploy: bool) -> bool {
                     command: AuthCommand::Status
                 }
             ) || command.requires_auth()
+                // d1v Jobs uses its own token; the d1v credential is only needed to read
+                // D1V_JOBS_TOKEN from the project env when it is not set locally.
+                || matches!(command, Command::Cron(..) | Command::Jobs(..))
         })
 }
 
@@ -133,6 +136,10 @@ enum Command {
         #[command(subcommand)]
         command: env::EnvCommand,
     },
+    /// Manage project crons on d1v Jobs (scheduled HTTP callbacks, d1v.json)
+    Cron(jobs::cron::CronArgs),
+    /// Manage one-off delayed callbacks on d1v Jobs
+    Jobs(jobs::job::JobsArgs),
     /// Manage API keys
     ApiKey {
         #[command(subcommand)]
@@ -215,6 +222,7 @@ impl Command {
             | Command::Env { .. }
             | Command::ApiKey { .. } => true,
             Command::Expose(..) => false,
+            Command::Cron(..) | Command::Jobs(..) => false,
             // `init` remains usable without authentication for a local-only
             // binding, but needs a loaded credential before its optional cloud
             // import/environment flow can validate it.
@@ -367,6 +375,8 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
         Command::Exec(args) => shell::run_exec(&ctx, args).await,
         Command::Env { command } => env::run(&ctx, command).await,
         Command::ApiKey { command } => api_key::run(&ctx, command).await,
+        Command::Cron(args) => jobs::cron::run(&ctx, args).await,
+        Command::Jobs(args) => jobs::job::run(&ctx, args).await,
         Command::Agent { command } => agent::run(&ctx, command).await,
         #[cfg(unix)]
         Command::Daemon { command } => daemon::run(&ctx, command).await,
