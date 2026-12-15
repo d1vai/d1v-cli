@@ -190,6 +190,14 @@ impl Output {
         }
     }
 
+    /// Writes a structured JSON error object to stderr (used with `--format json`).
+    pub fn json_error(&self, value: &serde_json::Value) {
+        let mut out = self.auto(io::stderr());
+        if let Err(write_err) = Self::write_json(&mut out, value) {
+            tracing::warn!(%write_err, "failed to write error");
+        }
+    }
+
     pub fn hint(&self, message: &str) {
         if let Err(write_err) = self.hint_to(io::stderr(), message) {
             tracing::warn!(%write_err, "failed to write hint");

@@ -419,14 +419,52 @@ fn base_url_candidate(matches: &ArgMatches) -> BaseUrlCandidate {
     }
 }
 
+/// True when the raw arguments ask for JSON output, so parse errors can be JSON too.
+fn wants_json_output(args: &[String]) -> bool {
+    args.windows(2)
+        .any(|pair| matches!(pair[0].as_str(), "--format" | "-f") && pair[1] == "json")
+        || args.iter().any(|arg| arg == "--format=json")
+        || std::env::var("D1V_FORMAT").is_ok_and(|value| value == "json")
+}
+
 fn parse_cli() -> (Cli, BaseUrlCandidate) {
-    let matches = Cli::command().get_matches();
+    let args: Vec<String> = std::env::args().collect();
+    let matches = match Cli::command().try_get_matches_from(&args) {
+        Ok(matches) => matches,
+        Err(err) => exit_with_parse_error(err, &args),
+    };
     let base_url = base_url_candidate(&matches);
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
-        Err(err) => err.exit(),
+        Err(err) => exit_with_parse_error(err, &args),
     };
     (cli, base_url)
+}
+
+fn exit_with_parse_error(err: clap::Error, args: &[String]) -> ! {
+    use clap::error::ErrorKind;
+    let is_help = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if is_help || !wants_json_output(args) {
+        err.exit();
+    }
+    let value = serde_json::json!({
+        "error": err.render().to_string().trim(),
+        "kind": "usage",
+        "code": null,
+        "status": null,
+        "hint": "Run the command with --help to see valid arguments.",
+        "exit_code": 2,
+    });
+    eprintln!(
+        "{}",
+        serde_json::to_string_pretty(&value).unwrap_or_default()
+    );
+    std::process::exit(2);
 }
 
 #[tokio::main]

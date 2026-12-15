@@ -75,14 +75,56 @@ impl Error {
     const EXIT_INTERRUPTED: u8 = 130;
 
     pub fn exit_code(&self) -> ExitCode {
+        ExitCode::from(self.exit_code_raw())
+    }
+
+    /// Numeric exit code, also reported in `--format json` errors.
+    pub fn exit_code_raw(&self) -> u8 {
         match self {
-            Self::NotLoggedIn | Self::TokenExpired => ExitCode::from(Self::EXIT_NOT_LOGGED_IN),
-            Self::Canceled => ExitCode::from(Self::EXIT_CANCELED),
-            Self::Interrupted => ExitCode::from(Self::EXIT_INTERRUPTED),
-            Self::RemoteExit(code) => ExitCode::from(u8::try_from(*code).unwrap_or(1).max(1)),
-            Self::Api(e) if e.is_network() => ExitCode::from(Self::EXIT_NETWORK),
-            _ => ExitCode::FAILURE,
+            Self::NotLoggedIn | Self::TokenExpired => Self::EXIT_NOT_LOGGED_IN,
+            Self::Canceled => Self::EXIT_CANCELED,
+            Self::Interrupted => Self::EXIT_INTERRUPTED,
+            Self::RemoteExit(code) => u8::try_from(*code).unwrap_or(1).max(1),
+            Self::Api(e) if e.is_network() => Self::EXIT_NETWORK,
+            _ => 1,
         }
+    }
+
+    /// Stable machine-readable error category for `--format json`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "not_logged_in",
+            Self::TokenExpired => "token_expired",
+            Self::Canceled => "canceled",
+            Self::Interrupted => "interrupted",
+            Self::RemoteExit(_) => "remote_exit",
+            Self::Api(APIError::Api(_)) => "api",
+            Self::Api(APIError::HttpStatus(_)) => "http_status",
+            Self::Api(e) if e.is_network() => "network",
+            Self::Api(_) => "api_client",
+            Self::Config(_) | Self::InvalidBaseUrl { .. } => "config",
+            Self::Token(_) => "token_storage",
+            Self::Io(_) => "io",
+            _ => "other",
+        }
+    }
+
+    /// Structured error object printed with `--format json`, so agents can branch on fields
+    /// instead of parsing the message.
+    pub fn to_json(&self) -> serde_json::Value {
+        let (code, status) = match self {
+            Self::Api(APIError::Api(err)) => (Some(err.code.raw()), None),
+            Self::Api(APIError::HttpStatus(err)) => (None, Some(err.status.as_u16())),
+            _ => (None, None),
+        };
+        serde_json::json!({
+            "error": self.localize().to_string(),
+            "kind": self.kind(),
+            "code": code,
+            "status": status,
+            "hint": self.hint(),
+            "exit_code": self.exit_code_raw(),
+        })
     }
 
     pub fn hint(&self) -> Option<String> {
@@ -125,10 +167,12 @@ impl Error {
         if matches!(self, Self::RemoteExit(_)) {
             return self.exit_code();
         }
+        if matches!(output.format, Format::Json) {
+            output.json_error(&self.to_json());
+            debug!(%self, "cli error");
+            return self.exit_code();
+        }
         if self.is_canceled() || self.is_interrupted() {
-            if matches!(output.format, Format::Json) {
-                output.error(&self.localize());
-            }
             return self.exit_code();
         }
 

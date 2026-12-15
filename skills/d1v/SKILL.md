@@ -102,6 +102,31 @@ d1v env list --project <project_id> --format json
 d1v env set --project <project_id> KEY=VALUE --sensitive
 ```
 
+`d1v create` and `d1v init` write these into `.env`, each with a `#` comment
+describing it. Server-side only; never expose keys to the browser. Full
+reference: https://www.d1v.ai/docs/environment
+
+| Variables | Service | How to use |
+|---|---|---|
+| `DATABASE_URL`, `PG*`, `NEON_*` | Neon Postgres | Any Postgres client / Drizzle. |
+| `D1V_PAI_BASE_URL` (ends in `/v1`), `D1V_PAI_API_KEY` | PAI model gateway | OpenAI SDK `baseURL`, or Anthropic SDK with the base URL minus `/v1`. List models: `GET $D1V_PAI_BASE_URL/models`. |
+| `PAY_BASE_URL` (ends in `/api`), `PAY_API_BASE_URL` (root), `PAY_API_TOKEN` | d1v Pay checkout | Call `$PAY_BASE_URL/...` with `Authorization: Bearer $PAY_API_TOKEN`. Spec: https://pay.d1v.ai/api/openapi.json. Dev/preview get a test token; production gets a live one at release. |
+| `STORAGE_BASE_URL`, `STORAGE_API_KEY`, `STORAGE_PUBLIC_BASE_URL` | d1v storage | Templates ship `uploadFile()` in `app/services/storage.server.ts`. Guide: https://storage.d1v.ai/docs/upload.md |
+| `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Email | Resend SDK. |
+| `D1V_OAUTH_ISSUER`, `D1V_OAUTH_CLIENT_ID`, `D1V_OAUTH_CLIENT_SECRET`, `D1V_OAUTH_APP_ORIGINS` | "Sign in with d1v" | OAuth/OIDC client; templates already wire it. |
+
+Turn on a missing service for an existing project (idempotent):
+
+```bash
+d1v project ensure database pay pai storage email d1v-login --project-id <project_id> --format json
+d1v pull   # or: d1v init . --project-id <project_id> to refresh .env
+```
+
+`d1v create` enables database, pay, PAI, storage and email by default
+(`--no-*` to skip). `d1v init` on an existing project only enables pay and
+database when asked (`--pay`, `--database`), because it must not add billing
+or a database to a project that did not have one.
+
 The default list output keeps sensitive values redacted. Do not use `--reveal`,
 `env get --reveal`, or `env export` unless the user explicitly asks for the
 secret material and has provided a safe destination outside version control.
@@ -118,8 +143,10 @@ d1v deploy history <project_id> --environment preview --format json
 
 Inside a bound git workspace, `d1v deploy preview|prod` (and `d1v --preview`)
 first commits and pushes local changes, uploads `.env` keys that the cloud
-project does not have yet (platform keys such as `DATABASE_URL`, `D1V_*`,
-`PAY_*` are never uploaded; changed values need interactive confirmation), and
+project does not have yet (platform-managed keys are never uploaded: anything
+starting with `D1V_`, `DATABASE_`, `PAY_`, `STORAGE_`, `RESEND_`, `NEON_` or
+`PG`, so do not give your own variables those prefixes; changed values need
+interactive confirmation), and
 then deploys the pushed commit from GitHub without the cloud container. Pass
 `--remote-workspace` to deploy the cloud workspace's code instead. If the push
 is rejected, run `d1v pull` and retry; never force-push.
@@ -146,6 +173,28 @@ rejects non-interactive production releases. On failure, report the release
 phase, error code, and message. The `d1v --prod` shortcut follows the same
 confirmation and release flow for the bound current directory.
 
+## Errors in JSON mode
+
+With `--format json`, failures print one JSON object to stderr and exit
+non-zero, including invalid arguments:
+
+```json
+{"error": "...", "kind": "api", "code": 404, "status": null, "hint": null, "exit_code": 1}
+```
+
+Branch on `kind` (`usage`, `not_logged_in`, `token_expired`, `api`,
+`http_status`, `network`, `config`, ...) and `code`, not on the message text.
+Exit codes: 2 usage/canceled, 3 network, 4 not logged in.
+
+## Efficient agent loop
+
+1. `d1v auth status --format json`; if not logged in, ask the user to run `d1v auth login`.
+2. New app: `d1v create <name>`; existing project: `d1v init . --project-id <id>`.
+3. Read `AGENTS.md` and `docs/` in the template, then `.env` comments for what each key is.
+4. Develop and test locally (`pnpm dev`, `pnpm test`, `pnpm typecheck`).
+5. `d1v deploy preview --format json` and check the returned URL.
+6. Production only after the user confirms: `d1v deploy prod <project_id>` in a terminal.
+
 ## Local runtime
 
 ```bash
@@ -164,3 +213,5 @@ unavailable. Explain the runtime status and ask the user how to proceed.
 - https://www.d1v.ai/cli-install
 - https://www.d1v.ai/docs/cli
 - https://www.d1v.ai/openapi
+- https://www.d1v.ai/docs/environment
+- https://www.d1v.ai/llms.txt

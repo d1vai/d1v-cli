@@ -942,7 +942,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-agent"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "async-trait",
  "criterion",
@@ -960,7 +960,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-api"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "ahash",
  "base64",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-chrome"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "anyhow",
  "base64",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-cli"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1064,7 +1064,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-core"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "async-trait",
  "d1v-proto",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-daemon"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1101,7 +1101,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-proto"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "serde",
  "serde_json",
@@ -1109,7 +1109,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-store"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "criterion",
  "d1v-core",
@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-tasks"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "async-trait",
  "criterion",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "d1v-tools"
-version = "0.1.50"
+version = "0.1.51"
 dependencies = [
  "async-trait",
  "criterion",

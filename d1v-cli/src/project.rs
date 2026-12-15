@@ -89,11 +89,26 @@ pub struct UpdateArgs {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum EnsureTarget {
+    /// Neon Postgres: DATABASE_URL, PG*, NEON_*
     #[value(alias = "db")]
     Database,
+    /// d1v Pay: PAY_BASE_URL, PAY_API_BASE_URL, PAY_API_TOKEN
     #[value(alias = "payments", alias = "payment")]
     Pay,
+    /// PAI model gateway (OpenAI/Anthropic compatible): D1V_PAI_BASE_URL, D1V_PAI_API_KEY
+    #[value(alias = "ai", alias = "newapi")]
+    Pai,
+    /// d1v storage: STORAGE_BASE_URL, STORAGE_API_KEY, STORAGE_PUBLIC_BASE_URL
+    #[value(alias = "files")]
+    Storage,
+    /// Transactional email: RESEND_API_KEY, RESEND_FROM_EMAIL
+    #[value(alias = "resend")]
+    Email,
+    /// Web analytics
     Analytics,
+    /// "Sign in with d1v" OAuth client: D1V_OAUTH_*
+    #[value(name = "d1v-login", alias = "login", alias = "oauth")]
+    D1vLogin,
 }
 
 #[derive(Args)]
@@ -333,9 +348,16 @@ impl crate::text::Render for ProjectEnsureView<'_> {
                 Some(&render_ensure_status(&self.result.database)),
             ),
             field_opt("Pay", Some(&render_ensure_status(&self.result.pay))),
+            field_opt("PAI", Some(&render_ensure_status(&self.result.newapi))),
+            field_opt("Storage", Some(&render_ensure_status(&self.result.storage))),
+            field_opt("Email", Some(&render_ensure_status(&self.result.resend))),
             field_opt(
                 "Analytics",
                 Some(&render_ensure_status(&self.result.analytics)),
+            ),
+            field_opt(
+                "d1v login",
+                Some(&render_ensure_status(&self.result.d1v_login)),
             ),
         ])
         .indent(2)
@@ -541,12 +563,20 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
             let project_id = resolve_ensure_project_id(&args)?;
             let mut database = false;
             let mut pay = false;
+            let mut pai = false;
+            let mut storage = false;
+            let mut email = false;
             let mut analytics = false;
+            let mut d1v_login = false;
             for target in args.targets {
                 match target {
                     EnsureTarget::Database => database = true,
                     EnsureTarget::Pay => pay = true,
+                    EnsureTarget::Pai => pai = true,
+                    EnsureTarget::Storage => storage = true,
+                    EnsureTarget::Email => email = true,
                     EnsureTarget::Analytics => analytics = true,
+                    EnsureTarget::D1vLogin => d1v_login = true,
                 }
             }
 
@@ -555,12 +585,13 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
                 .project(&project_id)
                 .integrations()
                 .ensure()
-                .newapi(false)
+                .newapi(pai)
                 .database(database)
                 .pay(pay)
-                .storage(false)
-                .resend(false)
+                .storage(storage)
+                .resend(email)
                 .analytics(analytics)
+                .d1v_login(d1v_login)
                 .call()
                 .await?;
 

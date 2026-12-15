@@ -20,6 +20,7 @@ struct EnsureProjectIntegrationsRequest {
     storage: bool,
     resend: bool,
     analytics: bool,
+    d1v_login: bool,
 }
 
 #[skip_serializing_none]
@@ -47,6 +48,8 @@ pub struct EnsureProjectIntegrationsResponse {
     pub resend: EnsureProjectIntegrationStatus,
     #[serde(default = "default_integration_status")]
     pub analytics: EnsureProjectIntegrationStatus,
+    #[serde(default = "default_integration_status")]
+    pub d1v_login: EnsureProjectIntegrationStatus,
     #[serde(default)]
     pub errors: Vec<String>,
 }
@@ -111,6 +114,7 @@ impl ProjectIntegrations {
         storage: bool,
         resend: bool,
         analytics: bool,
+        #[builder(default)] d1v_login: bool,
     ) -> Result<EnsureProjectIntegrationsResponse, Error> {
         self.client
             .post(format!(
@@ -124,6 +128,7 @@ impl ProjectIntegrations {
                 storage,
                 resend,
                 analytics,
+                d1v_login,
             })
             .ok()
             .await

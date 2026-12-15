@@ -725,6 +725,9 @@ fn parse_env_content(content: &str) -> HashMap<String, String> {
         .collect()
 }
 
+/// Reference page for every variable d1v provisions.
+const ENV_REFERENCE_URL: &str = "https://www.d1v.ai/docs/environment";
+
 fn merge_provisioned_env(
     root: &Path,
     variables: &[d1v_api::api::projects::ProvisionedEnvironmentVariable],
@@ -758,8 +761,30 @@ fn merge_provisioned_env(
         output.push_str(line);
         output.push('\n');
     }
+    let has_new = variables
+        .iter()
+        .any(|variable| !written.contains(&variable.key));
+    if has_new && !existing.contains(ENV_REFERENCE_URL) {
+        if !output.is_empty() && !output.ends_with("\n\n") {
+            output.push('\n');
+        }
+        output.push_str("# Provisioned by d1v. What each variable means: ");
+        output.push_str(ENV_REFERENCE_URL);
+        output.push('\n');
+    }
     for variable in variables {
         if written.insert(variable.key.clone()) {
+            // 新增变量带上平台给的说明，agent 打开 .env 就知道用途
+            if let Some(description) = variable
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                output.push_str("# ");
+                output.push_str(&description.replace('\n', " "));
+                output.push('\n');
+            }
             output.push_str(&variable.key);
             output.push('=');
             output.push_str(&variable.value);
@@ -1780,13 +1805,8 @@ fn load_pai_config(root: &Path) -> Result<Option<PaiConfig>> {
         }
     }
 
-    let base_url = merged
-        .get("D1V_PAI_BASE_URL")
-        .cloned()
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches('/')
-        .to_string();
+    let base_url =
+        normalize_pai_base_url(&merged.get("D1V_PAI_BASE_URL").cloned().unwrap_or_default());
     let api_key = merged
         .get("D1V_PAI_API_KEY")
         .cloned()
@@ -1861,7 +1881,7 @@ async fn request_commit_summary_with_pai(
     prompt: &str,
 ) -> Result<String> {
     let response = client
-        .post(format!("{}/v1/chat/completions", config.base_url))
+        .post(format!("{}/chat/completions", config.base_url))
         .bearer_auth(&config.api_key)
         .json(&ChatCompletionsRequest {
             model,
@@ -1894,7 +1914,7 @@ async fn request_commit_summary_with_pai(
 
 async fn select_pai_model(client: &reqwest::Client, config: &PaiConfig) -> Result<String> {
     let response = client
-        .get(format!("{}/v1/models", config.base_url))
+        .get(format!("{}/models", config.base_url))
         .bearer_auth(&config.api_key)
         .send()
         .await
@@ -2446,6 +2466,20 @@ fn detect_package_manager(root: &Path) -> Option<String> {
     }
 }
 
+/// Returns the PAI base URL ending in exactly one `/v1`.
+/// The platform injects `https://pai.d1v.ai/v1`; hand-written values may omit `/v1`.
+fn normalize_pai_base_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.ends_with("/v1") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     fn env_map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
@@ -2680,6 +2714,23 @@ mod tests {
     }
 
     #[test]
+    fn normalize_pai_base_url_appends_v1_once() {
+        assert_eq!(
+            normalize_pai_base_url("https://pai.d1v.ai/v1"),
+            "https://pai.d1v.ai/v1"
+        );
+        assert_eq!(
+            normalize_pai_base_url("https://pai.d1v.ai/v1/"),
+            "https://pai.d1v.ai/v1"
+        );
+        assert_eq!(
+            normalize_pai_base_url(" https://pai.d1v.ai "),
+            "https://pai.d1v.ai/v1"
+        );
+        assert_eq!(normalize_pai_base_url(""), "");
+    }
+
+    #[test]
     fn parse_env_file_reads_pai_keys() {
         let dir = temp_dir("pai-env");
         let env_path = dir.join(".env");
@@ -2719,15 +2770,20 @@ mod tests {
             d1v_api::api::projects::ProvisionedEnvironmentVariable {
                 key: "DATABASE_URL".to_string(),
                 value: "postgres://example".to_string(),
+                description: Some("Neon Postgres connection string".to_string()),
                 ..Default::default()
             },
         ];
 
         assert_eq!(merge_provisioned_env(&dir, &variables).unwrap(), 2);
-        assert_eq!(
-            fs::read_to_string(dir.join(".env")).unwrap(),
-            "LOCAL_ONLY=yes\nD1V_PAI_API_KEY=new\nDATABASE_URL=postgres://example\n"
+        let expected = format!(
+            "LOCAL_ONLY=yes\nD1V_PAI_API_KEY=new\n\n# Provisioned by d1v. What each variable means: {ENV_REFERENCE_URL}\n# Neon Postgres connection string\nDATABASE_URL=postgres://example\n"
         );
+        assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), expected);
+
+        // 再次合并只更新值，不重复写说明
+        assert_eq!(merge_provisioned_env(&dir, &variables).unwrap(), 2);
+        assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), expected);
 
         fs::remove_dir_all(dir).unwrap();
     }
