@@ -729,13 +729,22 @@ async fn models_list_and_the_project_environment() {
         listed["default"],
         json!({"provider": null, "model": "fake-model"})
     );
-    // The PAI key is new, so one more listing; the profile's came from the cache.
-    assert_eq!(fx.model.listings.lock().unwrap().len(), 2);
+    // The PAI key is new, so one more listing, and PAI's public catalog is asked for
+    // once (this endpoint has none); the profile's list came from the cache.
+    let requests = || -> (usize, usize) {
+        let lines = fx.model.listings.lock().unwrap();
+        let public = lines
+            .iter()
+            .filter(|line| line.contains("/api/public/models "))
+            .count();
+        (lines.len() - public, public)
+    };
+    assert_eq!(requests(), (2, 1));
     fx.client
         .call("models.list", json!({"cwd": cwd}))
         .await
         .unwrap();
-    assert_eq!(fx.model.listings.lock().unwrap().len(), 2);
+    assert_eq!(requests(), (2, 1));
 
     // No folder: PAI unavailable with its own reason.
     let listed = fx

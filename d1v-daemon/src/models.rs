@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use d1v_agent::{
     AnthropicAuth, AnthropicClient, AnthropicOptions, OpenAiClient, OpenAiOptions, ResponsesClient,
     ResponsesOptions, cannot_connect,
-    catalog::{CatalogApi, list_models},
+    catalog::{CatalogApi, PublicModel, list_models, list_public_models},
     supports_effort,
 };
 use d1v_core::{
@@ -46,20 +46,14 @@ pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a fetched model list is reused.
 pub const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 
-/// Offered when an endpoint's model list cannot be fetched. Not verified against what
-/// PAI serves at any moment; the endpoint's own list wins whenever it answers.
-pub const BUILTIN_MODELS: &[&str] = &[
-    "kimi-k2.6",
-    "gpt-5",
-    "gpt-5-mini",
-    "claude-sonnet-4-6",
-    "deepseek-chat",
-    "glm-4.6",
-];
-
 /// A fetched list per (base URL, hash of the key, API).
 type CatalogKey = (String, u64, CatalogApi);
 type Catalog = Mutex<HashMap<CatalogKey, (Instant, Vec<ModelEntry>)>>;
+/// How long an endpoint without a public catalog is not asked again.
+pub const PUBLIC_CATALOG_MISS_TTL: Duration = Duration::from_secs(60);
+
+/// PAI's public catalog per base URL; `None` for an endpoint that did not answer.
+type PublicCatalog = Mutex<HashMap<String, (Instant, Option<Vec<PublicModel>>)>>;
 
 /// A third-party endpoint the user added, in the spirit of cc-switch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -276,6 +270,7 @@ pub struct Models {
     /// Remembered for the life of the process.
     no_responses: Refusals,
     catalog: Catalog,
+    public_catalog: PublicCatalog,
     catalog_ttl: Duration,
     /// Held while `providers.json` is read, changed and written back.
     edits: Mutex<()>,
@@ -290,6 +285,7 @@ impl Models {
             clients: Mutex::default(),
             no_responses: Arc::default(),
             catalog: Mutex::default(),
+            public_catalog: Mutex::default(),
             catalog_ttl: CATALOG_TTL,
             edits: Mutex::default(),
         })
@@ -691,13 +687,56 @@ fn entry(id: &str, name: Option<String>) -> ModelEntry {
     }
 }
 
-fn builtin_models(first: &str) -> Vec<ModelEntry> {
-    let mut ids: Vec<&str> = Vec::with_capacity(BUILTIN_MODELS.len() + 1);
-    if !first.is_empty() {
-        ids.push(first);
+/// What is offered when an endpoint's model list cannot be fetched: only the model a
+/// session would use anyway, when there is one. No model ids are built in.
+fn only_model(first: &str) -> Vec<ModelEntry> {
+    if first.is_empty() {
+        Vec::new()
+    } else {
+        vec![entry(first, None)]
     }
-    ids.extend(BUILTIN_MODELS.iter().filter(|id| **id != first));
-    ids.into_iter().map(|id| entry(id, None)).collect()
+}
+
+/// PAI's picker list. `listed` is what the key may call (`GET {base}/models`), `public`
+/// the catalog with each model's kind and series. Shown are text chat models, the newest
+/// of each series, plus `first` (the default model) and anything the catalog does not
+/// know. Without `listed` the catalog itself is the list; without both, only `first`.
+fn pai_picker_models(
+    listed: Option<Vec<ModelEntry>>,
+    public: Option<&[PublicModel]>,
+    first: &str,
+) -> Vec<ModelEntry> {
+    let shown = |model: &PublicModel| model.chat && (model.latest || model.id == first);
+    match (listed, public) {
+        (Some(listed), Some(public)) => {
+            let known: HashMap<&str, &PublicModel> = public
+                .iter()
+                .map(|model| (model.id.as_str(), model))
+                .collect();
+            listed
+                .into_iter()
+                .filter(|model| {
+                    known
+                        .get(model.id.as_str())
+                        .is_none_or(|public| shown(public))
+                })
+                .collect()
+        }
+        (Some(listed), None) => listed,
+        (None, Some(public)) => {
+            let models: Vec<ModelEntry> = public
+                .iter()
+                .filter(|model| shown(model))
+                .map(|model| entry(&model.id, None))
+                .collect();
+            if models.is_empty() {
+                only_model(first)
+            } else {
+                models
+            }
+        }
+        (None, None) => only_model(first),
+    }
 }
 
 /// A stable fingerprint of a key, so the cache never holds the key itself.
@@ -730,7 +769,7 @@ impl Profile {
 
 impl Models {
     /// The model list of an endpoint, from the cache when fresh. A failed or empty
-    /// answer gives the built-in list and is not cached.
+    /// answer gives only `first` (nothing when it is empty) and is not cached.
     pub async fn catalog(
         &self,
         base_url: &str,
@@ -740,7 +779,46 @@ impl Models {
     ) -> Vec<ModelEntry> {
         self.listed(base_url, key, api)
             .await
-            .unwrap_or_else(|| builtin_models(first))
+            .unwrap_or_else(|| only_model(first))
+    }
+
+    /// PAI's public catalog for `base_url`, from the cache when fresh; `None` when it
+    /// did not answer, which is remembered for a minute so that an endpoint without a
+    /// catalog is not asked on every listing.
+    async fn public_models(&self, base_url: &str) -> Option<Vec<PublicModel>> {
+        if let Some((at, models)) = self.public_catalog.lock().unwrap().get(base_url) {
+            let ttl = match models {
+                Some(_) => self.catalog_ttl,
+                None => self.catalog_ttl.min(PUBLIC_CATALOG_MISS_TTL),
+            };
+            if at.elapsed() < ttl {
+                return models.clone();
+            }
+        }
+        let models = match list_public_models(base_url, CATALOG_TIMEOUT).await {
+            Ok(models) if !models.is_empty() => Some(models),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!(base_url, %error, "could not read the public model catalog");
+                None
+            }
+        };
+        self.public_catalog
+            .lock()
+            .unwrap()
+            .insert(base_url.to_string(), (Instant::now(), models.clone()));
+        models
+    }
+
+    /// PAI's models for the picker: what the key may call, narrowed by the public
+    /// catalog to text chat models and the newest of each series; see
+    /// [`pai_picker_models`].
+    pub async fn pai_models(&self, base_url: &str, key: &str, first: &str) -> Vec<ModelEntry> {
+        let (listed, public) = tokio::join!(
+            self.listed(base_url, key, CatalogApi::OpenAi),
+            self.public_models(base_url)
+        );
+        pai_picker_models(listed, public.as_deref(), first)
     }
 
     /// The models the endpoint itself lists, from the cache when fresh; `None` when it
@@ -853,11 +931,9 @@ impl Models {
         jobs.spawn(async move {
             let mut pai = pai;
             pai.models = match pai_key {
-                Some(key) => {
-                    me.catalog(&pai_base, &key, CatalogApi::OpenAi, &me.pai_default_model)
-                        .await
-                }
-                None => builtin_models(&me.pai_default_model),
+                Some(key) => me.pai_models(&pai_base, &key, &me.pai_default_model).await,
+                // Not usable without a key: only the model a session would default to.
+                None => only_model(&me.pai_default_model),
             };
             (0usize, pai)
         });
@@ -873,7 +949,7 @@ impl Models {
                 let models = if !profile.models.is_empty() {
                     profile.models.iter().map(|id| entry(id, None)).collect()
                 } else if missing_env {
-                    builtin_models("")
+                    Vec::new()
                 } else {
                     let api = match wire {
                         Wire::Anthropic => CatalogApi::Anthropic {
@@ -1758,12 +1834,11 @@ mod tests {
             models.catalog(&base, "k2", CatalogApi::OpenAi, "").await,
             expected
         );
-        // A failure gives the built-in list, the first model leading, and is not cached.
+        // A failure gives only the first model (no built-in list) and is not cached.
         let fallback = models
             .catalog(&base, "k3", CatalogApi::OpenAi, "kimi-k2.6")
             .await;
-        assert_eq!(fallback[0].id, "kimi-k2.6");
-        assert_eq!(fallback.len(), BUILTIN_MODELS.len());
+        assert_eq!(fallback, vec![entry("kimi-k2.6", None)]);
         assert!(!models.catalog.lock().unwrap().contains_key(&(
             base.clone(),
             key_hash("k3"),
@@ -1784,6 +1859,79 @@ mod tests {
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
         assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pai_picker_shows_the_newest_text_models() {
+        let public = |id: &str, chat: bool, latest: bool| PublicModel {
+            id: id.into(),
+            chat,
+            latest,
+        };
+        let catalog = vec![
+            public("claude-opus-4-7", true, false),
+            public("claude-opus-5-5", true, true),
+            public("kimi-k2.6", true, false),
+            public("kling-3.0", false, true),
+        ];
+        let ids = |models: Vec<ModelEntry>| -> Vec<String> {
+            models.into_iter().map(|model| model.id).collect()
+        };
+        let listed = || {
+            Some(vec![
+                entry("claude-opus-4-7", None),
+                entry("claude-opus-5-5", Some("Opus".into())),
+                entry("kimi-k2.6", None),
+                entry("kling-3.0", None),
+                entry("@d1v/private-model", None),
+            ])
+        };
+        // What the key may call, without older versions and non-text models; the default
+        // model and models the catalog does not know stay.
+        assert_eq!(
+            ids(pai_picker_models(listed(), Some(&catalog), "kimi-k2.6")),
+            ["claude-opus-5-5", "kimi-k2.6", "@d1v/private-model"]
+        );
+        // No catalog: the key's list as it is.
+        assert_eq!(pai_picker_models(listed(), None, "").len(), 5);
+        // No list from the key: the catalog itself.
+        assert_eq!(
+            ids(pai_picker_models(None, Some(&catalog), "")),
+            ["claude-opus-5-5"]
+        );
+        // Neither: only the default model, and nothing when there is none.
+        assert_eq!(ids(pai_picker_models(None, None, "m")), ["m"]);
+        assert!(pai_picker_models(None, None, "").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_public_catalog_is_read_without_a_key_and_cached() {
+        let catalog = r#"{"data":[{"id":"a-1","kind":"text","apis":["chat"],"latest":false},{"id":"a-2","kind":"text","apis":["chat"],"latest":true},{"id":"img","kind":"image","apis":["images"],"latest":true}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{catalog}",
+            catalog.len()
+        );
+        let (base, server) = serve(vec![ok]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let models = Models::new(dir.path().join("providers.json"), "a-1".into());
+        // Fetched once, then served from the cache.
+        let mut public = Vec::new();
+        for _ in 0..3 {
+            public = models.public_models(&base).await.expect("catalog");
+        }
+        let lines = server.await.unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("GET /api/public/models"), "{lines:?}");
+        // The newest of the series, plus the default model; no image model.
+        let listed = pai_picker_models(None, Some(&public), "a-1");
+        let ids: Vec<&str> = listed.iter().map(|model| model.id.as_str()).collect();
+        assert_eq!(ids, ["a-1", "a-2"]);
+        // An endpoint that does not answer gives nothing, remembered as a miss.
+        let missing = "http://127.0.0.1:1/v1";
+        assert!(models.public_models(missing).await.is_none());
+        let cache = models.public_catalog.lock().unwrap();
+        assert!(cache[missing].1.is_none());
+        assert!(cache[&base].1.is_some());
     }
 
     fn session(cwd: &Path, provider: Option<&str>, model: &str) -> SessionInfo {

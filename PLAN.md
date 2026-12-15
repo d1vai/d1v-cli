@@ -275,6 +275,16 @@
     keys wired to the daemon, `d1vd` packaged inside the app bundle.
 
 ---
+  - [x] `models.list` keeps no built-in model ids: PAI's list is what the key may
+    call, narrowed by PAI's public catalog (`GET {origin}/api/public/models`) to
+    text chat models and the newest of each series; the default model and models
+    the catalog does not know stay. An endpoint whose list cannot be fetched
+    offers only the model a session would default to.
+    - Evidence: `cargo test --workspace` passes (`pai_picker_shows_the_newest_text_models`,
+      `the_public_catalog_is_read_without_a_key_and_cached`,
+      `models_list_and_the_project_environment`). One request to the live
+      catalog: 119 models, 71 chat, 48 shown, `claude-opus-5-5` the only Opus.
+      Not checked: `models.list` with a real PAI key, and the picker in the Mac app.
 
 # Goal: Make `d1v init` environment-first, resumable, and deployment-explicit
 

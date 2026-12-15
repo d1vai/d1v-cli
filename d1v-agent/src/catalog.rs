@@ -119,10 +119,134 @@ pub fn parse_models(body: &Value) -> Option<Vec<ListedModel>> {
     Some(models)
 }
 
+/// A model in PAI's public catalog (`GET {origin}/api/public/models`, no key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicModel {
+    pub id: String,
+    /// A text model that answers chat requests (not image, video, audio or embeddings).
+    pub chat: bool,
+    /// The newest of its series (`claude-opus-5-5`, not `claude-opus-4-7`).
+    pub latest: bool,
+}
+
+/// `https://pai.d1v.ai/v1` gives `https://pai.d1v.ai/api/public/models`.
+pub fn public_models_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let origin = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{origin}/api/public/models")
+}
+
+/// PAI's public catalog: every model it offers, with its kind and whether it is the
+/// newest of its series. Needs no key.
+pub async fn list_public_models(
+    base_url: &str,
+    timeout: Duration,
+) -> Result<Vec<PublicModel>, String> {
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout);
+    if crate::address::is_local_address(base_url) {
+        builder = builder.no_proxy();
+    }
+    let http = builder
+        .build()
+        .map_err(|error| format!("could not build the HTTP client: {error}"))?;
+    let response = http
+        .get(public_models_url(base_url))
+        .send()
+        .await
+        .map_err(|error| format!("request failed: {}", error.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the catalog answered {}", status.as_u16()));
+    }
+    let body: Value = response
+        .json()
+        .await
+        .map_err(|_| "the catalog did not answer with JSON".to_string())?;
+    parse_public_models(&body).ok_or_else(|| "the catalog did not answer with a model list".into())
+}
+
+/// `{"data": [{"id", "kind", "apis", "latest"}]}`. A missing `kind` is text, a missing
+/// `apis` answers chat and a missing `latest` is the newest, as older catalogs had none.
+pub fn parse_public_models(body: &Value) -> Option<Vec<PublicModel>> {
+    const CHAT_APIS: [&str; 3] = ["chat", "responses", "messages"];
+    let items = body.get("data")?.as_array()?;
+    let mut models: Vec<PublicModel> = items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let text = item
+                .get("kind")
+                .and_then(Value::as_str)
+                .is_none_or(|kind| kind == "text");
+            let answers_chat = item
+                .get("apis")
+                .and_then(Value::as_array)
+                .is_none_or(|apis| {
+                    apis.is_empty()
+                        || apis
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .any(|api| CHAT_APIS.contains(&api))
+                });
+            Some(PublicModel {
+                id: id.to_string(),
+                chat: text && answers_chat,
+                latest: item.get("latest").and_then(Value::as_bool) != Some(false),
+            })
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|model| seen.insert(model.id.clone()));
+    Some(models)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn public_catalog_url_and_fields() {
+        assert_eq!(
+            public_models_url("https://pai.d1v.ai/v1/"),
+            "https://pai.d1v.ai/api/public/models"
+        );
+        assert_eq!(
+            public_models_url("http://127.0.0.1:8799"),
+            "http://127.0.0.1:8799/api/public/models"
+        );
+        let body = json!({"data":[
+            {"id":"claude-opus-4-7","kind":"text","apis":["chat","messages"],"latest":false},
+            {"id":"claude-opus-5-5","kind":"text","apis":["chat","messages"],"latest":true},
+            {"id":"kling-3.0","kind":"video","apis":["videos"],"latest":true},
+            {"id":"embed-x","kind":"text","apis":["embeddings"]},
+            {"id":"old-catalog-model"},
+            {"id":"claude-opus-5-5"},
+            {"id":" "}
+        ]});
+        let models = parse_public_models(&body).unwrap();
+        let summary: Vec<(&str, bool, bool)> = models
+            .iter()
+            .map(|m| (m.id.as_str(), m.chat, m.latest))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("claude-opus-4-7", true, false),
+                ("claude-opus-5-5", true, true),
+                ("kling-3.0", false, true),
+                ("embed-x", false, true),
+                ("old-catalog-model", true, true),
+            ]
+        );
+        assert!(parse_public_models(&json!({"error":"x"})).is_none());
+        assert!(parse_public_models(&json!([{"id":"a"}])).is_none());
+    }
 
     #[test]
     fn urls_per_api() {
