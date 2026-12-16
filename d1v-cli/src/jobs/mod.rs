@@ -62,6 +62,8 @@ pub enum JobsError {
         code: Option<String>,
         message: String,
         details: Option<Value>,
+        /// What to do about it, written by the Worker.
+        hint: Option<String>,
         retry_after: Option<String>,
     },
     #[error("d1v Jobs request failed: {0}")]
@@ -135,9 +137,14 @@ impl JobsError {
             Self::Api {
                 code,
                 details,
+                hint,
                 retry_after,
                 ..
             } => {
+                // The Worker knows more about the failure than the per-code texts below.
+                if let Some(hint) = hint {
+                    return Some(hint.clone());
+                }
                 let detail = |key: &str| {
                     details
                         .as_ref()
@@ -167,9 +174,10 @@ impl JobsError {
                         Some(retry) => format!("Retry after {retry} seconds."),
                         None => "Retry later.".to_string(),
                     }),
-                    "NOT_FOUND" => {
-                        Some("List ids with `d1v cron ls` or `d1v jobs ls`.".to_string())
-                    }
+                    "NOT_FOUND" => Some(
+                        "A cron is addressed by its id or its name (`d1v cron ls`); a job by its id (`d1v jobs ls`)."
+                            .to_string(),
+                    ),
                     _ => None,
                 }
             }
@@ -536,6 +544,12 @@ pub fn parse_envelope(
                 code: map.get("code").and_then(Value::as_str).map(str::to_string),
                 message,
                 details: map.get("details").cloned().filter(|value| !value.is_null()),
+                hint: map
+                    .get("hint")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|hint| !hint.is_empty())
+                    .map(str::to_string),
                 retry_after,
             });
         }
@@ -551,6 +565,7 @@ pub fn parse_envelope(
         code: None,
         message: format!("HTTP {status}: {}", snippet(text)),
         details: None,
+        hint: None,
         retry_after,
     })
 }
@@ -864,6 +879,45 @@ mod tests {
                 .unwrap()
                 .contains("app.example.com, xyz.vercel.app")
         );
+    }
+
+    #[tokio::test]
+    async fn worker_hint_wins_over_the_built_in_text() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(GET).path("/v1/crons/publish");
+            then.status(404).json_body(json!({
+                "success": false,
+                "error": "cron publish not found",
+                "code": "NOT_FOUND",
+                "hint": "This project has crons named cleanup, digest."
+            }));
+        });
+        server.mock(|when, then| {
+            when.method(GET).path("/v1/jobs/job_1");
+            then.status(404).json_body(json!({
+                "success": false, "error": "job not found", "code": "NOT_FOUND", "hint": " "
+            }));
+        });
+        let client = JobsClient::new(&server.url("/v1"), "t").unwrap();
+        let err = client
+            .request(Method::GET, &["crons", "publish"], &[], None)
+            .await
+            .unwrap_err();
+        let json = Error::from(err).to_json();
+        assert_eq!(json["code"], "NOT_FOUND");
+        assert_eq!(
+            json["hint"],
+            "This project has crons named cleanup, digest."
+        );
+
+        // No usable hint from the Worker: the built-in text for the code is the fallback.
+        let err = client
+            .request(Method::GET, &["jobs", "job_1"], &[], None)
+            .await
+            .unwrap_err();
+        let hint = err.hint().unwrap();
+        assert!(hint.contains("id or its name"), "{hint}");
     }
 
     #[tokio::test]

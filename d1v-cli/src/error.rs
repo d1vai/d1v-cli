@@ -32,6 +32,10 @@ pub enum Error {
     #[error("remote process exited with status {0}")]
     RemoteExit(i32),
 
+    /// The command printed its report and the report says something failed (`d1v cron check`).
+    #[error("check failed")]
+    CheckFailed,
+
     /// API client error (network, validation, HTTP status, etc.).
     #[error(transparent)]
     Api(APIError),
@@ -103,6 +107,7 @@ impl Error {
             Self::Canceled => "canceled",
             Self::Interrupted => "interrupted",
             Self::RemoteExit(_) => "remote_exit",
+            Self::CheckFailed => "check_failed",
             Self::Api(APIError::Api(_)) => "api",
             Self::Api(APIError::HttpStatus(_)) => "http_status",
             Self::Api(e) if e.is_network() => "network",
@@ -175,7 +180,8 @@ impl Error {
     }
 
     pub fn handle(&self, output: &Output) -> ExitCode {
-        if matches!(self, Self::RemoteExit(_)) {
+        // Nothing more to print: the remote process or the command's own report already did.
+        if matches!(self, Self::RemoteExit(_) | Self::CheckFailed) {
             return self.exit_code();
         }
         if matches!(output.format, Format::Json) {

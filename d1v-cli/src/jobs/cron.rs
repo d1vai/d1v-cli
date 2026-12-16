@@ -1,5 +1,6 @@
 //! `d1v cron`: project crons on d1v Jobs.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
@@ -11,7 +12,8 @@ use super::{
     JobsClient, JobsConnArgs, JobsError, ListView, MessageView, ObjectView, connect, field_str,
     list_items, object, parse_body,
 };
-use crate::{Context, Result};
+use crate::text::{Line, Render, RenderContext};
+use crate::{Context, Result, theme};
 
 #[derive(Args)]
 pub struct CronArgs {
@@ -33,15 +35,24 @@ pub enum CronCommand {
     /// Delete a cron
     #[command(alias = "delete", alias = "remove")]
     Rm {
-        /// Cron ID (cron_…)
+        /// Cron ID (cron_…) or name
+        #[arg(value_name = "ID|NAME")]
         id: String,
     },
     /// Trigger a cron now; prints the job it created
     Run {
-        /// Cron ID (cron_…)
+        /// Cron ID (cron_…) or name
+        #[arg(value_name = "ID|NAME")]
         id: String,
     },
-    /// Replace the crons declared in d1v.json (PUT /v1/crons); dashboard/API crons are kept
+    /// Call each cron's route once without credentials: it must exist and answer 401 or 403
+    Check {
+        /// Cron ID (cron_…) or name [default: every enabled cron]
+        #[arg(value_name = "ID|NAME")]
+        cron: Option<String>,
+    },
+    /// Replace the crons declared in d1v.json (PUT /v1/crons), then check their routes;
+    /// dashboard/API crons are kept
     Sync(CronSyncArgs),
     /// Show the project's delivery log (jobs and cron runs), newest first
     Logs(CronLogsArgs),
@@ -120,7 +131,8 @@ pub struct CronAddArgs {
 
 #[derive(Args, Debug)]
 pub struct CronUpdateArgs {
-    /// Cron ID (cron_…)
+    /// Cron ID (cron_…) or name
+    #[arg(value_name = "ID|NAME")]
     pub id: String,
     /// New name
     #[arg(long)]
@@ -143,6 +155,9 @@ pub struct CronSyncArgs {
     /// Validate and show what would change without changing anything
     #[arg(long)]
     pub dry_run: bool,
+    /// Do not check the cron routes after syncing
+    #[arg(long)]
+    pub no_check: bool,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -228,7 +243,7 @@ pub fn add_body(args: &CronAddArgs) -> std::result::Result<Value, JobsError> {
     Ok(object(pairs))
 }
 
-/// `PATCH /v1/crons/{id}` body; only the flags given.
+/// `PATCH /v1/crons/{id or name}` body; only the flags given.
 pub fn update_body(args: &CronUpdateArgs) -> std::result::Result<Value, JobsError> {
     if let Some(path) = &args.path {
         validate_path(path)?;
@@ -287,6 +302,131 @@ pub async fn sync(
             Some(&json!({ "crons": specs })),
         )
         .await
+}
+
+/// `POST /v1/crons/check`: the Worker sends one request without credentials to the target of
+/// one cron (by id or name) or of every enabled cron, and reports what answered.
+pub async fn check(
+    client: &JobsClient,
+    cron: Option<&str>,
+) -> std::result::Result<Value, JobsError> {
+    let body = object([("cron", cron.map(|cron| json!(cron)))]);
+    client
+        .request(Method::POST, &["crons", "check"], &[], Some(&body))
+        .await
+}
+
+/// The route check that follows `d1v cron sync`: adds the check result to the sync result as
+/// `"checks"`. It never fails the sync: a Worker without the check route (404) and a network
+/// error are skipped, anything else is reported as a hint.
+async fn check_after_sync(ctx: &Context, client: &JobsClient, data: &mut Value) {
+    match check(client, None).await {
+        Ok(checks) => {
+            if let Some(map) = data.as_object_mut() {
+                map.insert("checks".into(), checks);
+            }
+        }
+        Err(err)
+            if err.is_network() || err.status() == Some(404) || err.code() == Some("NOT_FOUND") =>
+        {
+            tracing::debug!(%err, "skipped the cron route check");
+        }
+        Err(err) => ctx.output.hint(&format!(
+            "The crons are synced, but their routes could not be checked: {err}. Run `d1v cron check`."
+        )),
+    }
+}
+
+fn check_items(data: &Value) -> &[Value] {
+    data.get("checks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
+fn check_ok(check: &Value) -> bool {
+    check.get("ok").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// `publish  POST https://app.example.com/cron/publish  401`
+fn check_summary(check: &Value) -> String {
+    format!(
+        "{}  {} {}  {}",
+        field_str(check, "name"),
+        field_str(check, "method"),
+        field_str(check, "url"),
+        field_str(check, "status"),
+    )
+}
+
+/// The Worker's hint under a failing check, when it sent one.
+fn check_hint(check: &Value) -> Option<Line> {
+    let hint = check.get("hint").and_then(Value::as_str)?;
+    Some(
+        Line::new()
+            .push_plain("    ")
+            .push_styled(hint.to_string(), theme::ansi::hint()),
+    )
+}
+
+/// One line per check for `d1v cron check`: the summary, then `OK` or the problem.
+struct CheckView<'a>(&'a Value);
+
+impl Render for CheckView<'_> {
+    fn render(&self, ctx: &mut RenderContext<'_>) -> io::Result<()> {
+        let checks = check_items(self.0);
+        if checks.is_empty() {
+            return writeln!(ctx.writer, "No enabled crons to check.");
+        }
+        for check in checks {
+            let line = Line::new().push_plain(format!("{}  ", check_summary(check)));
+            if check_ok(check) {
+                line.push_styled("OK", theme::ansi::success()).render(ctx)?;
+                writeln!(ctx.writer)?;
+                continue;
+            }
+            line.push_styled(field_str(check, "problem"), theme::ansi::error())
+                .render(ctx)?;
+            writeln!(ctx.writer)?;
+            if let Some(hint) = check_hint(check) {
+                hint.render(ctx)?;
+                writeln!(ctx.writer)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `d1v cron sync` in text mode: the cron table, then a warning per failing route check.
+struct SyncView<'a> {
+    crons: ListView<'a>,
+    checks: Option<&'a Value>,
+}
+
+impl Render for SyncView<'_> {
+    fn render(&self, ctx: &mut RenderContext<'_>) -> io::Result<()> {
+        self.crons.render(ctx)?;
+        let Some(data) = self.checks else {
+            return Ok(());
+        };
+        for check in check_items(data).iter().filter(|check| !check_ok(check)) {
+            Line::styled(
+                format!(
+                    "Warning: cron {}: {}",
+                    check_summary(check),
+                    field_str(check, "problem")
+                ),
+                theme::ansi::warning(),
+            )
+            .render(ctx)?;
+            writeln!(ctx.writer)?;
+            if let Some(hint) = check_hint(check) {
+                hint.render(ctx)?;
+                writeln!(ctx.writer)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// True when `d1v.json` has a top-level `"crons"` key (an empty list counts: it removes the
@@ -413,6 +553,15 @@ pub async fn run(ctx: &Context, args: CronArgs) -> Result<()> {
                 &data,
             )
         }
+        CronCommand::Check { cron } => {
+            let data = check(&client, cron.as_deref()).await?;
+            ctx.present(CheckView(&data), &data)?;
+            // The report is out; a failing check only sets the exit code.
+            if data.get("ok").and_then(Value::as_bool) == Some(false) {
+                return Err(crate::error::Error::CheckFailed);
+            }
+            Ok(())
+        }
         CronCommand::Logs(logs) => {
             let data = client
                 .request(Method::GET, &["deliveries"], &logs_query(&logs), None)
@@ -476,7 +625,7 @@ async fn run_sync(ctx: &Context, conn: &JobsConnArgs, args: &CronSyncArgs) -> Re
     }
 
     let client = connect(ctx, conn).await?;
-    let data = sync(&client, &specs).await?;
+    let mut data = sync(&client, &specs).await?;
     let (created, updated, deleted) = (
         count(data.get("created")),
         count(data.get("updated")),
@@ -493,12 +642,19 @@ async fn run_sync(ctx: &Context, conn: &JobsConnArgs, args: &CronSyncArgs) -> Re
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    // The crons are in place either way; a route that fails the check is reported, not fatal.
+    if !args.no_check {
+        check_after_sync(ctx, &client, &mut data).await;
+    }
     ctx.present(
-        ListView {
-            items: &crons,
-            columns: CRON_COLUMNS,
-            empty: "No crons.",
-            next_cursor: None,
+        SyncView {
+            crons: ListView {
+                items: &crons,
+                columns: CRON_COLUMNS,
+                empty: "No crons.",
+                next_cursor: None,
+            },
+            checks: data.get("checks"),
         },
         &data,
     )
@@ -736,6 +892,234 @@ mod tests {
         assert_eq!(count(Some(&json!(["a", "b"]))), 2);
     }
 
+    fn failing_checks() -> Value {
+        json!({
+            "ok": false,
+            "checks": [
+                {
+                    "cronId": "cron_1", "name": "cleanup", "method": "POST",
+                    "url": "https://app.example.com/api/cron/cleanup", "status": 401,
+                    "ok": true, "problem": null, "hint": null, "durationMs": 41
+                },
+                {
+                    "cronId": "cron_2", "name": "publish", "method": "POST",
+                    "url": "https://app.example.com/cron/publish", "status": 200,
+                    "ok": false, "problem": "open",
+                    "hint": "The route answers callers without a signature; verify D1V_CRON_SECRET.",
+                    "durationMs": 88
+                },
+                {
+                    "cronId": "cron_3", "name": "digest", "method": "GET", "url": null,
+                    "status": null, "ok": false, "problem": "no_base_url", "hint": null,
+                    "durationMs": null
+                }
+            ]
+        })
+    }
+
+    fn text(view: impl Render) -> String {
+        crate::text::RenderDisplay::new(view).to_string()
+    }
+
+    #[test]
+    fn id_or_name_arguments() {
+        let CronCommand::Run { id } = parse(&["run", "publish"]).command else {
+            panic!()
+        };
+        assert_eq!(id, "publish");
+        let CronCommand::Check { cron } = parse(&["check"]).command else {
+            panic!()
+        };
+        assert_eq!(cron, None);
+        let CronCommand::Check { cron } = parse(&["check", "publish"]).command else {
+            panic!()
+        };
+        assert_eq!(cron.as_deref(), Some("publish"));
+        let CronCommand::Sync(sync) = parse(&["sync", "--no-check"]).command else {
+            panic!()
+        };
+        assert!(sync.no_check);
+    }
+
+    #[tokio::test]
+    async fn check_passes_when_every_route_refuses_unsigned_callers() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/crons/check")
+                .header("authorization", "Bearer jobs_live_abc")
+                .json_body(json!({}));
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {"ok": true, "checks": [{
+                    "cronId": "cron_1", "name": "cleanup", "method": "POST",
+                    "url": "https://app.example.com/api/cron/cleanup", "status": 401,
+                    "ok": true, "problem": null, "hint": null, "durationMs": 41
+                }]}
+            }));
+        });
+        let dir = temp_project(&format!("D1V_JOBS_API_URL={}\n", server.url("/v1")), None);
+        let dir_arg = dir.display().to_string();
+
+        let client = JobsClient::new(&server.url("/v1"), "jobs_live_abc").unwrap();
+        let data = check(&client, None).await.unwrap();
+        assert_eq!(data["ok"], true);
+        assert_eq!(
+            text(CheckView(&data)),
+            "cleanup  POST https://app.example.com/api/cron/cleanup  401  OK\n"
+        );
+        assert_eq!(
+            text(CheckView(&json!({"ok": true, "checks": []}))),
+            "No enabled crons to check.\n"
+        );
+
+        // The command itself exits 0.
+        let args = parse(&["check", "--token", "jobs_live_abc", "--dir", &dir_arg]);
+        run(&test_ctx(), args).await.unwrap();
+        mock.assert_hits(2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_fails_the_command_when_a_route_fails() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1/crons/check")
+                .json_body(json!({"cron": "publish"}));
+            then.status(200)
+                .json_body(json!({"success": true, "data": failing_checks()}));
+        });
+        let dir = temp_project(&format!("D1V_JOBS_API_URL={}\n", server.url("/v1")), None);
+        let dir_arg = dir.display().to_string();
+
+        let client = JobsClient::new(&server.url("/v1"), "t").unwrap();
+        let data = check(&client, Some("publish")).await.unwrap();
+        assert_eq!(data, failing_checks());
+        assert_eq!(
+            text(CheckView(&data)),
+            "cleanup  POST https://app.example.com/api/cron/cleanup  401  OK\n\
+             publish  POST https://app.example.com/cron/publish  200  open\n\
+             \x20   The route answers callers without a signature; verify D1V_CRON_SECRET.\n\
+             digest  GET -  -  no_base_url\n"
+        );
+
+        // The report is printed once; the failure is only the exit code.
+        let args = parse(&["check", "publish", "--token", "t", "--dir", &dir_arg]);
+        let err = run(&test_ctx(), args).await.unwrap_err();
+        assert!(matches!(err, crate::error::Error::CheckFailed));
+        assert_eq!(err.exit_code_raw(), 1);
+        mock.assert_hits(2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_reports_failing_route_checks_without_failing() {
+        let server = MockServer::start();
+        let put = server.mock(|when, then| {
+            when.method(PUT).path("/v1/crons");
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {"created": 1, "updated": 0, "deleted": 0, "crons": []}
+            }));
+        });
+        let checked = server.mock(|when, then| {
+            when.method(POST).path("/v1/crons/check");
+            then.status(200)
+                .json_body(json!({"success": true, "data": failing_checks()}));
+        });
+        let client = JobsClient::new(&server.url("/v1"), "t").unwrap();
+        let mut data = sync(&client, &[]).await.unwrap();
+        check_after_sync(&test_ctx(), &client, &mut data).await;
+        assert_eq!(
+            data,
+            json!({
+                "created": 1, "updated": 0, "deleted": 0, "crons": [],
+                "checks": failing_checks()
+            })
+        );
+        assert_eq!(
+            text(SyncView {
+                crons: ListView {
+                    items: &[],
+                    columns: CRON_COLUMNS,
+                    empty: "No crons.",
+                    next_cursor: None,
+                },
+                checks: data.get("checks"),
+            }),
+            "No crons.\n\
+             Warning: cron publish  POST https://app.example.com/cron/publish  200: open\n\
+             \x20   The route answers callers without a signature; verify D1V_CRON_SECRET.\n\
+             Warning: cron digest  GET -  -: no_base_url\n"
+        );
+
+        // `d1v cron sync` exits 0 with failing checks, and `--no-check` does not call the route.
+        let dir = temp_project(
+            &format!("D1V_JOBS_API_URL={}\n", server.url("/v1")),
+            Some(r#"{"crons": []}"#),
+        );
+        let dir_arg = dir.display().to_string();
+        run(
+            &test_ctx(),
+            parse(&["sync", "--token", "t", "--dir", &dir_arg]),
+        )
+        .await
+        .unwrap();
+        checked.assert_hits(2);
+        run(
+            &test_ctx(),
+            parse(&["sync", "--no-check", "--token", "t", "--dir", &dir_arg]),
+        )
+        .await
+        .unwrap();
+        checked.assert_hits(2);
+        put.assert_hits(3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_survives_a_worker_without_the_check_route() {
+        let server = MockServer::start();
+        server.mock(|when, then| {
+            when.method(PUT).path("/v1/crons");
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {"created": 0, "updated": 0, "deleted": 0, "crons": []}
+            }));
+        });
+        let missing = server.mock(|when, then| {
+            when.method(POST).path("/v1/crons/check");
+            then.status(404).json_body(json!({
+                "success": false, "error": "not found", "code": "NOT_FOUND"
+            }));
+        });
+        let client = JobsClient::new(&server.url("/v1"), "t").unwrap();
+        let mut data = sync(&client, &[]).await.unwrap();
+        let synced = data.clone();
+        check_after_sync(&test_ctx(), &client, &mut data).await;
+        assert_eq!(data, synced, "no \"checks\" key without a check result");
+
+        let dir = temp_project(
+            &format!("D1V_JOBS_API_URL={}\n", server.url("/v1")),
+            Some(r#"{"crons": []}"#),
+        );
+        let dir_arg = dir.display().to_string();
+        run(
+            &test_ctx(),
+            parse(&["sync", "--token", "t", "--dir", &dir_arg]),
+        )
+        .await
+        .unwrap();
+        missing.assert_hits(2);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // Nothing listening at all: still not an error.
+        let offline = JobsClient::new("http://127.0.0.1:9/v1", "t").unwrap();
+        check_after_sync(&test_ctx(), &offline, &mut data).await;
+        assert_eq!(data, synced);
+    }
+
     #[tokio::test]
     async fn run_and_rm_hit_cron_routes() {
         let server = MockServer::start();
@@ -764,5 +1148,18 @@ mod tests {
         );
         run.assert();
         rm.assert();
+
+        // A name goes into the same path segment, percent-encoded; the Worker resolves it.
+        let by_name = server.mock(|when, then| {
+            when.method(POST).path("/v1/crons/daily%20digest/run");
+            then.status(201)
+                .json_body(json!({"success": true, "data": {"id": "job_10"}}));
+        });
+        let job = client
+            .request(Method::POST, &["crons", "daily digest", "run"], &[], None)
+            .await
+            .unwrap();
+        assert_eq!(job["id"], "job_10");
+        by_name.assert();
     }
 }

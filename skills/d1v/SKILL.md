@@ -172,13 +172,26 @@ serves them; `--no-cron-sync` skips that. Sync replaces only crons from
 
 ```bash
 d1v cron sync --dry-run --format json   # validate + diff before deploying
-d1v cron sync --format json             # apply now without deploying
+d1v cron sync --format json             # apply now without deploying, then check the routes
+d1v cron check --format json            # check every enabled cron's route; or: check <id|name>
 ```
+
+`d1v cron check` sends one request without credentials to each cron's route.
+A check is `ok` when the route answered 401 or 403; otherwise `problem` is
+`not_found`, `method_not_allowed`, `open` (the route answers unsigned
+callers: add the verification below), `redirect`, `server_error`,
+`unreachable`, `no_base_url` or `unexpected_status`, with a `hint`. It exits
+1 when any check failed; the JSON on stdout is the same `{ ok, checks }`
+either way. `d1v cron sync` runs the check after syncing and puts it under
+`"checks"` in its JSON; a failing check does not fail the sync (`--no-check`
+skips it). `d1v deploy` syncs but does not check, since the new deployment
+may not be live yet: run `d1v cron check` once it is.
 
 Schedules: 5-field cron, `@hourly|@daily|@weekly|@monthly`, or `every 5m`.
 Optional per cron: `target` (`production`|`development`), `method`
 (`POST`|`GET`), `body`, `retry` (default false: one attempt). Also
-`d1v cron ls|add|update|rm|run`.
+`d1v cron ls|add|update|rm|run`; `update`, `rm`, `run` and `check` take a
+cron's id or its name.
 
 Every route that receives a delivery must:
 
@@ -203,7 +216,8 @@ The token comes from `--token`, `D1V_JOBS_TOKEN`, `.env.local`, `.env`, or the
 project env (logged in). Worker errors in JSON mode have `kind: "jobs_api"`
 and string codes: `HOST_NOT_ALLOWED` (`details.allowedHosts`), `PLAN_LIMIT`
 (`details.limit/value/plan`), `RATE_LIMITED`
-(`details.retry_after`), `UNAUTHORIZED`; `JOBS_TOKEN_MISSING` means run
+(`details.retry_after`), `UNAUTHORIZED`, `NOT_FOUND`; follow `hint` when
+the error has one; `JOBS_TOKEN_MISSING` means run
 you are not logged in or not in a project directory (pass `--project-id`). Do not retry `PLAN_LIMIT` or `QUOTA_EXCEEDED`.
 
 ## Deployments

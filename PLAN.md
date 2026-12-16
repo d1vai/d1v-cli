@@ -1,3 +1,61 @@
+# Goal: `d1v cron check` and id-or-name cron addressing (v0.1.55)
+
+## Current Execution
+
+- Goal: follow the d1v Jobs Worker contract change: error bodies carry an
+  optional `hint`, cron routes accept an id or a name, and
+  `POST /v1/crons/check` probes each cron's target without credentials.
+- Background: a cron whose route is missing or answers unsigned callers only
+  shows up later as failed or forged deliveries. `d1v cron check` and the
+  check after `d1v cron sync` report it at once. `sync_after_deploy` is left
+  alone: the new deployment may not be live when it runs.
+- Selected validators: `@cli-ux-qa`, `@cli-json-qa`, `@api-backend-qa`,
+  `@docs-adoption-qa`.
+- Todo:
+  - [x] `JobsError::Api` keeps the Worker's `hint` and prefers it over the
+    built-in per-code text.
+    - Evidence: `worker_hint_wins_over_the_built_in_text` (a blank hint falls
+      back to the per-code text); `d1v cron rm nope` against a local mock
+      printed the Worker's hint in text and in the JSON error.
+  - [x] `d1v cron update|rm|run <ID|NAME>` help and messages.
+    - Evidence: `cron rm --help` shows `<ID|NAME>`; `run_and_rm_hit_cron_routes`
+      sends a name as one percent-encoded path segment.
+  - [x] `d1v cron check [ID|NAME]`: one line per check, raw `data` in JSON,
+    exit 1 when a check fails.
+    - Evidence: `check_passes_when_every_route_refuses_unsigned_callers`,
+      `check_fails_the_command_when_a_route_fails`. Built binary against a
+      local mock: exit 1 with a failing check, stdout one JSON document
+      (`{ ok, checks }`), stderr empty; exit 0 when all pass. The failure is
+      `Error::CheckFailed`, which sets the exit code and prints nothing more.
+  - [x] `d1v cron sync` checks the routes afterwards (`--no-check` skips);
+    a failing check or an older Worker (404) never fails the sync.
+    - Evidence: `sync_reports_failing_route_checks_without_failing`,
+      `sync_survives_a_worker_without_the_check_route` (404 and nothing
+      listening). Built binary: exit 0, warning lines in text, `"checks"` in
+      JSON, no `"checks"` key with `--no-check` or a 404.
+  - [x] README, README.zh-Hans and `skills/d1v/SKILL.md`.
+    - Evidence: both READMEs gained a crons section and a Core Resources row;
+      the skill documents `cron check`, the problems, exit code and `"checks"`.
+  - [x] Workspace version 0.1.55.
+    - Evidence: `cargo fmt --all -- --check`; `cargo test` (214 CLI + 2 binary
+      tests passed); `cron --help`, `cron check --help`.
+
+### Validator Handoff
+
+- Result: passed for the CLI; the Worker side is not released yet.
+- Checked: help text and value names, text and JSON output of `cron check` and
+  `cron sync`, exit codes, stdout/stderr separation, hint passthrough.
+- Passed: all checks above, against httpmock and a local mock server.
+- Failed: none.
+- Not checked: the live Worker at jobs.d1v.ai (the check route and
+  name addressing ship there separately).
+- Risk: `d1v cron check` against an older Worker fails with 404 `NOT_FOUND`
+  and the generic id-or-name hint. `cron rm <name>` falls back to
+  `{ "id": <what was typed>, "deleted": true }` when the Worker returns no data.
+- Plan update: complete.
+
+---
+
 # Goal: Local daemon (`d1vd`) for the native macOS workbench
 
 ## Current Execution

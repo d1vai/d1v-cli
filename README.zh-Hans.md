@@ -347,6 +347,7 @@ d1v auth login
 | 数据库 | 查看 schema/data，管理迁移 | `d1v db schema ...` |
 | GitHub | 绑定仓库、导入项目 | `d1v github status` |
 | Expose | 临时公开本地 HTTP 端口 | `d1v expose 3000` |
+| 定时与延迟任务 | 按计划或延迟回调项目路由 | `d1v cron ls` |
 | Runtime | 配对并运行本地 Runtime | `d1v agent pair` |
 
 ### 初始化开发环境
@@ -429,6 +430,22 @@ d1v project ensure database
 d1v project ensure db analytics
 d1v --format json project ensure pay
 ```
+
+### 定时任务与延迟任务
+
+d1v Jobs 按计划（`d1v cron`）或在延迟后一次性（`d1v jobs`）回调项目的某个路由。在 `d1v.json` 中声明 cron；`d1v deploy` 会应用它们，`d1v cron sync` 则不部署直接应用。
+
+```sh
+d1v cron ls
+d1v cron sync --dry-run          # 校验 d1v.json 并显示差异
+d1v cron sync                    # 应用，然后检查每个 cron 路由（--no-check 跳过）
+d1v cron check                   # 检查所有已启用 cron 的路由
+d1v cron check publish           # 检查单个 cron，可用 id 或名称
+d1v cron run publish             # 立即触发；`update`、`rm`、`run` 都接受 id 或名称
+d1v cron logs --status failed
+```
+
+`d1v cron check` 会向每个 cron 的路由发送一次不带凭证的请求。路由存在并以 401 或 403 拒绝未签名的调用方即为通过；路由不存在、发生重定向或对任何人都正常响应时，会连同提示一起报告。只要有一项检查失败，命令以退出码 1 结束。`d1v cron sync` 在同步后执行同样的检查，对每个失败的路由打印一条警告，但不会让同步失败；使用 `--format json` 时结果位于 `"checks"` 下。
 
 ### GitHub 跳转路径
 

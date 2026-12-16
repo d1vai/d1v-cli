@@ -358,6 +358,7 @@ d1v auth login
 | Database | Inspect schema/data and manage migrations | `d1v db schema ...` |
 | GitHub | Bind repositories and import projects | `d1v github status` |
 | Expose | Publish a local HTTP port temporarily | `d1v expose 3000` |
+| Crons and jobs | Scheduled and delayed callbacks to project routes | `d1v cron ls` |
 | Runtime | Pair and run a local runtime | `d1v agent pair` |
 
 ### Create A New App
@@ -460,6 +461,22 @@ d1v project ensure database
 d1v project ensure db analytics
 d1v --format json project ensure pay
 ```
+
+### Crons And Delayed Jobs
+
+d1v Jobs calls a route of the project on a schedule (`d1v cron`) or once after a delay (`d1v jobs`). Declare crons in `d1v.json`; `d1v deploy` applies them, and `d1v cron sync` applies them without deploying.
+
+```sh
+d1v cron ls
+d1v cron sync --dry-run          # validate d1v.json and show the diff
+d1v cron sync                    # apply, then check every cron route (--no-check skips)
+d1v cron check                   # check every enabled cron's route
+d1v cron check publish           # one cron, by id or name
+d1v cron run publish             # trigger now; `update`, `rm` and `run` take an id or a name
+d1v cron logs --status failed
+```
+
+`d1v cron check` sends one request without credentials to each cron's route. A route passes when it exists and refuses the unsigned caller with 401 or 403; a missing route, a redirect, or a route that answers anyone is reported with a hint. The command exits 1 when a check fails. `d1v cron sync` runs the same check after syncing and prints a warning per failing route, without failing the sync; with `--format json` the result is under `"checks"`.
 
 ### GitHub Handoff
 
