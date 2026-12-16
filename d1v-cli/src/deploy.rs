@@ -229,6 +229,9 @@ pub struct ProjectDeployArgs {
     /// Deploy the code in the cloud workspace container instead of pushing local commits
     #[arg(long)]
     pub remote_workspace: bool,
+    /// Do not apply the crons declared in ./d1v.json after the deploy
+    #[arg(long)]
+    pub no_cron_sync: bool,
 }
 
 #[derive(Args)]
@@ -377,6 +380,10 @@ pub async fn run(ctx: &Context, command: DeployCommand) -> Result<()> {
             )
             .await?;
             ctx.success(format!("Preview deployment requested for {}", project_id));
+            if !args.no_cron_sync {
+                crate::jobs::cron::sync_after_deploy(ctx, &std::env::current_dir()?, &project_id)
+                    .await;
+            }
             ctx.present(
                 DeployResponseView {
                     title: "Preview deployment",
@@ -403,6 +410,10 @@ pub async fn run(ctx: &Context, command: DeployCommand) -> Result<()> {
                 "Production deployment requested for {}",
                 project_id
             ));
+            if !args.no_cron_sync {
+                crate::jobs::cron::sync_after_deploy(ctx, &std::env::current_dir()?, &project_id)
+                    .await;
+            }
             ctx.present(
                 DeployResponseView {
                     title: "Production deployment",

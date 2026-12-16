@@ -212,5 +212,6 @@ pub async fn run(ctx: &Context, preview: bool) -> Result<()> {
         .or(deployment.vercel_url.as_deref())
         .unwrap_or("-");
     ctx.success(format!("{ready_message}: {ready_url}"));
+    crate::jobs::cron::sync_after_deploy(ctx, &path, &project_id).await;
     Ok(())
 }

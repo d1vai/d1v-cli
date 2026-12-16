@@ -145,17 +145,19 @@ d1v Jobs (`https://jobs.d1v.ai`) calls your app's HTTP routes later. Pick:
 - **Neither**: work that finishes within the request, or that a user action
   already triggers. Do not add jobs for that.
 
-```bash
-d1v project ensure jobs --format json   # D1V_JOBS_API_URL, D1V_JOBS_TOKEN, D1V_CRON_SECRET
-d1v pull                                # refresh .env
-```
+New projects have Jobs on already. For older ones you do not need to do
+anything: the first `d1v cron` / `d1v jobs` command in the project directory
+enables it (free) and writes `D1V_JOBS_API_URL`, `D1V_JOBS_TOKEN` and
+`D1V_CRON_SECRET` into `.env`. `d1v project ensure jobs` does the same explicitly.
 
 `D1V_JOBS_TOKEN` is a test token (`jobs_test_…`, calls the development URL,
 1,000 free deliveries a day) in dev and preview, and a live one in production.
 `D1V_CRON_SECRET` signs every delivery. Both are server-side secrets.
 
-`d1v.json` at the project root, then sync (replaces only crons from `d1v.json`;
-dashboard/API crons are kept):
+Declare crons in `d1v.json` at the project root. Every `d1v deploy` (preview or
+prod) applies them after a successful deploy, so they ship with the route that
+serves them; `--no-cron-sync` skips that. Sync replaces only crons from
+`d1v.json`; dashboard/API crons are kept. An empty `"crons": []` removes them.
 
 ```json
 { "crons": [
@@ -165,8 +167,8 @@ dashboard/API crons are kept):
 ```
 
 ```bash
-d1v cron sync --dry-run --format json   # validate + diff
-d1v cron sync --format json             # prints created / updated / deleted
+d1v cron sync --dry-run --format json   # validate + diff before deploying
+d1v cron sync --format json             # apply now without deploying
 ```
 
 Schedules: 5-field cron, `@hourly|@daily|@weekly|@monthly`, or `every 5m`.
@@ -198,7 +200,7 @@ project env (logged in). Worker errors in JSON mode have `kind: "jobs_api"`
 and string codes: `HOST_NOT_ALLOWED` (`details.allowedHosts`), `PLAN_LIMIT`
 (`details.limit/value/plan`), `TEST_QUOTA_EXCEEDED`/`RATE_LIMITED`
 (`details.retry_after`), `UNAUTHORIZED`; `JOBS_TOKEN_MISSING` means run
-`d1v project ensure jobs`. Do not retry `PLAN_LIMIT` or `QUOTA_EXCEEDED`.
+you are not logged in or not in a project directory (pass `--project-id`). Do not retry `PLAN_LIMIT` or `QUOTA_EXCEEDED`.
 
 ## Deployments
 

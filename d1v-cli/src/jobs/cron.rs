@@ -1,6 +1,6 @@
 //! `d1v cron`: project crons on d1v Jobs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand, ValueEnum};
 use reqwest::Method;
@@ -289,6 +289,51 @@ pub async fn sync(
         .await
 }
 
+/// True when `d1v.json` has a top-level `"crons"` key (an empty list counts: it removes the
+/// crons the file used to manage).
+pub fn declares_crons(content: &str) -> bool {
+    serde_json::from_str::<Value>(content)
+        .ok()
+        .and_then(|value| value.get("crons").cloned())
+        .is_some()
+}
+
+/// Called after a successful `d1v deploy`: applies the crons declared in `<dir>/d1v.json`, so
+/// crons ship with the code that serves them. Problems are reported as hints and never fail
+/// the deploy, which already succeeded.
+pub async fn sync_after_deploy(ctx: &Context, dir: &Path, project_id: &str) {
+    let file = dir.join("d1v.json");
+    let Ok(content) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    if !declares_crons(&content) {
+        return;
+    }
+    let result = async {
+        let specs = config::parse(&content)?;
+        let conn = JobsConnArgs {
+            token: None,
+            dir: Some(dir.to_path_buf()),
+            project_id: Some(project_id.to_string()),
+        };
+        let client = connect(ctx, &conn).await?;
+        let data = sync(&client, &specs).await?;
+        Ok::<_, crate::error::Error>((specs.len(), data))
+    }
+    .await;
+    match result {
+        Ok((total, data)) => ctx.output.hint(&format!(
+            "Synced {total} crons from d1v.json: {} created, {} updated, {} deleted",
+            count(data.get("created")),
+            count(data.get("updated")),
+            count(data.get("deleted")),
+        )),
+        Err(err) => ctx.output.hint(&format!(
+            "The deploy succeeded, but syncing crons from d1v.json failed: {err}. Fix d1v.json and run `d1v cron sync`."
+        )),
+    }
+}
+
 pub async fn run(ctx: &Context, args: CronArgs) -> Result<()> {
     let CronArgs { conn, command } = args;
 
@@ -570,6 +615,95 @@ mod tests {
             logs_query(&logs),
             vec![("limit", "5".to_string()), ("status", "failed".to_string())]
         );
+    }
+
+    #[test]
+    fn declares_crons_only_with_a_crons_key() {
+        assert!(declares_crons(r#"{"crons": []}"#));
+        assert!(declares_crons(
+            r#"{"name": "app", "crons": [{"name": "a"}]}"#
+        ));
+        assert!(!declares_crons(r#"{"name": "app"}"#));
+        assert!(!declares_crons("not json"));
+    }
+
+    fn test_ctx() -> Context {
+        Context::new_without_token_lookup(
+            crate::output::Format::Json,
+            anstream::ColorChoice::Never,
+            crate::base_url::from_cli(Some("http://127.0.0.1:9".to_string())),
+        )
+        .unwrap()
+    }
+
+    fn temp_project(env: &str, d1v_json: Option<&str>) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "d1v-cron-deploy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), env).unwrap();
+        if let Some(content) = d1v_json {
+            std::fs::write(dir.join("d1v.json"), content).unwrap();
+        }
+        dir
+    }
+
+    #[tokio::test]
+    async fn deploy_syncs_crons_declared_in_d1v_json() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(PUT)
+                .path("/v1/crons")
+                .header("authorization", "Bearer jobs_test_abc")
+                .json_body(json!({"crons": [
+                    {"name": "cleanup", "path": "/api/cron/cleanup", "schedule": "*/5 * * * *"}
+                ]}));
+            then.status(200).json_body(json!({
+                "success": true,
+                "data": {"created": 1, "updated": 0, "deleted": 0, "crons": []}
+            }));
+        });
+        let dir = temp_project(
+            &format!(
+                "D1V_JOBS_TOKEN=jobs_test_abc\nD1V_JOBS_API_URL={}\n",
+                server.url("/v1")
+            ),
+            Some(
+                r#"{"crons": [{"name": "cleanup", "path": "/api/cron/cleanup", "schedule": "*/5 * * * *"}]}"#,
+            ),
+        );
+        sync_after_deploy(&test_ctx(), &dir, "proj_1").await;
+        mock.assert();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn deploy_skips_projects_without_crons_and_survives_bad_config() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(PUT).path("/v1/crons");
+            then.status(200)
+                .json_body(json!({"success": true, "data": {}}));
+        });
+        let env = format!(
+            "D1V_JOBS_TOKEN=jobs_test_abc\nD1V_JOBS_API_URL={}\n",
+            server.url("/v1")
+        );
+        for d1v_json in [
+            None,
+            Some(r#"{"name": "no crons here"}"#),
+            Some(r#"{"crons": [{"name": "x"}]}"#),
+        ] {
+            let dir = temp_project(&env, d1v_json);
+            sync_after_deploy(&test_ctx(), &dir, "proj_1").await; // must not panic or error
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        mock.assert_hits(0);
     }
 
     #[tokio::test]

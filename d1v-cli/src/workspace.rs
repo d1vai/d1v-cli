@@ -728,7 +728,7 @@ pub(crate) fn parse_env_content(content: &str) -> HashMap<String, String> {
 /// Reference page for every variable d1v provisions.
 const ENV_REFERENCE_URL: &str = "https://www.d1v.ai/docs/environment";
 
-fn merge_provisioned_env(
+pub(crate) fn merge_provisioned_env(
     root: &Path,
     variables: &[d1v_api::api::projects::ProvisionedEnvironmentVariable],
 ) -> Result<usize> {

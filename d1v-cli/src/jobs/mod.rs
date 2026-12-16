@@ -26,8 +26,8 @@ pub const DEFAULT_API_URL: &str = "https://jobs.d1v.ai/v1";
 pub const TOKEN_KEY: &str = "D1V_JOBS_TOKEN";
 pub const API_URL_KEY: &str = "D1V_JOBS_API_URL";
 
-const ENSURE_HINT: &str = "Run `d1v project ensure jobs` to provision d1v Jobs, then `d1v pull` \
-     (or `d1v init . --project-id <id>`) to refresh .env; or pass --token / set D1V_JOBS_TOKEN.";
+const ENSURE_HINT: &str = "Log in (`d1v auth login`) and run inside the project directory (or pass \
+     --project-id) so d1v can enable Jobs and read D1V_JOBS_TOKEN; or pass --token / set D1V_JOBS_TOKEN.";
 
 /// Connection options shared by every `d1v cron` and `d1v jobs` subcommand.
 #[derive(Args, Clone, Debug, Default)]
@@ -262,8 +262,16 @@ pub async fn connect(ctx: &Context, conn: &JobsConnArgs) -> Result<JobsClient> {
     let (mut token, mut api_url) = resolve_local(conn.token.as_deref(), &local);
 
     if token.is_none() {
-        match fetch_project_env(ctx, conn, &dir).await {
-            Ok(remote) => {
+        let project_id = resolve_project_id(conn, &dir).ok().flatten();
+        match fetch_project_env(ctx, project_id.as_deref()).await {
+            Ok(mut remote) => {
+                if !has_value(&remote, TOKEN_KEY)
+                    && let Some(project_id) = project_id.as_deref()
+                {
+                    // Jobs is free to turn on and only adds three variables, so enable it here
+                    // instead of sending the agent off to run `d1v project ensure jobs` first.
+                    remote = enable_jobs(ctx, project_id, &dir).await?;
+                }
                 token = remote
                     .get(TOKEN_KEY)
                     .filter(|value| !value.trim().is_empty())
@@ -296,13 +304,97 @@ pub async fn connect(ctx: &Context, conn: &JobsConnArgs) -> Result<JobsClient> {
     JobsClient::new(api_url.as_deref().unwrap_or(DEFAULT_API_URL), &token)
 }
 
+fn has_value(vars: &HashMap<String, String>, key: &str) -> bool {
+    vars.get(key).is_some_and(|value| !value.trim().is_empty())
+}
+
+/// Variables d1v Jobs provisions, with the comment written above each one in `.env`.
+const JOBS_ENV: [(&str, &str); 3] = [
+    (API_URL_KEY, "d1v Jobs API base URL (already ends in /v1)"),
+    (
+        TOKEN_KEY,
+        "d1v Jobs token: jobs_test_ in development, swapped for jobs_live_ at release",
+    ),
+    (
+        "D1V_CRON_SECRET",
+        "Signs every d1v Jobs delivery; verify it in your callback handlers",
+    ),
+];
+
+/// Turns d1v Jobs on for the project, re-reads the project env, and writes the three Jobs
+/// variables into `<dir>/.env` when the directory already has one.
+async fn enable_jobs(
+    ctx: &Context,
+    project_id: &str,
+    dir: &Path,
+) -> Result<HashMap<String, String>> {
+    ctx.output.hint(&format!(
+        "d1v Jobs is not enabled for project {project_id} yet; enabling it (free, adds D1V_JOBS_API_URL, D1V_JOBS_TOKEN and D1V_CRON_SECRET)"
+    ));
+    let result = ctx
+        .client
+        .project(project_id)
+        .integrations()
+        .ensure()
+        .newapi(false)
+        .database(false)
+        .pay(false)
+        .storage(false)
+        .resend(false)
+        .analytics(false)
+        .jobs(true)
+        .call()
+        .await?;
+    if let Some(error) = result
+        .jobs
+        .error
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        return Err(JobsError::MissingToken(format!(
+            "enabling d1v Jobs for project {project_id} failed: {error}"
+        ))
+        .into());
+    }
+    let remote = fetch_project_env(ctx, Some(project_id))
+        .await
+        .map_err(JobsError::MissingToken)?;
+    if dir.join(".env").is_file() {
+        let variables = JOBS_ENV
+            .iter()
+            .filter_map(|(key, description)| {
+                remote
+                    .get(*key)
+                    .filter(|v| !v.trim().is_empty())
+                    .map(
+                        |value| d1v_api::api::projects::ProvisionedEnvironmentVariable {
+                            key: (*key).to_string(),
+                            value: value.trim().to_string(),
+                            description: Some((*description).to_string()),
+                            integration: "jobs".to_string(),
+                            ..Default::default()
+                        },
+                    )
+            })
+            .collect::<Vec<_>>();
+        let written = workspace::merge_provisioned_env(dir, &variables)?;
+        ctx.output.hint(&format!(
+            "Enabled d1v Jobs and wrote {written} variables to {}",
+            dir.join(".env").display()
+        ));
+    } else {
+        ctx.output.hint(&format!(
+            "Enabled d1v Jobs for project {project_id}. Run `d1v pull` to add its variables to .env."
+        ));
+    }
+    Ok(remote)
+}
+
 /// Reads the project env through the d1v API. Returns a short reason when that is not possible.
 async fn fetch_project_env(
     ctx: &Context,
-    conn: &JobsConnArgs,
-    dir: &Path,
+    project_id: Option<&str>,
 ) -> std::result::Result<HashMap<String, String>, String> {
-    let project_id = resolve_project_id(conn, dir).map_err(|err| err.to_string())?;
     let Some(project_id) = project_id else {
         return Err("no project id: pass --project-id, set D1V_PROJECT_ID, or bind the directory with `d1v init`".into());
     };
@@ -313,7 +405,7 @@ async fn fetch_project_env(
     }
     let vars = ctx
         .client
-        .project(&project_id)
+        .project(project_id)
         .env()
         .vars(true)
         .await
@@ -802,11 +894,6 @@ mod tests {
         let json = Error::from(JobsError::MissingToken("no token".into())).to_json();
         assert_eq!(json["kind"], "config");
         assert_eq!(json["code"], "JOBS_TOKEN_MISSING");
-        assert!(
-            json["hint"]
-                .as_str()
-                .unwrap()
-                .contains("d1v project ensure jobs")
-        );
+        assert!(json["hint"].as_str().unwrap().contains("d1v auth login"));
     }
 }
