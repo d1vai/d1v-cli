@@ -7,7 +7,11 @@
 //! - `Ask`: reads inside the working directory allowed, outside asked; file writes and
 //!   shell commands asked; a matching grant turns an ask into an allow.
 //! - `AcceptEdits`: like `Ask`, but file writes inside the working directory allowed.
-//! - `FullAccess`: everything allowed except what follows.
+//! - `FullAccess` ("Bypass Permissions"): everything allowed except what follows. It
+//!   does not ask about what merely cannot be checked or lies outside the working
+//!   directory: a command the parser cannot read (unless it names a delete or disk
+//!   tool), a write, move or permission change outside the working directory, a
+//!   single-file delete in a temporary directory.
 //! - Under every preset: a file write or delete outside the working directory is asked
 //!   at best (and only an exact-file grant can settle it); writes into `~/.ssh`,
 //!   `~/.claude`, `~/.codex`, `~/.d1v` and the keychains are denied; a recursive
@@ -390,6 +394,9 @@ fn write_verdict(request: &Request<'_>, env: &Env, path: &Path, delete: bool) ->
             }
         };
     }
+    if request.preset == PermissionPreset::FullAccess && !delete {
+        return Verdict::Allow;
+    }
     // Outside the working directory only a grant for exactly this file counts.
     if grants_for(request).any(|grant| !has_wildcard(&grant.pattern) && grant.pattern == text) {
         return Verdict::Allow;
@@ -412,6 +419,9 @@ fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path
         };
     }
     let mut notes = analysis.ask.clone();
+    if request.preset != PermissionPreset::FullAccess {
+        notes.extend(analysis.uncertain.iter().cloned());
+    }
     if !env.inside_cwd(&workdir) && request.preset != PermissionPreset::FullAccess {
         notes.push(format!(
             "runs in {}, outside the working directory",
@@ -444,6 +454,9 @@ pub struct ShellAnalysis {
     pub deny: Vec<String>,
     /// Reasons to ask even under `FullAccess`.
     pub ask: Vec<String>,
+    /// Reasons to ask under every preset but `FullAccess`: the command cannot be fully
+    /// checked, or reaches outside the working directory, without being destructive.
+    pub uncertain: Vec<String>,
     /// One command with no operators, redirects or substitutions.
     pub simple: bool,
     /// Deletes, moves or rewrites things: never offered a grant.
@@ -627,17 +640,47 @@ impl Analyzer<'_> {
         self.out.ask.push(reason);
     }
 
+    /// Like `ask`, but `FullAccess` goes ahead without asking.
+    fn uncertain(&mut self, reason: String) {
+        self.out.uncertain.push(reason);
+    }
+
+    /// A script that cannot be read at all. It is only `uncertain` when nothing in it
+    /// names a tool that deletes or erases.
+    fn unreadable(&mut self, script: &str, reason: String) {
+        let risky = script
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+            .any(|word| {
+                DELETE_VERBS.contains(&word)
+                    || matches!(
+                        word,
+                        "dd" | "mkfs" | "newfs" | "fdisk" | "diskutil" | "format"
+                    )
+                    || word.starts_with("mkfs.")
+                    || word.starts_with("newfs_")
+            });
+        if risky {
+            self.out.destructive = true;
+            self.ask(reason);
+        } else {
+            self.uncertain(reason);
+        }
+    }
+
     /// Checks a whole script; returns the parse for the caller to inspect.
     fn script(&mut self, script: &str, cwd: Option<PathBuf>) -> Option<shell_parse::Parsed> {
         if self.depth > 8 {
-            self.ask("the command nests too deeply to check".into());
+            self.unreadable(script, "the command nests too deeply to check".into());
             return None;
         }
         self.depth += 1;
         let parsed = match shell_parse::parse(script, &self.env.home_text) {
             Ok(parsed) => parsed,
             Err(error) => {
-                self.ask(format!("the command could not be checked ({error})"));
+                self.unreadable(
+                    script,
+                    format!("the command could not be checked ({error})"),
+                );
                 self.depth -= 1;
                 return None;
             }
@@ -716,7 +759,9 @@ impl Analyzer<'_> {
                         } else if matches!(option, "-u" | "-C" | "-P") {
                             index += 2;
                         } else if option == "-S" || option.starts_with("--split-string") {
-                            self.ask("env -S runs a command line that could not be checked".into());
+                            self.uncertain(
+                                "env -S runs a command line that could not be checked".into(),
+                            );
                             return cwd;
                         } else if option.starts_with('-') || is_assignment(option) {
                             index += 1;
@@ -1039,7 +1084,7 @@ impl Analyzer<'_> {
         let mut index = 0;
         while let Some(word) = args.get(index) {
             let Some(value) = word.value.as_deref() else {
-                self.ask(format!("git option computed at run time ({})", word.raw));
+                self.uncertain(format!("git option computed at run time ({})", word.raw));
                 return;
             };
             match value {
@@ -1269,6 +1314,10 @@ impl Analyzer<'_> {
                 self.deny(format!(
                     "the command {verb} {shown}, outside the working directory"
                 ));
+            } else if self.env.is_temp(&path) {
+                self.uncertain(format!(
+                    "the command {verb} {shown}, outside the working directory"
+                ));
             } else {
                 self.ask(format!(
                     "the command {verb} {shown}, outside the working directory"
@@ -1298,7 +1347,7 @@ impl Analyzer<'_> {
                 "the command moves or changes {shown}, a protected location"
             ));
         } else if !self.env.inside_cwd(&path) && !self.env.is_temp(&path) {
-            self.ask(format!(
+            self.uncertain(format!(
                 "the command moves or changes {shown}, outside the working directory"
             ));
         }
@@ -1317,7 +1366,7 @@ impl Analyzer<'_> {
         let path = match self.resolve_word(word, cwd) {
             Ok(path) => path,
             Err(reason) => {
-                self.ask(format!(
+                self.uncertain(format!(
                     "the command writes to a path that cannot be checked: {reason}"
                 ));
                 return;
@@ -1328,8 +1377,12 @@ impl Analyzer<'_> {
             self.deny(format!(
                 "the command writes to {shown}, a protected location"
             ));
+        } else if path.starts_with("/dev") {
+            // A raw device: overwriting one erases it.
+            self.out.destructive = true;
+            self.ask(format!("the command writes to the device {shown}"));
         } else if !self.env.inside_cwd(&path) && !self.env.is_temp(&path) {
-            self.ask(format!(
+            self.uncertain(format!(
                 "the command writes to {shown}, outside the working directory"
             ));
         }

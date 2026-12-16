@@ -529,8 +529,8 @@ async fn grants_settle_asks() {
 }
 
 #[tokio::test]
-async fn writes_outside_cwd_ask_even_in_full_access_and_protected_are_denied() {
-    let h = Harness::new(FullAccess);
+async fn writes_outside_cwd_ask_unless_full_access_and_protected_are_denied() {
+    let h = Harness::new(AcceptEdits);
     let outside = h.home.join("elsewhere.txt");
     let out = h
         .call("write", json!({"path": shown(&outside), "content": "x"}))
@@ -545,6 +545,14 @@ async fn writes_outside_cwd_ask_even_in_full_access_and_protected_are_denied() {
             .contains("outside the working directory")
     );
 
+    // Bypass Permissions writes there without asking, but never into a protected place.
+    let h = Harness::new(FullAccess);
+    let out = h
+        .call("write", json!({"path": shown(&outside), "content": "x"}))
+        .await;
+    assert_eq!(out.status, ToolStatus::Ok, "{}", out.output);
+    assert!(h.approvals().is_empty());
+
     let out = h
         .call(
             "write",
@@ -553,7 +561,7 @@ async fn writes_outside_cwd_ask_even_in_full_access_and_protected_are_denied() {
         .await;
     assert_eq!(out.status, ToolStatus::Denied);
     assert!(out.output.contains("protected location"), "{}", out.output);
-    assert_eq!(h.approvals().len(), 1);
+    assert!(h.approvals().is_empty());
 }
 
 #[tokio::test]

@@ -102,7 +102,7 @@ fn protected_shell_commands_under_full_access() {
         ("git clean -n -d", "allow"),
         ("rm ~/notes.txt", "ask"),
         ("echo hi > ~/.ssh/authorized_keys", "deny"),
-        ("echo hi > /etc/hosts", "ask"),
+        ("echo hi > /etc/hosts", "allow"),
         ("echo hi > out.txt", "allow"),
         ("make 2>&1 > /dev/null", "allow"),
         ("cd $DIR && rm -rf build", "ask"),
@@ -118,7 +118,18 @@ fn protected_shell_commands_under_full_access() {
         ("time rm -rf ~", "deny"),
         ("rm -rf ~other", "ask"),
         ("chmod -R 777 ~", "deny"),
-        ("echo 'unterminated", "ask"),
+        ("echo 'unterminated", "allow"),
+        ("echo 'unterminated; rm -rf x", "ask"),
+        (
+            "curl -L https://example.com | perl -pe 's/\"/x/g > /tmp/out.txt",
+            "allow",
+        ),
+        (
+            "curl -s https://example.com > /tmp/out.txt && wc -l /tmp/out.txt",
+            "allow",
+        ),
+        ("rm /tmp/out.txt", "allow"),
+        ("mv ~/Downloads/a.txt .", "allow"),
         ("ls -la", "allow"),
         ("cargo build --release", "allow"),
         ("rm -rf node_modules && npm install", "allow"),
@@ -311,7 +322,7 @@ fn preset_by_action_table() {
         (FullAccess, Op::ReadIn, "allow"),
         (FullAccess, Op::ReadOut, "allow"),
         (FullAccess, Op::WriteIn, "allow"),
-        (FullAccess, Op::WriteOut, "ask"),
+        (FullAccess, Op::WriteOut, "allow"),
         (FullAccess, Op::DeleteIn, "allow"),
         (FullAccess, Op::Shell, "allow"),
     ];
@@ -362,7 +373,26 @@ fn file_grants() {
     );
     // Outside: wildcards never settle it; the exact file does.
     let outside = PathBuf::from("/opt/elsewhere/file.txt");
-    let full = PermissionPreset::FullAccess;
+    // `FullAccess` writes there without asking; a delete is still asked.
+    assert_eq!(
+        run(
+            PermissionPreset::FullAccess,
+            "write",
+            Action::Write(&outside),
+            &[]
+        ),
+        Verdict::Allow
+    );
+    assert_eq!(
+        kind(&run(
+            PermissionPreset::FullAccess,
+            "apply_patch",
+            Action::Delete(&outside),
+            &[]
+        )),
+        "ask"
+    );
+    let full = PermissionPreset::AcceptEdits;
     assert_eq!(
         kind(&run(
             full,
