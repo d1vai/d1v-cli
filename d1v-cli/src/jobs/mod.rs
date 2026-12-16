@@ -163,7 +163,7 @@ impl JobsError {
                         "Included deliveries are used up and billing is blocked; top up the project's billing wallet."
                             .to_string(),
                     ),
-                    "TEST_QUOTA_EXCEEDED" | "RATE_LIMITED" => Some(match retry_after {
+                    "RATE_LIMITED" => Some(match retry_after {
                         Some(retry) => format!("Retry after {retry} seconds."),
                         None => "Retry later.".to_string(),
                     }),
@@ -313,7 +313,7 @@ const JOBS_ENV: [(&str, &str); 3] = [
     (API_URL_KEY, "d1v Jobs API base URL (already ends in /v1)"),
     (
         TOKEN_KEY,
-        "d1v Jobs token: jobs_test_ in development, swapped for jobs_live_ at release",
+        "d1v Jobs token (live; used in every environment)",
     ),
     (
         "D1V_CRON_SECRET",
@@ -826,7 +826,7 @@ mod tests {
         let mock = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/jobs")
-                .header("authorization", "Bearer jobs_test_abc");
+                .header("authorization", "Bearer jobs_live_abc");
             then.status(400)
                 .header("content-type", "application/json")
                 .json_body(json!({
@@ -836,7 +836,7 @@ mod tests {
                     "details": {"allowedHosts": ["app.example.com", "xyz.vercel.app"]}
                 }));
         });
-        let client = JobsClient::new(&server.url("/v1"), "jobs_test_abc").unwrap();
+        let client = JobsClient::new(&server.url("/v1"), "jobs_live_abc").unwrap();
         let err = client
             .request(
                 Method::POST,
@@ -874,8 +874,8 @@ mod tests {
             then.status(429)
                 .header("retry-after", "120")
                 .json_body(json!({
-                    "success": false, "error": "daily test cap reached",
-                    "code": "TEST_QUOTA_EXCEEDED"
+                    "success": false, "error": "too many requests",
+                    "code": "RATE_LIMITED"
                 }));
         });
         let client = JobsClient::new(&server.url("/v1"), "t").unwrap();
@@ -884,7 +884,7 @@ mod tests {
             .await
             .unwrap_err();
         let json = Error::from(err).to_json();
-        assert_eq!(json["code"], "TEST_QUOTA_EXCEEDED");
+        assert_eq!(json["code"], "RATE_LIMITED");
         assert_eq!(json["details"]["retry_after"], "120");
         assert!(json["hint"].as_str().unwrap().contains("120"));
     }

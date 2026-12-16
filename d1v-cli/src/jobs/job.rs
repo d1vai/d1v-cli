@@ -131,7 +131,7 @@ impl JobMethod {
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("target").required(true).args(["path", "url"])))]
 pub struct ScheduleArgs {
-    /// Path on the project's deployment (test token: development URL; live token: production URL)
+    /// Path on the project's production URL (use --url for the development or other hosts)
     #[arg(long)]
     pub path: Option<String>,
     /// Full https URL on one of the project's allowed hosts
@@ -465,7 +465,7 @@ mod tests {
         let create = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1/jobs")
-                .header("authorization", "Bearer jobs_test_abc")
+                .header("authorization", "Bearer jobs_live_abc")
                 .header("content-type", "application/json")
                 .json_body(json!({"path": "/api/cb", "delay_seconds": 10}));
             then.status(201).json_body(json!({
@@ -479,7 +479,7 @@ mod tests {
                 "success": true, "data": {"id": "job_1", "status": "canceled"}
             }));
         });
-        let client = JobsClient::new(&server.url("/v1"), "jobs_test_abc").unwrap();
+        let client = JobsClient::new(&server.url("/v1"), "jobs_live_abc").unwrap();
         let body = schedule_body(&schedule(&[
             "schedule", "--path", "/api/cb", "--delay", "10s",
         ]))

@@ -541,9 +541,9 @@ mod tests {
             "get",
             "--retry",
             "--token",
-            "jobs_test_x",
+            "jobs_live_x",
         ]);
-        assert_eq!(args.conn.token.as_deref(), Some("jobs_test_x"));
+        assert_eq!(args.conn.token.as_deref(), Some("jobs_live_x"));
         let CronCommand::Add(add) = args.command else {
             panic!("expected add");
         };
@@ -659,7 +659,7 @@ mod tests {
         let mock = server.mock(|when, then| {
             when.method(PUT)
                 .path("/v1/crons")
-                .header("authorization", "Bearer jobs_test_abc")
+                .header("authorization", "Bearer jobs_live_abc")
                 .json_body(json!({"crons": [
                     {"name": "cleanup", "path": "/api/cron/cleanup", "schedule": "*/5 * * * *"}
                 ]}));
@@ -670,7 +670,7 @@ mod tests {
         });
         let dir = temp_project(
             &format!(
-                "D1V_JOBS_TOKEN=jobs_test_abc\nD1V_JOBS_API_URL={}\n",
+                "D1V_JOBS_TOKEN=jobs_live_abc\nD1V_JOBS_API_URL={}\n",
                 server.url("/v1")
             ),
             Some(
@@ -691,7 +691,7 @@ mod tests {
                 .json_body(json!({"success": true, "data": {}}));
         });
         let env = format!(
-            "D1V_JOBS_TOKEN=jobs_test_abc\nD1V_JOBS_API_URL={}\n",
+            "D1V_JOBS_TOKEN=jobs_live_abc\nD1V_JOBS_API_URL={}\n",
             server.url("/v1")
         );
         for d1v_json in [
@@ -712,7 +712,7 @@ mod tests {
         let mock = server.mock(|when, then| {
             when.method(PUT)
                 .path("/v1/crons")
-                .header("authorization", "Bearer jobs_test_abc")
+                .header("authorization", "Bearer jobs_live_abc")
                 .json_body(json!({"crons": [
                     {"name": "cleanup", "path": "/api/cron/cleanup", "schedule": "*/5 * * * *"},
                     {"name": "digest", "path": "/api/cron/digest", "schedule": "0 9 * * 1", "timezone": "Asia/Shanghai"}
@@ -729,7 +729,7 @@ mod tests {
             ]}"#,
         )
         .unwrap();
-        let client = JobsClient::new(&server.url("/v1"), "jobs_test_abc").unwrap();
+        let client = JobsClient::new(&server.url("/v1"), "jobs_live_abc").unwrap();
         let data = sync(&client, &specs).await.unwrap();
         mock.assert();
         assert_eq!(count(data.get("created")), 1);

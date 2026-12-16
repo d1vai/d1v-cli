@@ -110,7 +110,7 @@ reference: https://www.d1v.ai/docs/environment
 |---|---|---|
 | `DATABASE_URL`, `PG*`, `NEON_*` | Neon Postgres | Any Postgres client / Drizzle. |
 | `D1V_PAI_BASE_URL` (ends in `/v1`), `D1V_PAI_API_KEY` | PAI model gateway | OpenAI SDK `baseURL`, or Anthropic SDK with the base URL minus `/v1`. List models: `GET $D1V_PAI_BASE_URL/models`. |
-| `PAY_BASE_URL` (ends in `/api`), `PAY_API_BASE_URL` (root), `PAY_API_TOKEN` | d1v Pay checkout | Call `$PAY_BASE_URL/...` with `Authorization: Bearer $PAY_API_TOKEN`. Spec: https://pay.d1v.ai/api/openapi.json. Dev/preview get a test token; production gets a live one at release. |
+| `PAY_BASE_URL` (ends in `/api`), `PAY_API_BASE_URL` (root), `PAY_API_TOKEN` | d1v Pay checkout | Call `$PAY_BASE_URL/...` with `Authorization: Bearer $PAY_API_TOKEN`. Spec: https://pay.d1v.ai/api/openapi.json. `PAY_API_TOKEN` is live (`hub_live_…`, real charges); dev and preview also get `PAY_TEST_API_TOKEN` (`hub_test_…`, Stripe test cards, no charges) for test checkouts. |
 | `STORAGE_BASE_URL`, `STORAGE_API_KEY`, `STORAGE_PUBLIC_BASE_URL` | d1v storage | Templates ship `uploadFile()` in `app/services/storage.server.ts`. Guide: https://storage.d1v.ai/docs/upload.md |
 | `RESEND_API_KEY`, `RESEND_FROM_EMAIL` | Email | Resend SDK. |
 | `D1V_OAUTH_ISSUER`, `D1V_OAUTH_CLIENT_ID`, `D1V_OAUTH_CLIENT_SECRET`, `D1V_OAUTH_APP_ORIGINS` | "Sign in with d1v" | OAuth/OIDC client; templates already wire it. |
@@ -150,9 +150,13 @@ anything: the first `d1v cron` / `d1v jobs` command in the project directory
 enables it (free) and writes `D1V_JOBS_API_URL`, `D1V_JOBS_TOKEN` and
 `D1V_CRON_SECRET` into `.env`. `d1v project ensure jobs` does the same explicitly.
 
-`D1V_JOBS_TOKEN` is a test token (`jobs_test_…`, calls the development URL,
-1,000 free deliveries a day) in dev and preview, and a live one in production.
-`D1V_CRON_SECRET` signs every delivery. Both are server-side secrets.
+`D1V_JOBS_TOKEN` is the project's live token (`jobs_live_…`), the same in
+every environment; there is no test token. Every delivery counts toward the
+plan (free: 30,000 a month). `path` resolves against the production URL; to
+call the development app pass a full `--url` on its host, or give a cron
+`target: "development"`. `D1V_CRON_SECRET` signs every delivery. Both are
+server-side secrets. An old `.env` with a `jobs_test_…` token gets
+`UNAUTHORIZED`: run `d1v pull`.
 
 Declare crons in `d1v.json` at the project root. Every `d1v deploy` (preview or
 prod) applies them after a successful deploy, so they ship with the route that
@@ -185,11 +189,11 @@ Every route that receives a delivery must:
 3. Return 2xx on success. Non-2xx or a timeout (30 s) is retried; `410 Gone`
    stops retries. Redirects count as failures.
 
-Test loop (uses the test token; the route must be deployed at the development
-URL, e.g. after `d1v deploy preview`):
+Test loop (the route must be deployed first, e.g. `d1v deploy preview`; use
+`--url` with the preview/development host, or `--path` once it is in production):
 
 ```bash
-d1v jobs schedule --path /api/jobs/remind --delay 10s --body '{"id":1}' --format json
+d1v jobs schedule --url https://<dev-host>/api/jobs/remind --delay 10s --body '{"id":1}' --format json
 d1v cron logs --format json                  # status, error, responseSnippet per attempt
 d1v cron logs --status failed --format json
 d1v jobs get <job_id> --format json          # also: ls, cancel <id|--key>, replay <id>
@@ -198,7 +202,7 @@ d1v jobs get <job_id> --format json          # also: ls, cancel <id|--key>, repl
 The token comes from `--token`, `D1V_JOBS_TOKEN`, `.env.local`, `.env`, or the
 project env (logged in). Worker errors in JSON mode have `kind: "jobs_api"`
 and string codes: `HOST_NOT_ALLOWED` (`details.allowedHosts`), `PLAN_LIMIT`
-(`details.limit/value/plan`), `TEST_QUOTA_EXCEEDED`/`RATE_LIMITED`
+(`details.limit/value/plan`), `RATE_LIMITED`
 (`details.retry_after`), `UNAUTHORIZED`; `JOBS_TOKEN_MISSING` means run
 you are not logged in or not in a project directory (pass `--project-id`). Do not retry `PLAN_LIMIT` or `QUOTA_EXCEEDED`.
 
