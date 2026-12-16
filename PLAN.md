@@ -154,6 +154,13 @@
       `a_linked_subtask_is_told_to_report_and_its_parent_hears_when_it_ends`,
       `files_search_commands_and_compact_round_trip`. The e2e suite (23 tests) ran 13
       times in a row without a failure.
+    - Bypass Permissions (`FullAccess`) no longer asks about commands that are only
+      unreadable to the analyser or reach outside the working directory (`2650e8e`,
+      `protected_shell_commands_under_full_access`,
+      `writes_outside_cwd_ask_unless_full_access_and_protected_are_denied`; workspace 822
+      passed). Deletes outside the folder, disk tools and protected locations are unchanged.
+      App side (d1vai_app `8e752e0`): the first switch to it offers Accessibility and Full
+      Disk Access once.
     - Side sessions stay read-only: `sessions.update` refuses another preset for them
       (`1ac8fa3`, asserted in `a_side_question_answers_without_touching_or_waking_the_parent`).
     - App side (d1vai_app `a4aad67`, `a8126f8`): native NSTextView composer (IME-safe
