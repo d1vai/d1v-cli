@@ -83,6 +83,8 @@ impl ProjectsApi {
         enable_storage: Option<bool>,
         wait_for_integrations: Option<bool>,
         organization_id: Option<u64>,
+        /// GitHub account or organization that should own the repository.
+        repo_owner: Option<&str>,
     ) -> Result<CreateProjectResponse, Error> {
         #[skip_serializing_none]
         #[derive(Serialize)]
@@ -96,6 +98,7 @@ impl ProjectsApi {
             enable_storage: Option<bool>,
             wait_for_integrations: Option<bool>,
             organization_id: Option<u64>,
+            repo_owner: Option<&'a str>,
         }
 
         self.client
@@ -110,6 +113,7 @@ impl ProjectsApi {
                 enable_storage,
                 wait_for_integrations,
                 organization_id,
+                repo_owner,
             })
             .ok()
             .await

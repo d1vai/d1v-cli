@@ -22,7 +22,10 @@ pub enum ProjectCommand {
     Templates,
     /// Get project details
     Get(GetArgs),
-    /// Create a project
+    /// Create a project. With --name this creates a development environment (project, GitHub
+    /// repository and environment variables) without starting the cloud workspace; follow with
+    /// `d1v init . --project-id <id>` to write .env. `d1v create <name>` does both and clones a
+    /// template
     Create(CreateArgs),
     /// Update a project
     Update(UpdateArgs),
@@ -43,10 +46,10 @@ pub struct GetArgs {
 
 #[derive(Args)]
 pub struct CreateArgs {
-    /// Project name for direct project creation
+    /// Project name
     #[arg(long)]
     pub name: Option<String>,
-    /// Project description for direct project creation
+    /// Project description (required with --cloud-workspace)
     #[arg(long)]
     pub description: Option<String>,
     /// One-step AI project creation prompt
@@ -67,6 +70,15 @@ pub struct CreateArgs {
     /// Target organization ID; omit for a personal project
     #[arg(long)]
     pub organization_id: Option<u64>,
+    /// Set the project up inside the d1v cloud workspace instead of creating a development
+    /// environment. The workspace must already be running; this command does not start it
+    #[arg(long)]
+    pub cloud_workspace: bool,
+    /// With --cloud-workspace: GitHub account or organization that should own the repository.
+    /// It needs the d1v GitHub App with access to all repositories. Default: your personal
+    /// account if the app is installed there, otherwise the d1v platform organization
+    #[arg(long, value_name = "OWNER", requires = "cloud_workspace")]
+    pub repo_owner: Option<String>,
 }
 
 #[derive(Args)]
@@ -289,6 +301,9 @@ impl crate::text::Render for ProjectDetailView<'_> {
 #[derive(Debug, Serialize)]
 struct ProjectCreateJson<'a> {
     result: &'a CreateProjectResponse,
+    /// Command that binds the current directory to the new project and writes `.env`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_step: Option<String>,
 }
 
 struct ProjectCreateView<'a> {
@@ -454,6 +469,9 @@ fn resolve_project_id(explicit: Option<String>) -> Result<String> {
     Err(anyhow!("project id is required; pass PROJECT_ID or add D1V_PROJECT_ID to .env").into())
 }
 
+/// Template for a project created without a cloud workspace: only the environment, no app code.
+const ENV_ONLY_TEMPLATE: &str = "d1v-community/empty-only-env-template";
+
 pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
     match command {
         ProjectCommand::List => {
@@ -510,30 +528,64 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
                 ctx.success(format!("Created project {}", result.project.id));
                 ctx.present(
                     ProjectCreateView { result: &result },
-                    &ProjectCreateJson { result: &result },
+                    &ProjectCreateJson {
+                        result: &result,
+                        next_step: None,
+                    },
                 )
             } else {
                 let name = args.name.unwrap_or_default();
                 let description = args.description.unwrap_or_default();
-                if name.trim().is_empty() || description.trim().is_empty() {
+                if name.trim().is_empty() {
                     ctx.message(
-                        "Direct create requires --name and --description, or use --prompt for one-step AI creation.",
+                        "Pass --name (add --cloud-workspace and --description for a cloud-workspace project), or use --prompt for one-step AI creation.",
                     );
                     return Ok(());
                 }
-                let result = ctx
-                    .client
-                    .projects()
-                    .create(&name, &description)
-                    .maybe_enable_database(args.enable_database)
-                    .maybe_enable_pay(args.enable_pay)
-                    .maybe_organization_id(args.organization_id)
-                    .call()
-                    .await?;
+                let result = if args.cloud_workspace {
+                    if description.trim().is_empty() {
+                        ctx.message("--cloud-workspace also needs --description.");
+                        return Ok(());
+                    }
+                    // Needs a running cloud workspace; it is not started from here.
+                    ctx.client
+                        .projects()
+                        .create(&name, &description)
+                        .maybe_enable_database(args.enable_database)
+                        .maybe_enable_pay(args.enable_pay)
+                        .maybe_organization_id(args.organization_id)
+                        .maybe_repo_owner(args.repo_owner.as_deref())
+                        .call()
+                        .await?
+                } else {
+                    // Default: a development environment. No cloud workspace is involved, so
+                    // this works while the workspace is archived and finishes in seconds.
+                    ctx.client
+                        .projects()
+                        .create_with_integrations(format!(
+                            "Create a development environment for {name}"
+                        ))
+                        .project_kind("dev_environment")
+                        .project_name(&name)
+                        .template_repo(ENV_ONLY_TEMPLATE)
+                        .maybe_enable_database(args.enable_database)
+                        .maybe_enable_pay(args.enable_pay)
+                        .wait_for_integrations(false)
+                        .maybe_organization_id(args.organization_id)
+                        .call()
+                        .await?
+                };
                 ctx.success(format!("Created project {}", result.project.id));
+                let next_step = format!("d1v init . --project-id {}", result.project.id);
+                ctx.output.hint(&format!(
+                    "To work on it locally: {next_step} (binds this directory and writes .env)"
+                ));
                 ctx.present(
                     ProjectCreateView { result: &result },
-                    &ProjectCreateJson { result: &result },
+                    &ProjectCreateJson {
+                        result: &result,
+                        next_step: Some(next_step),
+                    },
                 )
             }
         }
@@ -625,5 +677,51 @@ pub async fn run(ctx: &Context, command: ProjectCommand) -> Result<()> {
             ctx.success(format!("Deleted project {}", project_id));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    }
+
+    #[test]
+    fn create_defaults_to_a_development_environment() {
+        let cli = TestCli::parse_from(["d1v", "create", "--name", "fnroute"]);
+        let ProjectCommand::Create(args) = cli.command else {
+            panic!("expected create");
+        };
+        assert!(!args.cloud_workspace);
+        assert!(args.repo_owner.is_none());
+    }
+
+    #[test]
+    fn repo_owner_needs_cloud_workspace() {
+        assert!(
+            TestCli::try_parse_from(["d1v", "create", "--name", "x", "--repo-owner", "my-org"])
+                .is_err()
+        );
+        let cli = TestCli::parse_from([
+            "d1v",
+            "create",
+            "--name",
+            "x",
+            "--description",
+            "y",
+            "--cloud-workspace",
+            "--repo-owner",
+            "my-org",
+        ]);
+        let ProjectCommand::Create(args) = cli.command else {
+            panic!("expected create");
+        };
+        assert!(args.cloud_workspace);
+        assert_eq!(args.repo_owner.as_deref(), Some("my-org"));
     }
 }

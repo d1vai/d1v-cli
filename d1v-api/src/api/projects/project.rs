@@ -119,10 +119,12 @@ impl ProjectApi {
     }
 
     pub async fn delete(&self) -> Result<(), Error> {
+        // The backend answers `data: {}`; accept any payload instead of only `null`.
         self.client
             .delete(format!("/api/projects/{}", self.project_id))
-            .ok()
+            .ok::<serde::de::IgnoredAny>()
             .await
+            .map(|_| ())
     }
 
     pub async fn database(&self) -> Result<Database, Error> {

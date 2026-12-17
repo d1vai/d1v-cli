@@ -122,6 +122,30 @@ async fn create_project() {
 }
 
 #[tokio::test]
+async fn create_project_sends_repo_owner() {
+    let server = MockServer::start();
+    let mock = server.mock(|when, then| {
+        when.method(POST).path("/api/projects/").json_body(json!({
+            "project_name": "demo",
+            "project_description": "Demo project",
+            "repo_owner": "my-org",
+        }));
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(create_response_json());
+    });
+
+    authed_client(&server)
+        .projects()
+        .create("demo", "Demo project")
+        .repo_owner("my-org")
+        .call()
+        .await
+        .unwrap();
+    mock.assert();
+}
+
+#[tokio::test]
 async fn create_with_integrations() {
     let server = MockServer::start();
     let mock = server.mock(|when, then| {
@@ -499,6 +523,24 @@ async fn delete_project() {
         .unwrap();
 
     mock.assert();
+}
+
+#[tokio::test]
+async fn delete_project_accepts_an_object_payload() {
+    let server = MockServer::start();
+    server.mock(|when, then| {
+        when.method(DELETE).path("/api/projects/proj_123");
+        then.status(200)
+            .header("content-type", "application/json")
+            .json_body(json!({ "code": 0, "msg": "success", "data": {} }));
+    });
+
+    authed_client(&server)
+        .projects()
+        .project("proj_123")
+        .delete()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

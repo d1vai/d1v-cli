@@ -52,6 +52,20 @@ clones the template into `./<app_name>`, binds it, and writes `.env`. Requires
 git. Use `--no-database`, `--no-pay`, `--no-pai`, `--no-storage`, `--no-email`
 to skip integrations.
 
+To add d1v to a directory that already has code, create only the project and
+its environment, then bind it:
+
+```bash
+d1v project create --name <app_name> --format json   # project id; no cloud workspace
+d1v init . --project-id <project_id>                 # writes .env
+```
+
+Neither path starts the cloud workspace, so both work while it is archived.
+`d1v project create --cloud-workspace --description "..."` sets the project up
+inside the cloud workspace instead; it fails with 409 if the workspace is not
+running. Do not start the workspace to get past that unless the user asked
+for a cloud-workspace project: drop `--cloud-workspace`.
+
 ## Bind a local workspace
 
 ```bash
