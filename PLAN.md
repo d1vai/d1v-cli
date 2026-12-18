@@ -74,6 +74,16 @@
     - Evidence: VM (Windows 11 ARM64), `cargo test --workspace` as the logged-in user:
       857 passed, 0 failed, 1 ignored (baseline 833 + 24 new); `cargo fmt --check`
       clean.
+  - [x] H1 follow-up: PowerShell/cmd deletes refused whatever shell runs them.
+    - Cause: in Git Bash `Remove-Item` was an unknown program (no rule), so the Ask
+      preset only asked; only the system dialect's rules ran.
+    - Fix: PowerShell/cmd command names met in another shell get those rules
+      (`foreign_verb`), and `shell_verdict` merges the refusals of all three readings.
+    - Evidence: `powershell_and_cmd_deletes_of_home_are_refused_in_every_shell`
+      (43 spellings × 3 shells × 4 presets) fails against d40461a's `permissions.rs`
+      (`None ReadOnly Remove-Item ~ -Recurse: Ask`) and passes now;
+      `ordinary_commands_are_not_refused_by_the_other_shells_rules` passes. VM: 859
+      passed, 0 failed, 1 ignored; fmt clean. macOS: 854 passed, 0 failed, 1 ignored.
 
 ### Validator Handoff
 

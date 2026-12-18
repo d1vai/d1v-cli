@@ -600,11 +600,36 @@ fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path
     // and anything it cannot read ask under every preset), and never counts as fully
     // checked, so every other preset asks.
     #[cfg(windows)]
-    if let Some((dialect, label)) = windows::system_dialect() {
-        analysis = analyze_native(command, dialect, &workdir, env);
-        analysis
-            .uncertain
-            .push(format!("{label} commands cannot be checked"));
+    {
+        let system = windows::system_dialect();
+        if let Some((dialect, label)) = &system {
+            analysis = analyze_native(command, *dialect, &workdir, env);
+            analysis
+                .uncertain
+                .push(format!("{label} commands cannot be checked"));
+        }
+        // The shell that runs the command may not be the one assumed here (an alias,
+        // a wrapper, a changed default): what any of Git Bash, PowerShell or cmd
+        // would refuse is refused whichever runs it.
+        let system = system.map(|(dialect, _)| dialect);
+        for other in [None, Some(Dialect::PowerShell), Some(Dialect::Cmd)] {
+            if other == system {
+                continue;
+            }
+            let refused = match other {
+                None => analyze_shell(command, &workdir, env).deny,
+                Some(dialect) => analyze_native(command, dialect, &workdir, env).deny,
+            };
+            for reason in refused {
+                if !analysis.deny.contains(&reason) {
+                    analysis.deny.push(reason);
+                }
+            }
+        }
+        for notes in [&mut analysis.ask, &mut analysis.uncertain] {
+            let mut seen = std::collections::HashSet::new();
+            notes.retain(|note| seen.insert(note.clone()));
+        }
     }
     if let Some(reason) = analysis.deny.first() {
         return Verdict::Deny {
@@ -1207,6 +1232,13 @@ impl Analyzer<'_> {
             other if other.starts_with("mkfs.") || other.starts_with("newfs_") => {
                 self.out.destructive = true;
                 self.ask(format!("{program} can erase disks"));
+            }
+            // A PowerShell or cmd command name met in another shell (Git Bash, `env`,
+            // `bash -c`): it reaches PowerShell or cmd through an alias, a wrapper or a
+            // different default shell, so their rules apply too.
+            #[cfg(windows)]
+            other if !windows::native_dialects(other).is_empty() => {
+                self.foreign_verb(other, &words[index..], cwd.as_deref());
             }
             #[cfg(windows)]
             "cmd" | "powershell" | "pwsh" | "wsl" | "start" | "start-process" | "saps"
@@ -1844,6 +1876,20 @@ mod windows {
             .map(str::to_string)
     }
 
+    /// The PowerShell and cmd rules a command name falls under when another shell
+    /// meets it. Only names with their own rules there are listed, so those rules
+    /// never hand the command back.
+    pub fn native_dialects(name: &str) -> &'static [Dialect] {
+        match name {
+            "remove-item" | "ri" | "set-content" | "add-content" | "ac" | "out-file"
+            | "new-item" | "ni" | "tee-object" | "copy-item" | "cpi" | "move-item" | "mi"
+            | "iex" | "invoke-expression" => &[Dialect::PowerShell],
+            "del" | "erase" | "rd" | "copy" | "move" => &[Dialect::PowerShell, Dialect::Cmd],
+            "xcopy" | "robocopy" => &[Dialect::Cmd],
+            _ => &[],
+        }
+    }
+
     /// The system shell when it is not POSIX (Git Bash is analysed as POSIX).
     pub fn system_dialect() -> Option<(Dialect, String)> {
         #[cfg(test)]
@@ -1979,6 +2025,30 @@ impl Analyzer<'_> {
                     _ => format!("the command names {name}, a device or NT object path"),
                 });
             }
+        }
+    }
+
+    /// `program` is a PowerShell or cmd command met in another shell. Its words are
+    /// checked by those rules twice: as the other shell passes them on (already
+    /// expanded), and as text re-read by PowerShell or cmd (an alias or a different
+    /// default shell sees the original text, `%USERPROFILE%` included).
+    fn foreign_verb(&mut self, program: &str, words: &[&Word], cwd: Option<&Path>) {
+        self.out.destructive = true;
+        let text = words
+            .iter()
+            .map(|word| word.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        for dialect in windows::native_dialects(program) {
+            self.native_simple(
+                &Simple {
+                    words: words.iter().map(|word| (*word).clone()).collect(),
+                    redirects: Vec::new(),
+                },
+                *dialect,
+                cwd.map(Path::to_path_buf),
+            );
+            self.native(&text, *dialect, cwd.map(Path::to_path_buf));
         }
     }
 

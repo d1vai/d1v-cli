@@ -303,6 +303,12 @@ Permission checks for commands on Windows (`d1v-tools/src/permissions.rs`, modul
   `rd`, `del`, `erase`, `Remove-Item`, `ri`, `cipher`, `diskpart`, `format`,
   `Format-Volume`, `vssadmin` …) asks even under full access, with no grant. Plain
   PowerShell and cmd commands run under full access and ask under every other preset.
+- The refusals do not depend on which shell the checker assumes: every command is
+  also read as Git Bash, PowerShell and cmd would read it, and what any of them would
+  refuse is refused. A PowerShell or cmd command name met inside another shell
+  (`Remove-Item` in Git Bash, after `env X=1`, inside `bash -c`) gets the PowerShell
+  or cmd rules for its words, both as passed on and as the original text, because an
+  alias, a wrapper or a different default shell can hand it to PowerShell or cmd.
 - A share, device or NT path named anywhere in a command (`\\host\share`,
   `//host/share`, `\\.\…`) asks under every preset.
 

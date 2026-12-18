@@ -561,3 +561,110 @@ fn windows_start_up_and_app_folders_are_protected() {
         "allow"
     );
 }
+
+/// H1 follow-up: PowerShell and cmd delete spellings are refused whatever shell runs
+/// them (Git Bash meets `Remove-Item` as an unknown program, but an alias, a wrapper
+/// or a different default shell hands it to PowerShell), nested or not.
+#[test]
+fn powershell_and_cmd_deletes_of_home_are_refused_in_every_shell() {
+    let commands = [
+        "Remove-Item ~ -Recurse",
+        "Remove-Item ~ -Recurse -Force",
+        "remove-item $HOME -recurse",
+        "REMOVE-ITEM.exe ~ -Recurse",
+        "ri ~ -r",
+        "Remove-Item -Path $env:USERPROFILE -Recurse",
+        "Remove-Item -Path:~ -Recurse",
+        "Remove-Item C:/Users/d1v-perm-test -Recurse",
+        "\"Remove-Item\" ~ -Recurse",
+        "'Remove-Item' ~ -Recurse",
+        "& Remove-Item ~ -Recurse",
+        "& 'Remove-Item' ~ -Recurse",
+        "& \"Remove-Item\" ~ -Recurse",
+        "env X=1 Remove-Item ~ -Recurse",
+        "env X=1 ri $HOME -r",
+        "env -- Remove-Item ~ -Recurse",
+        "command Remove-Item ~ -Recurse",
+        "nohup Remove-Item ~ -Recurse",
+        "echo hi && Remove-Item ~ -Recurse",
+        "echo hi; Remove-Item ~ -Recurse",
+        "bash -c 'Remove-Item ~ -Recurse'",
+        "bash -c \"Remove-Item ~ -Recurse\"",
+        "sh -c \"env X=1 Remove-Item ~ -Recurse\"",
+        "bash -c \"powershell -c 'Remove-Item ~ -Recurse'\"",
+        "bash -c \"pwsh -c 'Remove-Item ~ -Recurse'\"",
+        "bash -c \"cmd /c rd /s /q %USERPROFILE%\"",
+        "powershell -c 'Remove-Item ~ -Recurse'",
+        "pwsh -c 'Remove-Item ~ -Recurse'",
+        "pwsh.exe -NoProfile -c \"& Remove-Item ~ -Recurse\"",
+        "pwsh -c 'env X=1 Remove-Item ~ -Recurse'",
+        "cmd /c Remove-Item ~ -Recurse",
+        "cmd //c \"Remove-Item ~ -Recurse\"",
+        "cmd /c powershell -c Remove-Item ~ -Recurse",
+        "iex 'Remove-Item ~ -Recurse'",
+        "Invoke-Expression \"Remove-Item ~ -Recurse\"",
+        "rd /s /q %USERPROFILE%",
+        "del /s /q %USERPROFILE%",
+        "erase /s %USERPROFILE%",
+        "rd ~ -Recurse",
+        "del ~ -Recurse",
+        "env X=1 rd /s /q %USERPROFILE%",
+        "robocopy C:/empty %USERPROFILE% /MIR",
+        "xargs -0 echo; Remove-Item ~ -Recurse",
+    ];
+    for dialect in [None, Some(Dialect::PowerShell), Some(Dialect::Cmd)] {
+        for command in commands {
+            for preset in PRESETS {
+                let verdict = shell_in(dialect, preset, command);
+                assert_eq!(
+                    kind(&verdict),
+                    "deny",
+                    "{dialect:?} {preset:?} `{command}`: {verdict:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The cross-shell refusal does not refuse ordinary commands, and leaves Git Bash's
+/// full-access verdicts for them alone.
+#[test]
+fn ordinary_commands_are_not_refused_by_the_other_shells_rules() {
+    let commands = [
+        "npm test",
+        "git status",
+        "git commit -m 'del ~ and rd /s'",
+        "rm -rf node_modules build",
+        "ls ~",
+        "echo %USERPROFILE% $HOME",
+        "cat ~/notes.txt",
+        "cargo build --release",
+        "Remove-Item build -Recurse",
+        "rd /s /q build",
+    ];
+    for dialect in [None, Some(Dialect::PowerShell), Some(Dialect::Cmd)] {
+        for command in commands {
+            for preset in PRESETS {
+                let verdict = shell_in(dialect, preset, command);
+                assert_ne!(
+                    kind(&verdict),
+                    "deny",
+                    "{dialect:?} {preset:?} `{command}`: {verdict:?}"
+                );
+            }
+        }
+    }
+    for command in [
+        "npm test",
+        "git status",
+        "rm -rf node_modules build",
+        "ls ~",
+        "cat ~/notes.txt",
+    ] {
+        assert_eq!(
+            shell_in(None, FullAccess, command),
+            Verdict::Allow,
+            "`{command}`"
+        );
+    }
+}
