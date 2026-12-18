@@ -89,6 +89,11 @@ pub struct HelloResult {
     pub protocol: u32,
     pub daemon_version: String,
     pub pid: u32,
+    /// Every method this daemon dispatches, sorted, `hello` included. Absent from
+    /// daemons that predate it: a client then learns what is missing from
+    /// `method_not_found`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub methods: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -569,4 +574,31 @@ pub struct AccountDefaultEnv {
 pub struct AccountStatusResult {
     /// `null` when no default project is set.
     pub default_env: Option<AccountDefaultEnv>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hello_methods_are_optional_on_the_wire() {
+        let old: HelloResult =
+            serde_json::from_value(json!({"protocol": 1, "daemon_version": "0.1.0", "pid": 7}))
+                .unwrap();
+        assert_eq!(old.methods, None);
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            json!({"protocol": 1, "daemon_version": "0.1.0", "pid": 7})
+        );
+        let new: HelloResult = serde_json::from_value(json!({
+            "protocol": 1, "daemon_version": "0.2.0", "pid": 7,
+            "methods": ["hello", "sessions.list"]
+        }))
+        .unwrap();
+        assert_eq!(
+            new.methods.as_deref(),
+            Some(&["hello".to_string(), "sessions.list".to_string()][..])
+        );
+    }
 }

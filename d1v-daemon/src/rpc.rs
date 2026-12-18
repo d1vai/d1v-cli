@@ -88,6 +88,61 @@ pub struct Rpc {
 /// Longest title of a side session, taken from its question.
 const SIDE_TITLE_CHARS: usize = 60;
 
+/// Every method [`Rpc::handle`] dispatches, `hello` included. Sent in `hello` so a
+/// client knows up front what this daemon supports. Must name exactly the arms of
+/// `handle`: `tests::dispatched_methods_are_the_arms_of_handle` reads this file and
+/// fails on any difference, and the e2e test calls every name and expects none to be
+/// `method_not_found`.
+const DISPATCHED: &[&str] = &[
+    methods::HELLO,
+    methods::SESSIONS_LIST,
+    methods::SESSIONS_CREATE,
+    methods::SESSIONS_GET,
+    methods::SESSIONS_SEND,
+    methods::SESSIONS_INTERRUPT,
+    methods::SESSIONS_ARCHIVE,
+    methods::SESSIONS_UPDATE,
+    methods::EVENTS_SUBSCRIBE,
+    methods::EVENTS_LIST,
+    methods::APPROVALS_RESPOND,
+    methods::TASKS_LIST,
+    methods::TASKS_GET,
+    methods::TASKS_STOP,
+    methods::TASKS_STOP_SESSION,
+    methods::TASKS_RESTART,
+    methods::TASKS_TAIL,
+    methods::TASKS_PIN,
+    methods::GRANTS_LIST,
+    methods::GRANTS_REVOKE,
+    methods::PROVIDERS_REGISTER,
+    methods::MODELS_LIST,
+    methods::ENV_STATUS,
+    methods::ENV_MERGE,
+    methods::ACCOUNT_SET_DEFAULT_ENV,
+    methods::ACCOUNT_CLEAR_DEFAULT_ENV,
+    methods::ACCOUNT_STATUS,
+    methods::PROVIDERS_SAVE,
+    methods::PROVIDERS_REMOVE,
+    methods::PROVIDERS_TEST,
+    methods::FILES_SEARCH,
+    methods::COMMANDS_LIST,
+    methods::COMMANDS_EXPAND,
+    methods::SESSIONS_FORK,
+    methods::SESSIONS_SIDE,
+    methods::SESSIONS_COMPACT,
+    methods::SESSIONS_REWIND,
+    methods::INBOX_LIST,
+    methods::INBOX_CANCEL,
+    methods::INBOX_PROMOTE,
+];
+
+/// The methods this daemon dispatches, sorted, as sent in `hello`.
+pub fn dispatched_methods() -> Vec<String> {
+    let mut names: Vec<String> = DISPATCHED.iter().map(|name| name.to_string()).collect();
+    names.sort();
+    names
+}
+
 impl Rpc {
     /// Where session worktrees live: `<local root>/worktrees`.
     /// Resolved through symlinks (`/var` → `/private/var`) once it exists, so session
@@ -135,6 +190,7 @@ impl Rpc {
                 protocol: PROTOCOL_VERSION,
                 daemon_version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
+                methods: Some(dispatched_methods()),
             });
         }
         if !conn.said_hello() {
@@ -837,6 +893,76 @@ fn side_title(question: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
+    /// The `methods::NAME` constants on lines of `text` that start with one (or with
+    /// `if method == ` and one), read up to the first of `ends`: match arms
+    /// (`methods::A | methods::B =>`), the hello check (`{`), or the entries of
+    /// [`super::DISPATCHED`] (`,`).
+    fn constants(text: &str, ends: &[&str]) -> Vec<String> {
+        let mut names = Vec::new();
+        for line in text.lines().map(str::trim) {
+            let line = line.strip_prefix("if method == ").unwrap_or(line);
+            if !line.starts_with("methods::") {
+                continue;
+            }
+            let Some(head_end) = ends.iter().filter_map(|end| line.find(end)).min() else {
+                continue;
+            };
+            for part in line[..head_end].split("methods::").skip(1) {
+                let name: String = part
+                    .chars()
+                    .take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn dispatched_methods_are_the_arms_of_handle() {
+        let source = include_str!("rpc.rs");
+        let start = source
+            .find("pub async fn handle(")
+            .expect("Rpc::handle in rpc.rs");
+        let end = start
+            + source[start..]
+                .find("other => Err(CoreError::NotFound(")
+                .expect("the method_not_found arm of Rpc::handle");
+        let arms = constants(&source[start..end], &["=>", "{"]);
+        let list_start = source.find("const DISPATCHED").expect("DISPATCHED");
+        let list_end = list_start + source[list_start..].find("];").unwrap();
+        let listed = constants(&source[list_start..list_end], &[","]);
+
+        assert!(arms.len() > 30, "parsed too few arms: {arms:?}");
+        let arm_set: BTreeSet<_> = arms.iter().collect();
+        let listed_set: BTreeSet<_> = listed.iter().collect();
+        assert_eq!(arm_set.len(), arms.len(), "a method has two arms");
+        assert_eq!(
+            listed_set.len(),
+            listed.len(),
+            "DISPATCHED repeats a method"
+        );
+        let missing: Vec<_> = arm_set.difference(&listed_set).collect();
+        let extra: Vec<_> = listed_set.difference(&arm_set).collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "DISPATCHED is out of step with Rpc::handle: missing {missing:?}, not dispatched {extra:?}"
+        );
+        assert_eq!(super::DISPATCHED.len(), listed.len());
+    }
+
+    #[test]
+    fn dispatched_methods_are_sorted_and_unique() {
+        let names = super::dispatched_methods();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
+        assert!(names.iter().any(|name| name == "hello"));
+        assert!(names.iter().any(|name| name == "inbox.promote"));
+    }
+
     #[test]
     fn side_titles_are_one_line_and_short() {
         assert_eq!(

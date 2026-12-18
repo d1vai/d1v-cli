@@ -646,6 +646,41 @@ async fn requests_before_hello_are_refused() {
     fx.daemon.shutdown(true).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn hello_lists_every_method_the_daemon_answers() {
+    let mut fx = fixture(vec![]).await;
+    let hello = fx
+        .client
+        .call(
+            "hello",
+            json!({"protocol": 1, "client": "test", "client_version": "0"}),
+        )
+        .await
+        .unwrap();
+    let methods: Vec<String> = serde_json::from_value(hello["methods"].clone()).unwrap();
+    let mut sorted = methods.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(methods, sorted, "sorted and unique");
+    for name in ["hello", "sessions.rewind", "sessions.fork", "inbox.list"] {
+        assert!(methods.iter().any(|m| m == name), "{name} missing");
+    }
+    // Every listed method is dispatched. Params that no handler accepts keep this from
+    // doing anything; the few that take none only read or clear the throwaway home.
+    for method in methods.iter().filter(|m| *m != "hello") {
+        if let Err(error) = fx.client.call(method, json!("not params")).await {
+            assert_ne!(error["code"], "method_not_found", "{method}: {error}");
+        }
+    }
+    let unknown = fx
+        .client
+        .call("no.such_method", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["code"], "method_not_found");
+    fx.daemon.shutdown(true).await;
+}
+
 // ---------------------------------------------------------------------------
 // Session titles
 

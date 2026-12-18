@@ -1,3 +1,44 @@
+# Goal: `hello` lists the daemon's methods
+
+## Current Execution
+
+- Goal: a client learns at connect time which RPC methods this daemon answers, so the
+  apps hide what an older daemon lacks before calling it instead of after a
+  `method_not_found`.
+- Background: contract in `docs/local-daemon/ARCHITECTURE.md` ("Handshake").
+  `PROTOCOL_VERSION` stays 1; the field is additive and optional, old clients ignore it.
+- Selected validators: `@session-runtime-qa`, `@cli-json-qa`.
+- Todo:
+  - [x] `HelloResult.methods: Option<Vec<String>>` in `d1v-proto`, skipped when `None`.
+    - Evidence: `method::tests::hello_methods_are_optional_on_the_wire` (an old reply
+      without it decodes; `None` serializes to the old shape).
+  - [x] `d1vd` fills it from `DISPATCHED` in `d1v-daemon/src/rpc.rs`, sorted.
+    - Evidence: `rpc::tests::dispatched_methods_are_the_arms_of_handle` reads `rpc.rs`
+      and compares the `methods::*` arms of `Rpc::handle` with `DISPATCHED` (checked
+      to fail when an entry is dropped or repeated);
+      `rpc::tests::dispatched_methods_are_sorted_and_unique`;
+      e2e `hello_lists_every_method_the_daemon_answers` calls every listed method and
+      gets no `method_not_found`, while an unknown name gets it.
+  - [x] macOS unchanged.
+    - Evidence: `cargo test --workspace` 846 passed, 0 failed, 1 ignored (the 842 + 1
+      ignored baseline plus the 4 tests above); `cargo tree --target
+      aarch64-apple-darwin` equal to HEAD; no prompt, tool or dependency changes. The
+      app's `LocalHelloResult` decodes with fixed `CodingKeys` and ignores the new key;
+      its `LocalDaemonIntegrationTests` passed (6) against this `d1vd`.
+
+### Validator Handoff
+
+- Result: passed on macOS.
+- Checked: wire shape with and without `methods`, list equals the dispatcher, every
+  listed method dispatched, macOS app handshake against the new daemon.
+- Failed: none.
+- Not checked: the Windows daemon build (no platform code changed).
+- Risk: a method dispatched outside `Rpc::handle`'s `match` (none today) would not be
+  seen by the source check; the e2e test only proves listed methods are dispatched.
+- Plan update: complete.
+
+---
+
 # Goal: Local daemon (`d1vd`) on Windows
 
 ## Current Execution

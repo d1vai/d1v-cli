@@ -48,6 +48,19 @@ the traits in `d1v-core` and are wired together in `d1v-daemon`.
    `Interrupted` and is not resumed automatically.
 8. **No secrets in the log.** Keys live in the keychain or in memory.
 
+## Handshake
+
+Every connection starts with `hello` (`{protocol, client, client_version}`); anything
+else before it is refused with `version_mismatch`, as is a different `protocol`. The
+result is `{protocol, daemon_version, pid, methods?}`. `methods` (additive to protocol 1)
+is every method the daemon dispatches, sorted, `hello` included, so a client can hide
+what this daemon lacks before calling it. Daemons that predate it leave it out; a client
+then treats `method_not_found` as "this daemon is older" (see
+[composer-protocol.md](composer-protocol.md)), and starts afresh after each reconnect.
+The list is `DISPATCHED` in `d1v-daemon/src/rpc.rs`; a unit test there reads the arms of
+`Rpc::handle` and fails when the two differ, and the e2e test
+`hello_lists_every_method_the_daemon_answers` calls every listed method.
+
 ## Model resolution and the account default project
 
 A session's model endpoint is resolved on every request, in this order:

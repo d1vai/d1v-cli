@@ -2,7 +2,9 @@
 
 All changes are additive. `PROTOCOL_VERSION` stays 1. Unknown fields are ignored by both
 sides. A client must treat `method_not_found` for any new RPC as "this daemon is older"
-and hide the feature.
+and hide the feature. A daemon that sends `methods` in its `hello` result lists every
+method it answers (see "Handshake" in [ARCHITECTURE.md](ARCHITECTURE.md)), so the client
+can hide a feature before trying it.
 
 Errors use the usual codes: `invalid_params` (bad input, named file), `not_found`
 (unknown session or command), `conflict` (wrong state: archived, mid-turn, nothing to
