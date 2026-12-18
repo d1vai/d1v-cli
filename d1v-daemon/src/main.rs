@@ -1,6 +1,8 @@
-//! `d1vd`: runs the daemon until it is asked to stop. Two flags do something else and
-//! exit; any other arguments are ignored, as they always were:
+//! `d1vd`: runs the daemon until it is asked to stop. Three flags, as the first argument,
+//! do something else and exit; any other arguments are ignored, as they always were:
 //!
+//! - `--version`: prints `d1vd <version>` and exits 0 without reading or creating the
+//!   data directory or taking the single-instance lock.
 //! - `--print-endpoint`: where clients connect (the Unix socket, or on Windows the
 //!   named pipe) for the root `D1V_LOCAL_HOME` or the default.
 //! - `--stop`: Windows only, asks the daemon on that root to stop and waits for it.
@@ -15,6 +17,10 @@ use d1v_daemon::DaemonConfig;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match std::env::args().nth(1).as_deref() {
+        Some("--version") => {
+            println!("d1vd {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
         Some("--print-endpoint") => {
             println!("{}", DaemonConfig::default().paths.endpoint().display());
             return Ok(());

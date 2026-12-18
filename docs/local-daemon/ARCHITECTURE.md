@@ -198,6 +198,22 @@ interface per crate: `d1v_core::ipc` (transport), `d1v_core::secure` (owner-only
 files), `d1v_core::shell` (shell choice), `d1v-daemon/src/sys.rs` (single instance,
 stop requests) and `d1v-tasks/src/sys/{unix,windows}.rs` (process groups, sampling).
 
+### Build
+
+```
+cargo build --release --locked -p d1v-daemon --bin d1vd --target <aarch64|x86_64>-pc-windows-msvc
+```
+
+Needs the VS Build Tools (MSVC for the target, Windows SDK). On ARM64 the C parts of the
+TLS stack need clang: set `CC_aarch64_pc_windows_msvc` to the `clang-cl.exe` of the
+Build Tools' LLVM component (`VC\Tools\Llvm\ARM64\bin`). `d1v-daemon/build.rs` embeds a
+version resource with the SDK's `rc.exe` (`winresource`, a build-dependency only on a
+Windows host; `RC_PATH` overrides the search): FileVersion and ProductVersion from the
+workspace version, ProductName `D1V`, FileDescription `D1V local daemon`, InternalName
+`d1vd`, OriginalFilename `d1vd.exe`. Cross builds from macOS or Linux get no resource.
+`d1vd --version` prints `d1vd <version>` and exits 0 on every platform without
+touching the local home or its lock.
+
 ### Endpoint
 
 The local home (`D1V_LOCAL_HOME`, else `%LOCALAPPDATA%\ai.d1v\local`) picks the

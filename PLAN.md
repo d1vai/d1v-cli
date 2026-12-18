@@ -84,6 +84,17 @@
       (`None ReadOnly Remove-Item ~ -Recurse: Ask`) and passes now;
       `ordinary_commands_are_not_refused_by_the_other_shells_rules` passes. VM: 859
       passed, 0 failed, 1 ignored; fmt clean. macOS: 854 passed, 0 failed, 1 ignored.
+  - [x] `d1vd --version` (prints `d1vd <version>`, exit 0, no local home or lock) and a
+    Windows version resource in `d1vd.exe` (`d1v-daemon/build.rs`, `winresource` 0.1.34,
+    MIT, build-dependency only on a Windows host). Other arguments unchanged (the macOS
+    app starts `d1vd` with none).
+    - Evidence: `tests/version.rs` (stdout exact, home not created); macOS 855 passed,
+      0 failed, 1 ignored; `cargo tree --target aarch64-apple-darwin -e normal,build`
+      identical to HEAD. VM: release builds for aarch64 and x86_64 (SDK 22621 arm64
+      `rc.exe`), `d1vd.exe --version` -> `d1vd 0.1.55` for both (machine 0xAA64 /
+      0x8664), `VersionInfo`: FileVersion/ProductVersion 0.1.55 (raw 0.1.55.0),
+      ProductName D1V, FileDescription "D1V local daemon", InternalName d1vd,
+      OriginalFilename d1vd.exe; `version` and `signals` tests pass on ARM64.
 
 ### Validator Handoff
 
