@@ -3,6 +3,7 @@
 //!
 //! `cargo bench -p d1v-tasks -- --warm-up-time 1 --measurement-time 3`
 
+#[cfg(unix)]
 use std::{
     hint::black_box,
     os::unix::process::CommandExt,
@@ -10,11 +11,14 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
+#[cfg(unix)]
 /// `sleep 60` children, each the leader of its own process group; killed on drop.
 struct Groups(Vec<Child>);
 
+#[cfg(unix)]
 impl Groups {
     fn spawn(count: usize) -> Self {
         let children = (0..count)
@@ -34,6 +38,7 @@ impl Groups {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Groups {
     fn drop(&mut self) {
         for child in &mut self.0 {
@@ -43,6 +48,7 @@ impl Drop for Groups {
     }
 }
 
+#[cfg(unix)]
 fn run(program: &str, args: &[&str]) -> Vec<u8> {
     Command::new(program)
         .args(args)
@@ -53,6 +59,7 @@ fn run(program: &str, args: &[&str]) -> Vec<u8> {
         .stdout
 }
 
+#[cfg(unix)]
 fn sampler(c: &mut Criterion) {
     let mut group = c.benchmark_group("sample");
     for count in [1, 10, 50] {
@@ -90,5 +97,11 @@ fn sampler(c: &mut Criterion) {
     });
 }
 
+#[cfg(unix)]
 criterion_group!(benches, sampler);
+#[cfg(unix)]
 criterion_main!(benches);
+
+/// The sampler measured here is the Unix one; Windows has no bench.
+#[cfg(not(unix))]
+fn main() {}

@@ -15,7 +15,8 @@ pub fn normalize(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push("/"),
+            // `/` on Unix, `\` on Windows (after a drive prefix such as `C:`).
+            Component::RootDir => out.push(std::path::MAIN_SEPARATOR_STR),
             Component::CurDir => {}
             Component::ParentDir => {
                 if !out.pop() && !out.has_root() {
@@ -45,6 +46,9 @@ pub fn resolve(path: &Path, base: &Path) -> PathBuf {
     let mut rest = Vec::new();
     loop {
         if let Ok(real) = fs::canonicalize(&existing) {
+            // Windows: `\\?\C:\…` back to `C:\…`, so paths compare and display alike.
+            #[cfg(windows)]
+            let real = windows::simplify(real);
             let mut out = real;
             for name in rest.iter().rev() {
                 out.push(name);
@@ -61,11 +65,13 @@ pub fn resolve(path: &Path, base: &Path) -> PathBuf {
     }
 }
 
-/// Expands a leading `~` against `home`.
+/// Expands a leading `~` against `home` (also `~\` on Windows).
 pub fn expand_home(path: &str, home: &Path) -> PathBuf {
     if path == "~" {
         home.to_path_buf()
     } else if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else if let Some(rest) = path.strip_prefix("~\\").filter(|_| cfg!(windows)) {
         home.join(rest)
     } else {
         PathBuf::from(path)
@@ -134,6 +140,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        // Windows: `ReplaceFileW` below carries the old file's attributes and security
+        // descriptor over; copying its read-only flag onto the temp file would only make
+        // the replace fail.
+        #[cfg(not(windows))]
         match fs::metadata(path) {
             Ok(meta) => fs::set_permissions(&temp, meta.permissions())?,
             Err(_) => set_new_file_mode(&temp)?,
@@ -142,6 +152,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<(
             fs::hard_link(&temp, path)?;
             let _ = fs::remove_file(&temp);
         } else {
+            #[cfg(windows)]
+            windows::replace(&temp, path)?;
+            #[cfg(not(windows))]
             fs::rename(&temp, path)?;
         }
         if let Ok(dir) = fs::File::open(parent) {
@@ -161,14 +174,18 @@ fn set_new_file_mode(path: &Path) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o644))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn set_new_file_mode(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The user's Trash: `~/.Trash` on macOS, `$XDG_DATA_HOME/Trash/files` elsewhere.
+/// The user's Trash: `~/.Trash` on macOS, `$XDG_DATA_HOME/Trash/files` elsewhere,
+/// `%USERPROFILE%\.d1v\Trash` on Windows (a folder of ours: the Recycle Bin has no
+/// path a file can be moved to).
 pub fn default_trash_dir(home: &Path) -> PathBuf {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        home.join(".d1v").join("Trash")
+    } else if cfg!(target_os = "macos") {
         home.join(".Trash")
     } else if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
         PathBuf::from(data).join("Trash/files")
@@ -202,6 +219,117 @@ pub fn move_to_trash(path: &Path, trash: &Path) -> io::Result<PathBuf> {
             fs::copy(path, &target)?;
             fs::remove_file(path)?;
             Ok(target)
+        }
+    }
+}
+
+/// Windows-only path handling: verbatim prefixes, Git Bash paths, reserved device
+/// names, and the replace that keeps a file's security descriptor.
+#[cfg_attr(not(windows), allow(dead_code, unused_imports))]
+pub mod windows {
+    #[cfg(windows)]
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    pub use d1v_core::paths::simplify_verbatim as simplify;
+
+    pub use d1v_core::paths::is_reserved_name;
+
+    /// A Git Bash path as Windows sees it: `/c/dir` -> `C:\dir`, `/c` -> `C:\`. Other
+    /// text is returned as a path unchanged.
+    pub fn from_shell_path(value: &str) -> PathBuf {
+        let bytes = value.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && (bytes.len() == 2 || bytes[2] == b'/')
+        {
+            let drive = (bytes[1] as char).to_ascii_uppercase();
+            let rest = value[2..].trim_start_matches('/').replace('/', "\\");
+            return PathBuf::from(format!("{drive}:\\{rest}"));
+        }
+        PathBuf::from(value)
+    }
+
+    /// Replaces `path` with `temp`. An existing file is replaced with `ReplaceFileW`,
+    /// which keeps its security descriptor, attributes and alternate streams (spec
+    /// 4.4); a new one is renamed into place.
+    #[cfg(windows)]
+    pub fn replace(temp: &Path, path: &Path) -> std::io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
+        };
+        if !path.exists() {
+            return std::fs::rename(temp, path);
+        }
+        let wide = |p: &Path| -> Vec<u16> {
+            let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+            full.as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect()
+        };
+        let (target, source) = (wide(path), wide(temp));
+        // SAFETY: NUL-terminated paths; no backup file, no reserved pointers.
+        let ok = unsafe {
+            ReplaceFileW(
+                target.as_ptr(),
+                source.as_ptr(),
+                std::ptr::null(),
+                REPLACEFILE_IGNORE_MERGE_ERRORS,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        } != 0;
+        if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn reserved_names() {
+            for name in ["CON", "nul", "Aux.txt", "com1", "LPT9.log", "con .txt"] {
+                assert!(is_reserved_name(name), "{name}");
+            }
+            for name in ["console", "com10", "nul_", "lpt", "x.con", "COM"] {
+                assert!(!is_reserved_name(name), "{name}");
+            }
+        }
+
+        #[test]
+        fn git_bash_paths() {
+            assert_eq!(from_shell_path("/c/Users/a"), PathBuf::from("C:\\Users\\a"));
+            assert_eq!(from_shell_path("/d"), PathBuf::from("D:\\"));
+            assert_eq!(from_shell_path("/tmp/x"), PathBuf::from("/tmp/x"));
+            assert_eq!(from_shell_path("relative"), PathBuf::from("relative"));
+        }
+
+        #[test]
+        fn verbatim_paths_are_simplified_when_safe() {
+            assert_eq!(
+                simplify(PathBuf::from(r"\\?\C:\Users\a")),
+                PathBuf::from(r"C:\Users\a")
+            );
+            assert_eq!(
+                simplify(PathBuf::from(r"\\?\UNC\srv\share\x")),
+                PathBuf::from(r"\\srv\share\x")
+            );
+            assert_eq!(
+                simplify(PathBuf::from(r"\\?\C:\a\nul")),
+                PathBuf::from(r"\\?\C:\a\nul")
+            );
+            assert_eq!(
+                simplify(PathBuf::from(r"\\?\C:\a\b.")),
+                PathBuf::from(r"\\?\C:\a\b.")
+            );
+            assert_eq!(simplify(PathBuf::from(r"C:\x")), PathBuf::from(r"C:\x"));
         }
     }
 }
@@ -260,10 +388,17 @@ mod tests {
         fs::create_dir(&real).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        // Windows: creating a symlink needs Developer Mode or elevation.
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_dir(&real, dir.path().join("link")).is_err() {
+            eprintln!("skipped: this account cannot create symlinks");
+            return;
+        }
         let resolved = resolve(Path::new("link/new/file.txt"), dir.path());
         assert_eq!(
             resolved,
-            fs::canonicalize(&real).unwrap().join("new/file.txt")
+            d1v_core::paths::simplify_verbatim(fs::canonicalize(&real).unwrap())
+                .join("new/file.txt")
         );
     }
 
@@ -290,6 +425,23 @@ mod tests {
         let error = atomic_write(&path, b"three", true).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&path).unwrap(), b"two");
+        let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1);
+    }
+
+    /// Windows: replacing a file keeps its security descriptor (an owner-only DACL
+    /// here), as `ReplaceFileW` promises; a rename would give it the folder's.
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_keeps_the_acl_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.txt");
+        atomic_write(&path, b"one", true).unwrap();
+        assert!(!d1v_core::secure::is_private(&path).unwrap());
+        d1v_core::secure::make_private(&path).unwrap();
+        atomic_write(&path, b"two\r\nthree\r\n", false).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two\r\nthree\r\n");
+        assert!(d1v_core::secure::is_private(&path).unwrap());
         let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
         assert_eq!(leftovers.len(), 1);
     }

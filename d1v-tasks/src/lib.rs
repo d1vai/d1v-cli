@@ -10,14 +10,17 @@
 mod output;
 mod sample;
 mod sys;
+#[cfg(windows)]
+mod windows_launch;
 
 #[cfg(test)]
 mod tests;
 
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, Ordering},
@@ -35,11 +38,16 @@ use d1v_proto::{
     Delivery, EventBody, Lifetime, MessageSource, TaskId, TaskInfo, TaskSpec, TaskState,
     TasksTailResult, Wake,
 };
-use tokio::{process::Command, sync::watch, task::JoinHandle, time::Instant};
+#[cfg(not(windows))]
+use tokio::process::Command;
+use tokio::{sync::watch, task::JoinHandle, time::Instant};
 
 pub use output::{DEFAULT_TAIL_BYTES, MAX_TAIL_BYTES};
 pub use sample::{GroupUsage, Sampler, system_sampler};
+/// False on Windows, where each task's job object closes with the daemon.
+pub use sys::TASKS_OUTLIVE_DAEMON;
 
+#[cfg_attr(windows, allow(dead_code))]
 /// Runs the user's shell (`"$@"`), then records its exit status next to the output.
 /// Arguments: `$1` the task directory, then the shell, its flags and the command.
 const WRAPPER: &str = r#"dir=$1
@@ -49,6 +57,7 @@ code=$?
 printf '%s\n' "$code" > "$dir/exit.tmp" && mv -f "$dir/exit.tmp" "$dir/exit"
 exit "$code""#;
 
+#[cfg_attr(windows, allow(dead_code))]
 /// Like [`WRAPPER`], and also keeps stdout and stderr apart: each goes through a `tee`
 /// into its own file and into `output.log` (fd 3), so clients still see one combined
 /// log. The command's status is passed out through `$dir/status`, since a pipeline
@@ -78,12 +87,27 @@ pub struct SupervisorConfig {
     pub sample_interval: Option<Duration>,
     /// How often a reclaimed task (one we are not the parent of) is checked.
     pub reclaim_poll: Duration,
-    /// The shell that runs a task's command, and the flags before the command.
+    /// The shell that runs a task's command, and the flags before the command. On
+    /// Windows the kind of shell is told from the program's name (`pwsh`,
+    /// `powershell`, `cmd`, else POSIX); see `d1v_core::shell`.
     pub shell: PathBuf,
     pub shell_args: Vec<String>,
 }
 
 impl Default for SupervisorConfig {
+    #[cfg(windows)]
+    fn default() -> Self {
+        let shell = d1v_core::Shell::system();
+        Self {
+            stop_grace: Duration::from_secs(5),
+            sample_interval: Some(Duration::from_secs(2)),
+            reclaim_poll: Duration::from_millis(500),
+            shell: shell.program.clone(),
+            shell_args: shell.args.clone(),
+        }
+    }
+
+    #[cfg(not(windows))]
     fn default() -> Self {
         let (shell, shell_args) = if cfg!(target_os = "macos") && Path::new("/bin/zsh").exists() {
             ("/bin/zsh", "-lc")
@@ -395,38 +419,57 @@ impl Supervisor {
         tokio::fs::create_dir_all(&dir).await?;
         tokio::fs::write(dir.join("command.sh"), format!("{}\n", spec.command)).await?;
         let output_path = dir.join("output.log");
+        #[cfg(not(windows))]
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&output_path)?;
-        let log_err = log.try_clone()?;
+        // Windows: an append-only handle lacks FILE_WRITE_DATA, and the MSYS runtime
+        // (Git Bash) cannot write to one. The file is new and only the task writes it.
+        #[cfg(windows)]
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&output_path)?;
+        #[cfg(not(windows))]
+        let (mut child, pid) = {
+            let log_err = log.try_clone()?;
 
-        let mut command = Command::new("/bin/sh");
-        command
-            .arg("-c")
-            .arg(if spec.split_stderr {
-                SPLIT_WRAPPER
-            } else {
-                WRAPPER
-            })
-            .arg("d1v-task")
-            .arg(&dir)
-            .arg(&self.config.shell)
-            .args(&self.config.shell_args)
-            .arg(&spec.command)
-            .current_dir(&spec.cwd)
-            .envs(spec.env.iter().map(|(key, value)| (key, value)))
-            .env("D1V_TASK_ID", &id)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err))
-            .process_group(0)
-            .kill_on_drop(false);
-        let mut child = command.spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| CoreError::Other("task exited before it was tracked".into()))?
-            as i32;
+            let mut command = Command::new("/bin/sh");
+            command
+                .arg("-c")
+                .arg(if spec.split_stderr {
+                    SPLIT_WRAPPER
+                } else {
+                    WRAPPER
+                })
+                .arg("d1v-task")
+                .arg(&dir)
+                .arg(&self.config.shell)
+                .args(&self.config.shell_args)
+                .arg(&spec.command)
+                .current_dir(&spec.cwd)
+                .envs(spec.env.iter().map(|(key, value)| (key, value)))
+                .env("D1V_TASK_ID", &id)
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(log_err))
+                .process_group(0)
+                .kill_on_drop(false);
+            let child = command.spawn()?;
+            let pid = child
+                .id()
+                .ok_or_else(|| CoreError::Other("task exited before it was tracked".into()))?
+                as i32;
+            (child, pid)
+        };
+        #[cfg(windows)]
+        let windows_launch::Launched {
+            mut child,
+            pid,
+            copiers,
+        } = windows_launch::launch(&self.config, &dir, &spec, &id, log)?;
         let start_token = self.start_token(pid);
 
         let now = now_ms();
@@ -460,7 +503,7 @@ impl Supervisor {
             let mut live = self.lock();
             if let Err(error) = self.publish(&record) {
                 drop(live);
-                sys::kill_group(pid, libc::SIGKILL);
+                sys::kill_group(pid, sys::Signal::Kill);
                 let _ = child.wait().await;
                 return Err(error);
             }
@@ -477,8 +520,15 @@ impl Supervisor {
 
         let weak = self.me.clone();
         let max_poll = self.config.reclaim_poll;
+        #[cfg(windows)]
+        let task_dir = dir.clone();
         self.track(tokio::spawn(async move {
             let status = child.wait().await;
+            #[cfg(windows)]
+            windows_launch::write_exit(
+                &task_dir,
+                status.as_ref().ok().and_then(|status| status.code()),
+            );
             let end = match status.ok().and_then(|status| status.code()) {
                 Some(code) => End::Exited(code),
                 None => End::Killed,
@@ -493,6 +543,11 @@ impl Supervisor {
                 }
                 tokio::time::sleep(poll).await;
                 poll = (poll * 2).min(max_poll);
+            }
+            // The pipes of a split task close once its processes are gone.
+            #[cfg(windows)]
+            for copier in copiers {
+                let _ = tokio::time::timeout(Duration::from_secs(2), copier).await;
             }
             let Some(this) = weak.upgrade() else {
                 return;
@@ -532,6 +587,11 @@ impl Supervisor {
             // exit file, so the outcome is not lost.
             let _ = self.publish(&entry.record);
             let entry = live.remove(id)?;
+            // Windows: release the job object; it holds nothing alive any more.
+            #[cfg(windows)]
+            if let Some(pgid) = entry.record.pgid {
+                sys::forget_group(pgid);
+            }
             (entry, note)
         };
         // Waiters resume only once the note is out, so they observe it.
@@ -633,7 +693,7 @@ impl Supervisor {
             return self.get(id);
         };
 
-        sys::kill_group(pgid, libc::SIGTERM);
+        sys::kill_group(pgid, sys::Signal::Term);
         let deadline = Instant::now() + self.config.stop_grace;
         let _ = tokio::time::timeout_at(deadline, wait_done(done.clone())).await;
         // The leader may be gone while other members of its group are still exiting.
@@ -641,7 +701,7 @@ impl Supervisor {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         if sys::group_alive(pgid) {
-            sys::kill_group(pgid, libc::SIGKILL);
+            sys::kill_group(pgid, sys::Signal::Kill);
         }
         let reaped = KILL_WAIT + self.config.reclaim_poll * 2;
         if tokio::time::timeout(reaped, wait_done(done)).await.is_err() {

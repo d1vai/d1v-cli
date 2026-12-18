@@ -117,6 +117,8 @@ pub fn create(
     }
     std::fs::create_dir_all(worktrees_dir)?;
     let worktrees_dir = worktrees_dir.canonicalize()?;
+    #[cfg(windows)]
+    let worktrees_dir = d1v_core::paths::simplify_verbatim(worktrees_dir);
     let path = worktrees_dir.join(session_id);
     if path.exists() {
         return Err(CoreError::Conflict(format!(

@@ -1,7 +1,22 @@
+//! `d1vd`: runs the daemon until it is asked to stop. Two flags do something else and
+//! exit; any other arguments are ignored, as they always were:
+//!
+//! - `--print-endpoint`: where clients connect (the Unix socket, or on Windows the
+//!   named pipe) for the root `D1V_LOCAL_HOME` or the default.
+//! - `--stop`: Windows only, asks the daemon on that root to stop and waits for it.
+
 use d1v_daemon::DaemonConfig;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    match std::env::args().nth(1).as_deref() {
+        Some("--print-endpoint") => {
+            println!("{}", DaemonConfig::default().paths.endpoint().display());
+            return Ok(());
+        }
+        Some("--stop") => return stop().await,
+        _ => {}
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -9,4 +24,21 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     d1v_daemon::run(DaemonConfig::default()).await
+}
+
+/// Signals the stop event, then waits up to 15 s for the endpoint to go away.
+async fn stop() -> anyhow::Result<()> {
+    let paths = DaemonConfig::default().paths;
+    if !d1v_daemon::request_stop(&paths)? {
+        eprintln!("d1vd is not running on {}", paths.root.display());
+        std::process::exit(1);
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while d1v_daemon::ipc::endpoint_exists(&paths.endpoint()) {
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("d1vd did not stop within 15 seconds");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    Ok(())
 }

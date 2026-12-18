@@ -1190,7 +1190,7 @@ mod tests {
     #[test]
     fn parallel_grep_matches_the_serial_version() {
         let dir = generated_tree();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = d1v_core::paths::simplify_verbatim(fs::canonicalize(dir.path()).unwrap());
         let cancel = CancellationToken::new();
         let mut checked = 0;
         for &(source, literal, case_sensitive) in PATTERNS {
@@ -1226,7 +1226,7 @@ mod tests {
     #[test]
     fn parallel_glob_matches_the_serial_version() {
         let dir = generated_tree();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = d1v_core::paths::simplify_verbatim(fs::canonicalize(dir.path()).unwrap());
         let cancel = CancellationToken::new();
         for pattern in ["*.rs", "**/*", "sub/**", "src/**/*.ts", "*.nothing", "f1*"] {
             let matcher = glob_matcher(pattern).unwrap();
@@ -1249,7 +1249,9 @@ mod tests {
     #[test]
     fn invalid_utf8_lines_are_matched_and_shown_as_before() {
         let dir = generated_tree();
-        let path = fs::canonicalize(dir.path().join("special/latin1.txt")).unwrap();
+        let path = d1v_core::paths::simplify_verbatim(
+            fs::canonicalize(dir.path().join("special/latin1.txt")).unwrap(),
+        );
         let cancel = CancellationToken::new();
         let pattern = grep_pattern("\u{fffd}", false, true).unwrap();
         let out = grep_files(&path, &pattern, None, 100, &cancel, 1).unwrap();
@@ -1270,7 +1272,7 @@ mod tests {
     #[test]
     fn binary_files_are_skipped() {
         let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = d1v_core::paths::simplify_verbatim(fs::canonicalize(dir.path()).unwrap());
         // A NUL near the start: the whole file is binary.
         fs::write(root.join("head.bin"), b"needle\n\0needle\n").unwrap();
         let mut late = b"needle\n".to_vec();
@@ -1287,7 +1289,7 @@ mod tests {
         // ends the search of the file.
         for (name, tail) in [("late.txt", &b""[..]), ("late_latin1.txt", &b"\xff\n"[..])] {
             let dir = tempfile::tempdir().unwrap();
-            let root = fs::canonicalize(dir.path()).unwrap();
+            let root = d1v_core::paths::simplify_verbatim(fs::canonicalize(dir.path()).unwrap());
             let mut text = b"needle 1\n".to_vec();
             text.resize(100 * 1024, b'.');
             text.extend_from_slice(b"\nneedle 3\nneedle \0 4\nneedle 5\n");
@@ -1307,7 +1309,7 @@ mod tests {
     #[test]
     fn cancellation_stops_the_walk() {
         let dir = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+        let root = d1v_core::paths::simplify_verbatim(fs::canonicalize(dir.path()).unwrap());
         for d in 0..50 {
             for f in 0..100 {
                 let path = root.join(format!("d{d}/f{f}.txt"));

@@ -16,7 +16,7 @@ use d1v_daemon::{Daemon, DaemonConfig};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream},
-    net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    net::TcpListener,
     sync::mpsc,
     task::JoinHandle,
 };
@@ -121,7 +121,7 @@ fn tool_names(request: &Value) -> Vec<String> {
 // App-like daemon client
 
 struct Client {
-    write: OwnedWriteHalf,
+    write: d1v_daemon::ipc::WriteHalf,
     responses: mpsc::UnboundedReceiver<Value>,
     notes: mpsc::UnboundedReceiver<Value>,
     next_id: u64,
@@ -129,8 +129,8 @@ struct Client {
 
 impl Client {
     async fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).await.unwrap();
-        let (read, write) = stream.into_split();
+        let stream = d1v_daemon::ipc::connect(socket).await.unwrap();
+        let (read, write) = stream.split();
         let (response_tx, responses) = mpsc::unbounded_channel();
         let (note_tx, notes) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -353,7 +353,7 @@ async fn fixture(replies: Vec<String>) -> Fixture {
     let project = tempfile::tempdir().unwrap();
     let model = fake_model(replies).await;
     let daemon = start_daemon(home.path(), model.port).await;
-    let client = Client::connect(&daemon.paths.socket()).await;
+    let client = Client::connect(&daemon.paths.endpoint()).await;
     Fixture {
         daemon,
         client,
@@ -372,7 +372,7 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
         text_reply("You have one tab open."),
     ])
     .await;
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
     let welcome = ext.expect("welcome", |m| m["type"] == "welcome").await;
     assert_eq!(
         welcome["tools"].as_array().unwrap().len(),
@@ -455,7 +455,7 @@ async fn an_acting_tool_asks_for_approval_first() {
         text_reply("Clicked."),
     ])
     .await;
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
     ext.daemon_state("connected").await;
     let project = fx.project.path().canonicalize().unwrap();
     let id = fx.client.start_session(&project, "click it").await;
@@ -487,7 +487,7 @@ async fn an_acting_tool_asks_for_approval_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn acting_tools_are_registered_as_not_read_only() {
     let mut fx = fixture(vec![text_reply("ok")]).await;
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
     ext.daemon_state("connected").await;
 
     // The daemon has no RPC that lists providers; the model request shows what it got.
@@ -522,7 +522,7 @@ async fn closing_chrome_fails_the_call_in_flight_and_unregisters_the_tools() {
     ])
     .await;
     // Holds every call: the page never answers.
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), Arc::new(|_, _| None));
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), Arc::new(|_, _| None));
     ext.daemon_state("connected").await;
     let project = fx.project.path().canonicalize().unwrap();
     let id = fx.client.start_session(&project, "read the page").await;
@@ -567,7 +567,7 @@ async fn stop_agent_control_unregisters_and_resume_restores() {
         text_reply("three"),
     ])
     .await;
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
     ext.daemon_state("connected").await;
     let project = fx.project.path().canonicalize().unwrap();
     let id = fx.client.start_session(&project, "first").await;
@@ -606,7 +606,7 @@ async fn stop_agent_control_unregisters_and_resume_restores() {
 async fn the_bridge_waits_for_a_daemon_that_is_not_running_yet() {
     let home = tempfile::tempdir().unwrap();
     let paths = Paths::new(home.path());
-    let mut ext = FakeExtension::start(&paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&paths.endpoint(), answer_tabs_list());
     let status = ext.daemon_state("unavailable").await;
     assert!(
         status["detail"].as_str().unwrap().contains("not running"),
@@ -640,7 +640,7 @@ async fn session_states_reach_the_extension_while_the_session_uses_the_browser()
         text_reply("No browser needed."),
     ])
     .await;
-    let mut ext = FakeExtension::start(&fx.daemon.paths.socket(), answer_tabs_list());
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
     ext.daemon_state("connected").await;
     let project = fx.project.path().canonicalize().unwrap();
     let id = fx.client.start_session(&project, "click it").await;

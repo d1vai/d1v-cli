@@ -63,7 +63,10 @@ pub struct ToolsConfig {
 
 impl Default for ToolsConfig {
     fn default() -> Self {
+        #[cfg(not(windows))]
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+        #[cfg(windows)]
+        let home = d1v_core::home_dir().unwrap_or_else(|| PathBuf::from(r"C:\"));
         let extra_writable = default_cache_dirs(&home);
         Self {
             sandbox: true,

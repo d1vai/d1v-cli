@@ -1,70 +1,88 @@
-//! The Unix socket: one task reading and one writing per connection.
+//! The endpoint (a Unix socket, or a named pipe on Windows): one task reading and one
+//! writing per connection.
 
-use std::{os::unix::fs::PermissionsExt, path::Path, sync::Arc};
+use std::{path::Path, sync::Arc};
 
-use d1v_core::{CancellationToken, CoreError};
-use d1v_proto::{ErrorCode, Frame, JsonRpc, Response, RpcError};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+use d1v_core::{
+    CancellationToken, CoreError,
+    ipc::{self, Listener},
 };
+use d1v_proto::{ErrorCode, Frame, JsonRpc, Response, RpcError};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{hub::Hub, rpc::Rpc};
 
-/// Binds the socket with mode 0600, replacing a stale file from a previous run.
-pub fn bind(path: &Path) -> std::io::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if path.exists() {
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+/// Starts listening on `endpoint`: the Unix socket with mode 0600 (replacing a stale
+/// file from a previous run), or on Windows a named pipe only this user can open.
+pub fn bind(endpoint: &Path) -> std::io::Result<Listener> {
+    Listener::bind(endpoint)
 }
 
-pub async fn serve(listener: UnixListener, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
+pub async fn serve(mut listener: Listener, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
     loop {
         let stream = tokio::select! {
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => stream,
+                Ok(stream) => stream,
                 Err(error) => {
                     tracing::warn!(%error, "accept failed");
+                    // A pipe instance that could not be created stays broken: back off
+                    // rather than spin.
+                    #[cfg(windows)]
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     continue;
                 }
             },
             _ = stop.cancelled() => return,
         };
-        match peer_uid(&stream) {
-            Some(uid) if uid == current_uid() => {}
-            Some(uid) => {
-                tracing::warn!(uid, "refused a connection from another user");
-                continue;
-            }
-            // Gone before it could be identified: a client checking that the socket listens.
-            None => {
-                tracing::debug!("a connection closed before it could be identified");
-                continue;
-            }
+        if !admit(&stream) {
+            continue;
         }
         tokio::spawn(connection(stream, hub.clone(), rpc.clone(), stop.clone()));
     }
 }
 
+#[cfg(unix)]
+fn admit(stream: &ipc::Stream) -> bool {
+    match peer_uid(stream.as_unix()) {
+        Some(uid) if uid == current_uid() => true,
+        Some(uid) => {
+            tracing::warn!(uid, "refused a connection from another user");
+            false
+        }
+        // Gone before it could be identified: a client checking that the socket listens.
+        None => {
+            tracing::debug!("a connection closed before it could be identified");
+            false
+        }
+    }
+}
+
 /// The socket is 0600 already; this also covers a root process connecting.
-fn peer_uid(stream: &UnixStream) -> Option<u32> {
+#[cfg(unix)]
+fn peer_uid(stream: &tokio::net::UnixStream) -> Option<u32> {
     stream.peer_cred().ok().map(|cred| cred.uid())
 }
 
+#[cfg(unix)]
 fn current_uid() -> u32 {
     // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
 
-async fn connection(stream: UnixStream, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
-    let (read, mut write) = stream.into_split();
+/// The pipe's DACL admits this user alone; the client's process is checked as well.
+#[cfg(windows)]
+fn admit(stream: &ipc::Stream) -> bool {
+    match stream.peer() {
+        ipc::Peer::OtherUser(who) => {
+            tracing::warn!(peer = %who, "refused a connection from another user");
+            false
+        }
+        ipc::Peer::SameUser | ipc::Peer::Unknown => true,
+    }
+}
+
+async fn connection(stream: ipc::Stream, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: CancellationToken) {
+    let (read, mut write) = stream.split();
     let (conn, mut outgoing) = hub.open();
     let closed = conn.closed.clone();
 

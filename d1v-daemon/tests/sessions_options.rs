@@ -15,7 +15,7 @@ use d1v_daemon::{Daemon, DaemonConfig};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    net::TcpListener,
     sync::mpsc,
 };
 
@@ -139,7 +139,7 @@ async fn fake_model(replies: Vec<String>) -> FakeModel {
 // The client
 
 struct Client {
-    write: OwnedWriteHalf,
+    write: d1v_daemon::ipc::WriteHalf,
     responses: mpsc::UnboundedReceiver<Value>,
     notes: mpsc::UnboundedReceiver<Value>,
     next_id: u64,
@@ -147,8 +147,8 @@ struct Client {
 
 impl Client {
     async fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).await.unwrap();
-        let (read, write) = stream.into_split();
+        let stream = d1v_daemon::ipc::connect(socket).await.unwrap();
+        let (read, write) = stream.split();
         let (response_tx, responses) = mpsc::unbounded_channel();
         let (note_tx, notes) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -263,13 +263,13 @@ async fn fixture(replies: Vec<String>) -> Fixture {
         ..DaemonConfig::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
-    let client = Client::connect(&daemon.paths.socket()).await;
+    let client = Client::connect(&daemon.paths.endpoint()).await;
     Fixture {
         daemon,
         client,
         model,
-        home: home.path().canonicalize().unwrap(),
-        project: project.path().canonicalize().unwrap(),
+        home: d1v_core::paths::simplify_verbatim(home.path().canonicalize().unwrap()),
+        project: d1v_core::paths::simplify_verbatim(project.path().canonicalize().unwrap()),
         _home: home,
         _project: project,
     }
@@ -358,6 +358,16 @@ async fn worktree_sessions_run_inside_their_worktree_and_archive_safely() {
     assert_eq!(result["status"], "ok", "{result}");
     fx.client.event("turn_finished").await;
     let written = std::fs::read_to_string(top.join("web/where.txt")).unwrap();
+    // Windows: Git Bash's `pwd` prints an MSYS path (`/c/...`, or `/tmp/...` for the
+    // temp folder); `cygpath -w` turns it back.
+    #[cfg(windows)]
+    let written = {
+        let out = std::process::Command::new(&d1v_core::Shell::system().program)
+            .args(["-c", &format!("cygpath -w '{}'", written.trim())])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
     assert_eq!(
         PathBuf::from(written.trim()).canonicalize().unwrap(),
         top.join("web").canonicalize().unwrap()
@@ -704,15 +714,19 @@ async fn models_list_and_the_project_environment() {
         text.starts_with("# mine\nLOCAL=1\nD1V_PROJECT_ID=prj_new\n"),
         "{text}"
     );
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(fx.project.join(".env"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(fx.project.join(".env"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    assert!(d1v_core::secure::is_private(&fx.project.join(".env")).unwrap());
 
     // Now PAI is available, lists the endpoint's models and is the default.
     let listed = fx

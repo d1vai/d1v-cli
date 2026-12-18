@@ -1172,7 +1172,7 @@ pub fn responses_unsupported(error: &LlmError) -> bool {
 /// Writes `bytes` to `path` with mode 0600: a temporary file in the same directory,
 /// synced, then renamed over the target. Errors name the path, never the content.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    use std::io::Write;
     let fail = |error: std::io::Error| {
         CoreError::Other(format!(
             "could not write {}: {}",
@@ -1188,13 +1188,19 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         .unwrap_or_default();
     let temp = dir.join(format!(".{name}.{}.tmp", d1v_core::new_id("w")));
     let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        // Windows: owner-only before the key is written (the rename keeps it).
+        #[cfg(windows)]
+        d1v_core::secure::make_private(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        // Windows cannot rename a file that is still open without delete sharing.
+        #[cfg(windows)]
+        drop(file);
         std::fs::rename(&temp, path)
     })();
     if let Err(error) = written {
@@ -1517,13 +1523,23 @@ mod tests {
         (format!("http://{address}/v1"), handle)
     }
 
+    /// Mode 0600 on Unix; the owner-only DACL on Windows.
+    fn assert_private(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(d1v_core::secure::is_private(path).unwrap());
+    }
+
     fn save(models: &Models, params: ProvidersSaveParams) -> Result<String> {
         models.save_profile(&params)
     }
 
     #[test]
     fn saving_profiles_keeps_keys_private_and_safe() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let models = Models::new(dir.path().join("providers.json"), "m".into());
         let id = save(
@@ -1537,11 +1553,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mode = std::fs::metadata(dir.path().join("providers.json"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(mode & 0o777, 0o600);
+        assert_private(&dir.path().join("providers.json"));
         let file = models.load();
         assert_eq!(file.default.as_deref(), Some(id.as_str()));
         let profile = &file.profiles[0];
@@ -2036,7 +2048,6 @@ mod tests {
 
     #[test]
     fn the_account_file_is_private_and_status_hides_the_key() {
-        use std::os::unix::fs::PermissionsExt;
         let (home, _folder, models) = setup(false, false);
         assert_eq!(models.account_status(), AccountStatusResult::default());
         assert_eq!(
@@ -2051,8 +2062,7 @@ mod tests {
 
         models.set_default_env("prj_1", ACCOUNT_KEY, None).unwrap();
         let path = home.path().join("account.json");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        assert_private(&path);
         let status = serde_json::to_value(models.account_status()).unwrap();
         assert_eq!(
             status,

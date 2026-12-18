@@ -2,8 +2,10 @@
 //! the start-time tokens that tell a live process from a reused pid. It reads the
 //! kernel directly (libproc on macOS, `/proc` on Linux); no helper processes.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     time::{Duration, Instant},
 };
 
@@ -40,7 +42,9 @@ pub fn system_sampler() -> Box<dyn Sampler> {
     return Box::new(DarwinSampler::default());
     #[cfg(target_os = "linux")]
     return Box::new(ProcfsSampler::new("/proc"));
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    return Box::new(WindowsSampler::default());
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     return Box::new(NoopSampler);
 }
 
@@ -135,8 +139,56 @@ impl Sampler for DarwinSampler {
     }
 }
 
+/// Job objects: cpu from the job's accounting (which counts processes that already
+/// exited, so it never goes down), memory as the working sets of its live members,
+/// ports from the TCP listener table matched against them.
+#[cfg(windows)]
+#[derive(Default)]
+pub struct WindowsSampler {
+    cpu: CpuTracker,
+}
+
+#[cfg(windows)]
+impl Sampler for WindowsSampler {
+    fn sample(&mut self, pgids: &[i32]) -> HashMap<i32, GroupUsage> {
+        use crate::sys;
+        let now = Instant::now();
+        let mut listeners: Option<HashMap<i32, Vec<u16>>> = None;
+        let mut usage = HashMap::new();
+        for &pgid in pgids {
+            let mut group = GroupUsage::default();
+            let members = sys::group_pids(pgid);
+            if !members.is_empty() {
+                let listeners = listeners.get_or_insert_with(sys::listening_ports);
+                for pid in &members {
+                    group.rss += sys::memory(*pid).unwrap_or(0);
+                    if let Some(ports) = listeners.get(pid) {
+                        group.ports.extend(ports);
+                    }
+                }
+                if let Some(cpu_ns) = sys::group_cpu_ns(pgid) {
+                    let percent = self.cpu.percent(pgid, cpu_ns, now);
+                    group.cpu = self.cpu.group_total(percent);
+                }
+            }
+            group.ports.sort_unstable();
+            group.ports.dedup();
+            usage.insert(pgid, group);
+        }
+        self.cpu.finish();
+        usage
+    }
+
+    fn start_token(&self, pid: i32) -> Option<String> {
+        crate::sys::start_time(pid).map(|time| time.to_string())
+    }
+}
+
 /// Reports nothing, on systems we have no sampler for.
-#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "linux", windows),
+    allow(dead_code)
+)]
 pub struct NoopSampler;
 
 impl Sampler for NoopSampler {
@@ -152,6 +204,7 @@ impl Sampler for NoopSampler {
     }
 }
 
+#[cfg(unix)]
 /// Linux, from a procfs root (`/proc`; a fake tree in tests). Members are found by
 /// reading every `<pid>/stat`, since Linux has no per-group listing; listening ports
 /// come from `net/tcp{,6}` joined with each member's socket descriptors.
@@ -163,6 +216,7 @@ pub struct ProcfsSampler {
     page: u64,
 }
 
+#[cfg(unix)]
 /// The fields of `/proc/<pid>/stat` we use.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Debug, PartialEq)]
@@ -175,6 +229,7 @@ struct ProcStat {
     start: u64,
 }
 
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl ProcfsSampler {
     pub fn new(root: impl Into<std::path::PathBuf>) -> Self {
@@ -227,6 +282,7 @@ impl ProcfsSampler {
     }
 }
 
+#[cfg(unix)]
 impl Sampler for ProcfsSampler {
     fn sample(&mut self, pgids: &[i32]) -> HashMap<i32, GroupUsage> {
         let now = Instant::now();
@@ -288,6 +344,7 @@ impl Sampler for ProcfsSampler {
     }
 }
 
+#[cfg(unix)]
 /// Parses `/proc/<pid>/stat`. The command name is in parentheses and may itself
 /// contain spaces and parentheses, so fields are counted from the last `)`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -309,6 +366,7 @@ fn parse_stat(text: &str) -> Option<ProcStat> {
     })
 }
 
+#[cfg(unix)]
 /// Parses `/proc/net/tcp` or `tcp6` into socket inode -> port, listening sockets only.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_net_tcp(text: &str) -> HashMap<u64, u16> {
@@ -350,11 +408,13 @@ pub async fn same_process_alive(pid: i32, token: Option<&str>, current: Option<S
 }
 
 /// How long the one-off `ps` call for a legacy token may take.
+#[cfg_attr(windows, allow(dead_code))]
 const LEGACY_PS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The start time of `pid` the way tokens used to be written (`ps -o lstart=`, with
 /// runs of spaces collapsed), or `None` for a zombie or when `ps` cannot tell. Only
 /// used to match tasks stored before the switch to libproc.
+#[cfg(not(windows))]
 pub async fn legacy_start(pid: i32) -> Option<String> {
     let output = tokio::process::Command::new("ps")
         .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
@@ -373,7 +433,14 @@ pub async fn legacy_start(pid: i32) -> Option<String> {
     (!zombie).then_some(token)
 }
 
+/// Windows never wrote such tokens.
+#[cfg(windows)]
+pub async fn legacy_start(_pid: i32) -> Option<String> {
+    None
+}
+
 /// Parses one line of `ps -o stat=,lstart=`: `"Ss   Fri Dec 11 09:19:00 2026"`.
+#[cfg_attr(windows, allow(dead_code))]
 fn parse_stat_lstart(out: &str) -> Option<(String, bool)> {
     let line = out.lines().find(|line| !line.trim().is_empty())?.trim();
     let (stat, lstart) = line.split_once(char::is_whitespace)?;
@@ -442,6 +509,7 @@ mod tests {
         assert_eq!(cpu.group_total(450.04), 200.0);
     }
 
+    #[cfg(unix)]
     #[test]
     fn parses_proc_stat() {
         let line = "4242 (my (odd) cmd) S 1 4200 4200 0 -1 4194560 100 0 0 0 \
@@ -458,6 +526,7 @@ mod tests {
         assert_eq!(parse_stat("garbage"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn parses_proc_net_tcp() {
         let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
@@ -469,6 +538,7 @@ mod tests {
     }
 
     /// A fake `/proc` with one group of two processes, one listening on port 3000.
+    #[cfg(unix)]
     #[test]
     fn procfs_sampler_reads_a_fake_tree() {
         let root = tempfile::tempdir().unwrap();
@@ -539,7 +609,7 @@ mod tests {
 
         impl Drop for Group {
             fn drop(&mut self) {
-                crate::sys::kill_group(self.pgid(), libc::SIGKILL);
+                crate::sys::kill_group(self.pgid(), crate::sys::Signal::Kill);
                 let _ = self.0.wait();
             }
         }

@@ -18,7 +18,6 @@ use d1v_cli::{
     upgrade, user, workspace,
 };
 // The local daemon is Unix-only (process groups, Unix sockets).
-#[cfg(unix)]
 use d1v_cli::daemon;
 
 #[derive(Parser)]
@@ -160,7 +159,6 @@ enum Command {
         command: agent::AgentCommand,
     },
     /// Run and inspect the local daemon behind the D1V Mac app
-    #[cfg(unix)]
     Daemon {
         #[command(subcommand)]
         command: daemon::DaemonCommand,
@@ -205,7 +203,6 @@ impl Command {
             | Command::Uninstall(..)
             | Command::Banner => false,
             Command::Node { .. } => false,
-            #[cfg(unix)]
             Command::Daemon { .. } => false,
             Command::Agent { command } => !matches!(
                 command,
@@ -378,7 +375,6 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
         Command::Cron(args) => jobs::cron::run(&ctx, args).await,
         Command::Jobs(args) => jobs::job::run(&ctx, args).await,
         Command::Agent { command } => agent::run(&ctx, command).await,
-        #[cfg(unix)]
         Command::Daemon { command } => daemon::run(&ctx, command).await,
         Command::Runtime { command } => match command {
             RuntimeCommand::Install(args) => runtime_install::run_install(&ctx, args).await,

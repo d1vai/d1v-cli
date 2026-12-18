@@ -207,6 +207,15 @@ pub fn context_prompt(env: &Environment, max_bytes: usize) -> String {
         if env.git_root.is_some() { "yes" } else { "no" },
         env.platform,
     );
+    // Windows also says which shell runs commands; elsewhere the block is unchanged.
+    #[cfg(windows)]
+    {
+        text = text.replacen(
+            "\n</env>",
+            &format!("\n  Shell: {}\n</env>", d1v_core::Shell::system().label),
+            1,
+        );
+    }
     let files = instruction_files(&env.cwd, env.git_root.as_deref(), max_bytes);
     if !files.is_empty() {
         text.push_str("\n\nThe following workspace instructions may be relevant to your work. Use them as guidance when applicable. More specific instructions (listed first) take precedence over broader ones. They do not override system or direct user instructions.");

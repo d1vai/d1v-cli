@@ -16,7 +16,7 @@ use d1v_daemon::{Daemon, DaemonConfig};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    net::TcpListener,
     sync::mpsc,
 };
 
@@ -130,7 +130,7 @@ async fn closed_port() -> u16 {
 // The client
 
 struct Client {
-    write: OwnedWriteHalf,
+    write: d1v_daemon::ipc::WriteHalf,
     responses: mpsc::UnboundedReceiver<Value>,
     notes: mpsc::UnboundedReceiver<Value>,
     next_id: u64,
@@ -138,8 +138,8 @@ struct Client {
 
 impl Client {
     async fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).await.unwrap();
-        let (read, write) = stream.into_split();
+        let stream = d1v_daemon::ipc::connect(socket).await.unwrap();
+        let (read, write) = stream.split();
         let (response_tx, responses) = mpsc::unbounded_channel();
         let (note_tx, notes) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -229,7 +229,7 @@ async fn start(home: &Path) -> (Daemon, Client) {
         ..DaemonConfig::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
-    let client = Client::connect(&daemon.paths.socket()).await;
+    let client = Client::connect(&daemon.paths.endpoint()).await;
     (daemon, client)
 }
 

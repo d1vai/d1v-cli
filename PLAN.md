@@ -1,3 +1,74 @@
+# Goal: Local daemon (`d1vd`) on Windows
+
+## Current Execution
+
+- Goal: build and run `d1vd`, the `d1v daemon` client commands and the Chrome
+  bridge on Windows 10/11 (ARM64 and x64) for a native Windows app, without
+  changing how the daemon behaves or builds on macOS.
+- Background: contract in `docs/local-daemon/ARCHITECTURE.md` ("Windows").
+  Platform code sits behind `d1v_core::ipc`, `d1v_core::secure`,
+  `d1v_core::shell`, `d1v-daemon/src/sys.rs` and `d1v-tasks/src/sys/`.
+- Selected validators: `@session-runtime-qa`, `@cli-ux-qa`.
+- Todo:
+  - [x] Transport: per-user named pipe `\\.\pipe\d1vd-<sha256(root)[..32]>`,
+    owner-only DACL, first-instance flag, remote clients refused, server and
+    client check each other's user SID; `d1vd --print-endpoint`.
+    - Evidence: `ipc::tests` (3 clients x 20 lines concurrently, nothing
+      listening, a second listener on the same pipe fails with AddrInUse),
+      `paths::tests::windows_key_text_follows_the_documented_rule` (fixed
+      test vector), `bridge_e2e` and every daemon e2e test over the pipe.
+  - [x] Stop without signals: Ctrl+C/Break/Close/Logoff/Shutdown and the stop
+    event `Local\d1vd-stop-<key>`; `d1vd --stop`.
+    - Evidence: `signals::d1vd_stops_when_asked_while_running_without_a_console`
+      (detached, no console; a second daemon fails with "already running";
+      `--stop` ends it with exit 0 and removes the pipe).
+  - [x] Tasks in kill-on-close Job Objects, Ctrl+Break then TerminateJobObject,
+    sampling from job accounting, working set and the TCP table.
+    - Evidence: `cargo test -p d1v-tasks` on Windows (34 passed), including
+      `stop_kills_the_whole_process_group`, `stop_escalates_to_sigkill`,
+      `sampler_reports_memory`, `sampler_reports_listening_ports` and
+      `windows_tasks_die_with_their_job`.
+  - [x] Shell: Git Bash, then pwsh, Windows PowerShell, cmd; named to the model
+    on Windows only; PowerShell/cmd commands always count as unchecked.
+    - Evidence: `shell::tests` detection order (never the WSL launcher).
+  - [x] Files: owner-only DACL for secrets, `ReplaceFileW` keeps the ACL,
+    `\\?\` dropped after canonicalize, reserved names refused, drive roots,
+    system folders and AppData protected, Git Bash paths understood.
+    - Evidence: `fsx::tests::atomic_write_keeps_the_acl_on_windows`,
+      `permissions::windows_tests` (6), `ipc::windows::tests::a_private_file_is_recognised_and_a_plain_one_is_not`.
+  - [x] Chrome bridge: HKCU NativeMessagingHosts keys (Chrome, Chromium, Edge,
+    Brave), `chrome-bridge.cmd` launcher, bridge over the pipe.
+    - Evidence: `manifest::tests` on Windows (tests register under
+      `HKCU\Software\ai.d1v\test-hosts`, never a browser's key), `bridge_e2e` (7).
+  - [x] CI: a `windows-latest` job next to the Linux one.
+  - [x] macOS unchanged.
+    - Evidence: `cargo test --workspace` 842 passed, 0 failed, 1 ignored: the
+      HEAD baseline (835 + 1 ignored) plus 7 new cross-platform tests, names
+      diffed with `-- --list`; `cargo tree --target aarch64-apple-darwin` equal
+      to HEAD; Cargo.lock only gains edges to crates already locked; the app's
+      `LocalDaemonIntegrationTests` passed (6) against this `d1vd`.
+
+### Validator Handoff
+
+- Result: passed on Windows 11 ARM64 (VM) and macOS.
+- Checked: `cargo test --workspace` on Windows 11 ARM64 as the signed-in user
+  with Git Bash installed: 828 passed, 0 failed, 1 ignored (the same ignored
+  test as on macOS). Gated on Windows: the reclaim-after-restart tests and
+  the legacy `ps` token test (tasks cannot outlive the daemon there), the
+  `/proc` and `ps` sampler tests, the Unix-path permission rules
+  (`permissions/tests.rs`; Windows rules in `permissions/windows_tests.rs`),
+  the Seatbelt profile test and the sampler bench.
+- Failed: none.
+- Not checked: Windows x64 tests (CI job added, not run here), a real Chrome
+  install talking to the bridge, logoff/shutdown events (handled, not
+  exercised).
+- Risk: tasks never survive the daemon on Windows (no reclaim after restart);
+  the permission engine reads `/c/...` Git Bash paths but not MSYS mounts such
+  as `/tmp`; there is no command sandbox on Windows.
+- Plan update: complete.
+
+---
+
 # Goal: `d1v cron check` and id-or-name cron addressing (v0.1.55)
 
 ## Current Execution

@@ -6,10 +6,7 @@ use clap::Subcommand;
 use d1v_chrome::manifest::{self, BrowserStatus, InstallOptions};
 use d1v_daemon::DaemonConfig;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::UnixStream,
-};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     Context,
@@ -84,11 +81,20 @@ pub async fn run(ctx: &Context, command: DaemonCommand) -> Result {
     }
 }
 
+#[cfg(not(windows))]
 fn home_dir() -> anyhow::Result<PathBuf> {
     std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| anyhow::anyhow!("HOME is not set"))
+}
+
+#[cfg(windows)]
+fn home_dir() -> anyhow::Result<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("USERPROFILE is not set"))
 }
 
 fn chrome_launcher_dir() -> PathBuf {
@@ -207,7 +213,7 @@ async fn chrome_bridge(origin: Option<String>) -> Result {
             return 2;
         }
         tracing::info!(%origin, version = env!("CARGO_PKG_VERSION"), "chrome bridge starting");
-        let mut config = d1v_chrome::BridgeConfig::new(paths.socket());
+        let mut config = d1v_chrome::BridgeConfig::new(paths.endpoint());
         if let Ok(home) = home_dir() {
             config.browsers = manifest::browser_states(&home);
         }
@@ -254,11 +260,11 @@ fn bridge_log(dir: &std::path::Path) -> tracing::Dispatch {
 
 /// One request over a fresh connection, after the `hello` exchange.
 async fn call(method: &str, params: Value) -> anyhow::Result<Option<(Value, Value)>> {
-    let socket = DaemonConfig::default().paths.socket();
-    let Ok(stream) = UnixStream::connect(&socket).await else {
+    let socket = DaemonConfig::default().paths.endpoint();
+    let Ok(stream) = d1v_daemon::ipc::connect(&socket).await else {
         return Ok(None);
     };
-    let (read, mut write) = stream.into_split();
+    let (read, mut write) = stream.split();
     let mut lines = BufReader::new(read).lines();
     let mut results = Vec::new();
     let requests = [
@@ -284,7 +290,8 @@ async fn call(method: &str, params: Value) -> anyhow::Result<Option<(Value, Valu
 }
 
 async fn status(ctx: &Context) -> Result {
-    let socket = DaemonConfig::default().paths.socket();
+    // The Unix socket, or the named pipe on Windows (the JSON key stays `socket`).
+    let socket = DaemonConfig::default().paths.endpoint();
     let Some((hello, sessions)) = call("sessions.list", json!({})).await? else {
         return ctx.present(
             lines(&format!("d1v daemon is not running ({})", socket.display())),

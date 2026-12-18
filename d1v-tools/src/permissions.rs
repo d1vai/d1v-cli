@@ -100,6 +100,57 @@ pub fn category(tool: &str) -> &str {
     }
 }
 
+/// Windows additions to the protected locations: the roots of the drives the home
+/// folder and the working directory are on, the system folders, and the daemon's and
+/// the credential stores' folders under `AppData`.
+#[cfg(windows)]
+fn windows_locations(
+    home: &Path,
+    cwd: &Path,
+    mut protected: Vec<PathBuf>,
+    mut write_protected: Vec<PathBuf>,
+    mut secret_dirs: Vec<PathBuf>,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    use std::path::Component;
+    for path in [home, cwd] {
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            let mut root = PathBuf::from(prefix.as_os_str());
+            root.push(std::path::MAIN_SEPARATOR_STR);
+            if !protected.contains(&root) {
+                protected.push(root);
+            }
+        }
+    }
+    let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    let windir = var("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    protected.push(windir.clone());
+    write_protected.push(windir);
+    for name in ["ProgramFiles", "ProgramFiles(x86)", "ProgramData"] {
+        if let Some(dir) = var(name) {
+            protected.push(PathBuf::from(&dir));
+            write_protected.push(PathBuf::from(dir));
+        }
+    }
+    let local = home.join(r"AppData\Local");
+    let roaming = home.join(r"AppData\Roaming");
+    protected.extend([home.join("AppData"), local.clone(), roaming.clone()]);
+    write_protected.extend([
+        local.join("ai.d1v"),
+        local.join(r"Microsoft\Credentials"),
+        roaming.join(r"Microsoft\Credentials"),
+        roaming.join(r"Microsoft\Protect"),
+    ]);
+    secret_dirs.extend([
+        local.join(r"Microsoft\Credentials"),
+        roaming.join(r"Microsoft\Credentials"),
+        roaming.join(r"Microsoft\Protect"),
+        roaming.join("gh"),
+        local.join(r"Google\Chrome\User Data"),
+        local.join(r"Microsoft\Edge\User Data"),
+    ]);
+    (protected, write_protected, secret_dirs)
+}
+
 /// The grants that apply to `session_id` working in `cwd`.
 pub fn relevant_grants(all: Vec<Grant>, session_id: &str, cwd: &Path) -> Vec<Grant> {
     let resolved = fsx::resolve(cwd, Path::new("/"));
@@ -181,6 +232,9 @@ impl Env {
             under("Library/Keychains"),
             PathBuf::from("/Library/Keychains"),
         ];
+        #[cfg(windows)]
+        let (protected, write_protected, secret_dirs) =
+            windows_locations(&home, &cwd, protected, write_protected, secret_dirs);
         Self {
             home_text: fsx::display(&home),
             cwd,
@@ -255,8 +309,8 @@ impl Env {
     }
 }
 
-/// `path` is `root` or below it. Case-insensitive on macOS, whose file systems
-/// usually are.
+/// `path` is `root` or below it. Case-insensitive on macOS and Windows, whose file
+/// systems usually are.
 pub fn within(path: &Path, root: &Path) -> bool {
     let mut path_components = path.components();
     for root_component in root.components() {
@@ -269,7 +323,7 @@ pub fn within(path: &Path, root: &Path) -> bool {
 }
 
 fn same_name(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || cfg!(windows) {
         left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
     } else {
         left == right
@@ -365,6 +419,17 @@ fn read_verdict(request: &Request<'_>, env: &Env, path: &Path) -> Verdict {
 fn write_verdict(request: &Request<'_>, env: &Env, path: &Path, delete: bool) -> Verdict {
     let path = env.resolve(path, &env.cwd);
     let text = fsx::display(&path);
+    // Windows maps these names to devices in every folder: writing `con.txt` would
+    // print to a console, `nul` would swallow the content.
+    #[cfg(windows)]
+    if path
+        .file_name()
+        .is_some_and(|name| fsx::windows::is_reserved_name(&name.to_string_lossy()))
+    {
+        return Verdict::Deny {
+            reason: format!("{text} is a reserved device name on Windows"),
+        };
+    }
     if delete && env.is_protected_root(&path) {
         return Verdict::Deny {
             reason: format!("{text} is a protected location and is never deleted"),
@@ -412,7 +477,18 @@ fn write_verdict(request: &Request<'_>, env: &Env, path: &Path, delete: bool) ->
 
 fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path) -> Verdict {
     let workdir = env.resolve(workdir, &env.cwd);
-    let analysis = analyze_shell(command, &workdir, env);
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut analysis = analyze_shell(command, &workdir, env);
+    // Windows without Git Bash: the command is PowerShell or cmd, which the POSIX
+    // analysis cannot read, so it never counts as checked.
+    #[cfg(windows)]
+    if d1v_core::Shell::system().kind != d1v_core::ShellKind::Posix {
+        analysis.simple = false;
+        analysis.uncertain.push(format!(
+            "{} commands cannot be checked",
+            d1v_core::Shell::system().label
+        ));
+    }
     if let Some(reason) = analysis.deny.first() {
         return Verdict::Deny {
             reason: reason.clone(),
@@ -1223,6 +1299,12 @@ impl Analyzer<'_> {
         if value.is_empty() {
             return Err("its target is an empty string".into());
         }
+        // Git Bash spells `C:\dir` as `/c/dir`.
+        #[cfg(windows)]
+        let translated = fsx::windows::from_shell_path(value);
+        #[cfg(windows)]
+        let path = translated.as_path();
+        #[cfg(not(windows))]
         let path = Path::new(value);
         match cwd {
             Some(base) => Ok(self.env.resolve(path, base)),
@@ -1389,5 +1471,9 @@ impl Analyzer<'_> {
     }
 }
 
-#[cfg(test)]
+// The rules for Unix paths (`/`, `~/Library`, `/dev`); Windows has its own below.
+#[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, windows))]
+mod windows_tests;

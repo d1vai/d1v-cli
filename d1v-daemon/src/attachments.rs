@@ -205,6 +205,9 @@ pub fn resolve_mentions(
                 } else {
                     cwd.join(given)
                 };
+                // Windows: `src/x.rs` joined onto `C:\proj` reads `C:\proj\src/x.rs`.
+                #[cfg(windows)]
+                let absolute = PathBuf::from(absolute.to_string_lossy().replace('/', "\\"));
                 Mention::File {
                     path: path.clone(),
                     exists: Some(absolute.exists()),
@@ -266,7 +269,7 @@ mod tests {
         )
         .unwrap();
         let dir = home.path().join("attachments/ses_1");
-        assert!(prepared[0].path.starts_with(&*dir.to_string_lossy()));
+        assert!(Path::new(&prepared[0].path).starts_with(&dir));
         assert!(prepared[0].path.ends_with(".png"));
         assert_eq!(prepared[0].name, "shot.png");
         assert_eq!(prepared[0].mime.as_deref(), Some("image/png"));

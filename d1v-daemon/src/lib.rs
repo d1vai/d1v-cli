@@ -11,8 +11,12 @@ pub mod models;
 pub mod rpc;
 pub mod runner;
 pub mod server;
+mod sys;
 pub mod titles;
 pub mod worktree;
+
+/// The transport clients use to reach the daemon (`connect`, the endpoint halves).
+pub use d1v_core::ipc;
 
 use std::{
     sync::{Arc, OnceLock, Weak},
@@ -47,6 +51,7 @@ pub struct DaemonConfig {
     /// How long an approval waits for an answer before it counts as refused.
     pub approval_timeout: Duration,
     /// Run shell commands inside the macOS sandbox unless the preset is full access.
+    /// No effect elsewhere: there is no sandbox on Linux or Windows yet.
     pub sandbox: bool,
     /// The user's home folder, for `~/.d1v/commands` and `~/.claude/commands`. `None`
     /// offers project commands only.
@@ -61,7 +66,10 @@ impl Default for DaemonConfig {
             max_steps: 200,
             approval_timeout: Duration::from_secs(30 * 60),
             sandbox: true,
+            #[cfg(not(windows))]
             user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
+            #[cfg(windows)]
+            user_home: d1v_core::home_dir(),
         }
     }
 }
@@ -121,7 +129,7 @@ impl Daemon {
     /// Opens the store, repairs what a previous run left behind, and starts serving.
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         let paths = config.paths.clone();
-        std::fs::create_dir_all(paths.socket().parent().expect("socket has a parent"))?;
+        std::fs::create_dir_all(paths.run_dir())?;
         let lock = single_instance(&paths)?;
 
         let sqlite = Arc::new(SqliteStore::open(&paths)?);
@@ -202,10 +210,10 @@ impl Daemon {
             files: files::FileIndex::new(),
             user_home: config.user_home.clone(),
         });
-        let listener = server::bind(&paths.socket())?;
+        let listener = server::bind(&paths.endpoint())?;
         let stop = CancellationToken::new();
         let server = tokio::spawn(server::serve(listener, hub, rpc, stop.clone()));
-        tracing::info!(socket = %paths.socket().display(), "d1vd is listening");
+        tracing::info!(endpoint = %paths.endpoint().display(), "d1vd is listening");
         Ok(Self {
             paths,
             stop,
@@ -216,61 +224,56 @@ impl Daemon {
         })
     }
 
-    /// Stops turns and the socket. Background tasks keep running and are picked up
-    /// again by the next daemon, unless `stop_tasks` is set.
+    /// Stops turns and the endpoint. Background tasks keep running and are picked up
+    /// again by the next daemon, unless `stop_tasks` is set. On Windows tasks live in
+    /// job objects that close with the daemon, so they are always stopped here, gently
+    /// first, rather than killed at exit.
     pub async fn shutdown(self, stop_tasks: bool) {
+        let stop_tasks = stop_tasks || !d1v_tasks::TASKS_OUTLIVE_DAEMON;
         self.runner.interrupt_all();
         self.stop.cancel();
         let _ = self.server.await;
         self.supervisor.shutdown(stop_tasks).await;
-        let _ = std::fs::remove_file(self.paths.socket());
-    }
-}
-
-/// A process keeps the signal mask of the thread that started it. The macOS app starts the
-/// daemon from a GCD thread, which blocks most signals, so SIGTERM and SIGINT would stay
-/// pending forever and nothing could stop the daemon short of SIGKILL. `run` executes on the
-/// main thread; unblocking them there is enough for the kernel to deliver them.
-fn accept_stop_signals() {
-    // SAFETY: plain libc calls on a local, initialized sigset.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            libc::sigaddset(&mut set, signal);
-        }
-        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        d1v_core::ipc::Listener::cleanup(&self.paths.endpoint());
     }
 }
 
 /// Holds an exclusive lock for the life of the process, so two daemons never share a root.
 fn single_instance(paths: &Paths) -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(paths.lock_file())?;
-    // SAFETY: `file` is an open descriptor owned by this function for the whole call.
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    if !locked {
-        anyhow::bail!(
+    match sys::lock_exclusive(&paths.lock_file())? {
+        Some(file) => Ok(file),
+        None => anyhow::bail!(
             "another d1vd is already running on {}",
             paths.root.display()
-        );
+        ),
     }
-    Ok(file)
 }
 
-/// Runs until SIGINT or SIGTERM.
-pub async fn run(config: DaemonConfig) -> anyhow::Result<()> {
-    accept_stop_signals();
-    let daemon = Daemon::start(config).await?;
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = terminate.recv() => {}
+/// Asks the daemon on `paths` to stop, for a client that cannot signal it (Windows, a
+/// daemon started without a console). `Ok(false)` when none is running there. On Unix
+/// send SIGTERM to the pid `hello` reports instead.
+pub fn request_stop(paths: &Paths) -> anyhow::Result<bool> {
+    #[cfg(windows)]
+    return Ok(d1v_core::ipc::request_stop(&paths.stop_event())?);
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        anyhow::bail!("on this system, stop d1vd with SIGTERM")
     }
+}
+
+/// Runs until SIGINT or SIGTERM; on Windows until Ctrl+C, Ctrl+Break, the console
+/// closes, the user logs off, the system shuts down, or [`request_stop`].
+pub async fn run(config: DaemonConfig) -> anyhow::Result<()> {
+    sys::prepare_process();
+    // Windows: the stop event exists before the pipe, so a stop request sent as soon
+    // as the pipe appears is not lost. Unix: handlers as before, after the start.
+    #[cfg(windows)]
+    let mut stop = sys::StopRequests::new(&config.paths)?;
+    let daemon = Daemon::start(config).await?;
+    #[cfg(not(windows))]
+    let mut stop = sys::StopRequests::new(&daemon.paths)?;
+    stop.wait().await;
     daemon.shutdown(false).await;
     Ok(())
 }

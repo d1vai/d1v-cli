@@ -1,9 +1,10 @@
 //! The native messaging host manifest that tells Chrome (and other Chromium browsers)
 //! how to start the bridge, and the origin check the bridge runs when started.
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -79,7 +80,33 @@ const BROWSERS: &[Browser] = &[
     },
 ];
 
-#[cfg(not(target_os = "macos"))]
+/// Windows: Chrome's channels share one registry key (`Software\Google\Chrome`), as
+/// do Edge's, so there is one entry per key, detected by its stable channel's data.
+#[cfg(windows)]
+const BROWSERS: &[Browser] = &[
+    Browser {
+        id: "chrome",
+        name: "Google Chrome",
+        data_dir: r"AppData\Local\Google\Chrome\User Data",
+    },
+    Browser {
+        id: "chromium",
+        name: "Chromium",
+        data_dir: r"AppData\Local\Chromium\User Data",
+    },
+    Browser {
+        id: "edge",
+        name: "Microsoft Edge",
+        data_dir: r"AppData\Local\Microsoft\Edge\User Data",
+    },
+    Browser {
+        id: "brave",
+        name: "Brave",
+        data_dir: r"AppData\Local\BraveSoftware\Brave-Browser\User Data",
+    },
+];
+
+#[cfg(not(any(target_os = "macos", windows)))]
 const BROWSERS: &[Browser] = &[
     Browser {
         id: "chrome",
@@ -177,15 +204,43 @@ pub struct BrowserStatus {
 }
 
 pub fn launcher_path(launcher_dir: &Path) -> PathBuf {
-    launcher_dir.join("chrome-bridge")
+    if cfg!(windows) {
+        launcher_dir.join("chrome-bridge.cmd")
+    } else {
+        launcher_dir.join("chrome-bridge")
+    }
 }
 
 /// Wraps `s` in single quotes for `sh`.
+#[cfg(not(windows))]
 fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// Windows: a batch file Chrome runs through `cmd.exe`. `%` is doubled so a path
+/// that contains one is not expanded; paths cannot contain `"`.
+#[cfg(windows)]
+pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> String {
+    let escape = |path: &Path| path.to_string_lossy().replace('%', "%%");
+    let mut script = String::from(
+        "@echo off\r\nrem Started by Chrome for the D1V extension. Written by `d1v daemon chrome install`.\r\n",
+    );
+    script.push_str(&format!(
+        "set \"D1V_LOCAL_HOME={}\"\r\n",
+        escape(local_home)
+    ));
+    if !extra_ids.is_empty() {
+        script.push_str(&format!(
+            "set \"{EXTRA_IDS_ENV}={}\"\r\n",
+            extra_ids.join(",")
+        ));
+    }
+    script.push_str(&format!("\"{}\" daemon chrome-bridge %*\r\n", escape(d1v)));
+    script
+}
+
 /// Chrome cannot pass arguments to a host, so the manifest points at this script.
+#[cfg(not(windows))]
 pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> String {
     let mut script = String::from(
         "#!/bin/sh\n# Started by Chrome for the D1V extension. Written by `d1v daemon chrome install`.\n",
@@ -251,7 +306,13 @@ pub fn extra_ids_from_env() -> Vec<String> {
 
 fn check(browser: &Browser, home: &Path) -> BrowserStatus {
     let manifest = browser.manifest_path(home);
-    let installed = manifest.is_file();
+    // Windows: Chrome looks the manifest up in the registry, not in the folder.
+    #[cfg(windows)]
+    let registered = registry::get(&registry::key(browser, home))
+        .is_some_and(|value| PathBuf::from(value) == manifest);
+    #[cfg(not(windows))]
+    let registered = true;
+    let installed = manifest.is_file() && registered;
     let mut problem = None;
     let mut ok = false;
     if installed {
@@ -328,6 +389,7 @@ pub fn install(options: &InstallOptions) -> io::Result<Vec<BrowserStatus>> {
     let launcher = launcher_path(&options.launcher_dir);
     let script = launcher_script(&options.d1v, &options.local_home, &options.extra_ids);
     write_atomic(&launcher, script.as_bytes())?;
+    #[cfg(unix)]
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))?;
 
     let manifest = serde_json::to_vec_pretty(&host_manifest(&launcher, &options.extra_ids))
@@ -339,6 +401,8 @@ pub fn install(options: &InstallOptions) -> io::Result<Vec<BrowserStatus>> {
             let path = browser.manifest_path(&options.home);
             std::fs::create_dir_all(path.parent().expect("manifest has a parent"))?;
             write_atomic(&path, &manifest)?;
+            #[cfg(windows)]
+            registry::set(&registry::key(browser, &options.home), &path)?;
             "installed"
         } else {
             "skipped"
@@ -355,6 +419,8 @@ pub fn uninstall(home: &Path, launcher_dir: &Path) -> io::Result<Vec<BrowserStat
     let mut report = Vec::new();
     for browser in browsers() {
         let path = browser.manifest_path(home);
+        #[cfg(windows)]
+        registry::delete(&registry::key(browser, home))?;
         let action = match std::fs::remove_file(&path) {
             Ok(()) => "removed",
             Err(error) if error.kind() == io::ErrorKind::NotFound => "absent",
@@ -370,6 +436,101 @@ pub fn uninstall(home: &Path, launcher_dir: &Path) -> io::Result<Vec<BrowserStat
         Err(error) => return Err(error),
     }
     Ok(report)
+}
+
+/// `HKCU\<key>` default value = the manifest path, as Chrome and Edge read it on
+/// Windows. A `home` other than the user's profile (a test's) registers under
+/// `HKCU\Software\ai.d1v\test-hosts\<hash>\…` instead, so tests never touch a
+/// browser's keys.
+#[cfg(windows)]
+mod registry {
+    use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path};
+
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
+    };
+
+    use super::{Browser, HOST_NAME};
+
+    fn wide(text: &OsStr) -> Vec<u16> {
+        text.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn key(browser: &Browser, home: &Path) -> String {
+        let vendor = match browser.id {
+            "chromium" => r"Software\Chromium",
+            "edge" => r"Software\Microsoft\Edge",
+            "brave" => r"Software\BraveSoftware\Brave-Browser",
+            _ => r"Software\Google\Chrome",
+        };
+        let real_home = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+        let prefix = if real_home.as_deref() == Some(home) {
+            String::new()
+        } else {
+            let mut hash = 0xcbf29ce484222325u64;
+            for byte in home.to_string_lossy().to_ascii_lowercase().bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+            }
+            format!(r"Software\ai.d1v\test-hosts\{hash:016x}\")
+        };
+        format!(r"{prefix}{vendor}\NativeMessagingHosts\{HOST_NAME}")
+    }
+
+    pub fn set(key: &str, manifest: &Path) -> io::Result<()> {
+        let key = wide(OsStr::new(key));
+        let value = wide(manifest.as_os_str());
+        // SAFETY: NUL-terminated key and value; `cbData` counts the NUL as REG_SZ wants.
+        let rc = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                std::ptr::null(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(rc as i32))
+        }
+    }
+
+    pub fn get(key: &str) -> Option<String> {
+        let key = wide(OsStr::new(key));
+        let mut buf = vec![0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        // SAFETY: `buf` has `bytes` writable bytes; the call NUL-terminates REG_SZ.
+        let rc = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key.as_ptr(),
+                std::ptr::null(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+
+    pub fn delete(key: &str) -> io::Result<()> {
+        let key = wide(OsStr::new(key));
+        // SAFETY: a NUL-terminated key under HKCU.
+        let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, key.as_ptr()) };
+        // ERROR_FILE_NOT_FOUND: nothing was registered.
+        if rc == 0 || rc == 2 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(rc as i32))
+        }
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -424,10 +585,30 @@ mod tests {
         );
         let launcher = PathBuf::from(manifest["path"].as_str().unwrap());
         assert!(launcher.is_absolute());
-        let mode = std::fs::metadata(&launcher).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755);
-        let script = std::fs::read_to_string(&launcher).unwrap();
-        assert!(script.contains(r"exec '/opt/it'\''s d1v/bin/d1v' daemon chrome-bridge"));
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&launcher).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+            let script = std::fs::read_to_string(&launcher).unwrap();
+            assert!(script.contains(r"exec '/opt/it'\''s d1v/bin/d1v' daemon chrome-bridge"));
+        }
+        #[cfg(windows)]
+        {
+            let script = std::fs::read_to_string(&launcher).unwrap();
+            assert!(
+                script.contains("\"/opt/it's d1v/bin/d1v\" daemon chrome-bridge %*\r\n"),
+                "{script}"
+            );
+            assert_eq!(
+                registry::get(&registry::key(chrome, home.path())),
+                Some(
+                    chrome
+                        .manifest_path(home.path())
+                        .to_string_lossy()
+                        .into_owned()
+                )
+            );
+        }
 
         let report = uninstall(home.path(), &home.path().join("local dir/chrome")).unwrap();
         assert_eq!(
@@ -477,7 +658,10 @@ mod tests {
         .unwrap();
         assert_eq!(manifest["allowed_origins"].as_array().unwrap().len(), 2);
         let script = std::fs::read_to_string(launcher_path(&good.launcher_dir)).unwrap();
+        #[cfg(not(windows))]
         assert!(script.contains(&format!("{EXTRA_IDS_ENV}='{extra}'")));
+        #[cfg(windows)]
+        assert!(script.contains(&format!("set \"{EXTRA_IDS_ENV}={extra}\"")));
     }
 
     #[test]

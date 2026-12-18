@@ -116,6 +116,8 @@ pub fn runner_failed(output: &str) -> bool {
 mod tests {
     use super::*;
 
+    // The profile is a macOS Seatbelt profile built from Unix paths.
+    #[cfg(unix)]
     #[test]
     fn profile_shape() {
         let profile = seatbelt_profile(&[PathBuf::from("/nonexistent/a \"b\"")]);

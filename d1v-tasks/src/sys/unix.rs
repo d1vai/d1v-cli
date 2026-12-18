@@ -1,13 +1,23 @@
-//! Thin wrappers over the OS: signals, liveness checks and the process-information
-//! calls the resource sampler uses. Every `unsafe` block of the crate lives here.
+//! Unix: process groups, signals, liveness checks and the process-information calls
+//! the resource sampler uses.
 
-/// Sends `signal` to every process in group `pgid`. Returns false when no such group
-/// exists (or the call failed for another reason).
-pub fn kill_group(pgid: i32, signal: i32) -> bool {
+use super::Signal;
+
+/// Tasks are their own process groups and keep running when the daemon exits; the
+/// next daemon reclaims them.
+pub const TASKS_OUTLIVE_DAEMON: bool = true;
+
+/// Sends `signal` (SIGTERM or SIGKILL) to every process in group `pgid`. Returns false
+/// when no such group exists (or the call failed for another reason).
+pub fn kill_group(pgid: i32, signal: Signal) -> bool {
     if pgid <= 1 {
         // Never signal "every process" (-1) or our own group (0).
         return false;
     }
+    let signal = match signal {
+        Signal::Term => libc::SIGTERM,
+        Signal::Kill => libc::SIGKILL,
+    };
     // SAFETY: kill(2) takes plain integers and has no memory-safety preconditions.
     unsafe { libc::kill(-pgid, signal) == 0 }
 }

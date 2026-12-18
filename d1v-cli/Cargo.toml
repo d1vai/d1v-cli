@@ -66,8 +66,7 @@ url = "2.5"
 base64 = "0.22"
 getrandom = "0.3"
 
-# The local daemon (`d1v daemon`) runs on Unix only.
-[target.'cfg(unix)'.dependencies]
+# The local daemon (`d1v daemon`): a Unix socket, or a named pipe on Windows.
 d1v-daemon.workspace = true
 d1v-proto.workspace = true
 d1v-chrome.workspace = true

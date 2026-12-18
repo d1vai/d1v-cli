@@ -363,8 +363,10 @@ pub fn composer_blocks(attachments: &[Attachment], mentions: &[Mention]) -> Stri
                 AttachmentKind::Pdf => "; attached below as a PDF",
                 AttachmentKind::File => "; read it with your tools if you need it",
             };
+            // Windows paths end in `\<name>`; elsewhere only `/` separates.
             let name = if attachment.name.is_empty()
                 || attachment.path.ends_with(&format!("/{}", attachment.name))
+                || (cfg!(windows) && attachment.path.ends_with(&format!("\\{}", attachment.name)))
             {
                 String::new()
             } else {

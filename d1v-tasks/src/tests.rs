@@ -174,6 +174,7 @@ struct Harness {
 const SESSION: &str = "ses_test";
 const LONG: Duration = Duration::from_secs(8);
 
+#[cfg(not(windows))]
 fn test_config() -> SupervisorConfig {
     SupervisorConfig {
         stop_grace: Duration::from_secs(1),
@@ -181,6 +182,25 @@ fn test_config() -> SupervisorConfig {
         reclaim_poll: Duration::from_millis(50),
         shell: "/bin/sh".into(),
         shell_args: vec!["-c".into()],
+    }
+}
+
+/// Windows: the commands below are POSIX shell, so the tests need Git Bash (CI images
+/// and the test VM have it).
+#[cfg(windows)]
+fn test_config() -> SupervisorConfig {
+    let shell = d1v_core::Shell::system();
+    assert_eq!(
+        shell.kind,
+        d1v_core::ShellKind::Posix,
+        "the d1v-tasks tests need Git Bash on Windows"
+    );
+    SupervisorConfig {
+        stop_grace: Duration::from_secs(1),
+        sample_interval: None,
+        reclaim_poll: Duration::from_millis(50),
+        shell: shell.program.clone(),
+        shell_args: shell.args.clone(),
     }
 }
 
@@ -655,6 +675,9 @@ async fn list_filters_through_the_store() {
     sup.shutdown(true).await;
 }
 
+// Unix only: on Windows tasks never outlive the daemon (kill-on-close jobs), so
+// there is nothing to reclaim; `windows_tasks_die_with_their_job` covers that.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reclaims_running_task_after_restart() {
     let h = Harness::new();
@@ -683,6 +706,9 @@ async fn reclaims_running_task_after_restart() {
     second.shutdown(true).await;
 }
 
+// Unix only: on Windows tasks never outlive the daemon (kill-on-close jobs), so
+// there is nothing to reclaim; `windows_tasks_die_with_their_job` covers that.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reclaimed_task_can_be_stopped() {
     let h = Harness::new();
@@ -703,7 +729,13 @@ async fn reclaimed_task_can_be_stopped() {
 
 /// A dead pid: run a process to completion and take its id.
 fn dead_pid() -> i32 {
+    #[cfg(unix)]
     let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "exit"])
+        .spawn()
+        .unwrap();
     let pid = child.id() as i32;
     child.wait().unwrap();
     pid
@@ -903,6 +935,9 @@ async fn foreground_commands_finish_at_once() {
     sup.shutdown(true).await;
 }
 
+// Unix only: on Windows tasks never outlive the daemon (kill-on-close jobs), so
+// there is nothing to reclaim; `windows_tasks_die_with_their_job` covers that.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reclaims_a_group_whose_leader_already_exited() {
     let h = Harness::new();
@@ -925,6 +960,9 @@ async fn reclaims_a_group_whose_leader_already_exited() {
     eventually("group gone", || !sys::group_alive(pgid)).await;
 }
 
+// Unix only: on Windows tasks never outlive the daemon (kill-on-close jobs), so
+// there is nothing to reclaim; `windows_tasks_die_with_their_job` covers that.
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reclaim_accepts_tokens_in_the_old_format() {
     let h = Harness::new();
@@ -963,12 +1001,15 @@ async fn sampler_reports_listening_ports() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.local_addr().unwrap().port()
     };
+    #[cfg(unix)]
+    let command = format!("/usr/bin/nc -l 127.0.0.1 {port}");
+    // Windows has no nc: a PowerShell listener, started from the Git Bash task.
+    #[cfg(windows)]
+    let command = format!(
+        "powershell.exe -NoProfile -Command '$l = [System.Net.Sockets.TcpListener]::new([ipaddress]\"127.0.0.1\", {port}); $l.Start(); Start-Sleep 300'"
+    );
     let task = sup
-        .spawn(h.spec(
-            &format!("/usr/bin/nc -l 127.0.0.1 {port}"),
-            Lifetime::Session,
-            None,
-        ))
+        .spawn(h.spec(&command, Lifetime::Session, None))
         .await
         .unwrap();
     eventually("port sampled", || {
@@ -1063,4 +1104,35 @@ async fn a_background_result_envelope_is_delivered_verbatim() {
     assert_eq!(h.inbox()[0].text, envelope);
     assert_eq!(h.notes(&task.id), [envelope.to_string()]);
     sup.shutdown(true).await;
+}
+
+/// The Windows counterpart of reclaiming: a task's processes live in a kill-on-close
+/// job, so when the daemon's handle to the job closes (the daemon exits, or the task
+/// is forgotten) every process in the tree ends, background children included.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_tasks_die_with_their_job() {
+    let h = Harness::new();
+    let sup = h.started().await;
+    let task = sup
+        .spawn(h.spec("sleep 300 & sleep 300", Lifetime::Session, None))
+        .await
+        .unwrap();
+    let pgid = task.pid.unwrap();
+    eventually("both sleeps started", || sys::group_pids(pgid).len() >= 3).await;
+    let pids = sys::group_pids(pgid);
+    assert!(pids.iter().all(|pid| sys::pid_alive(*pid)));
+    // What the daemon's exit does to every job handle it holds.
+    sys::forget_group(pgid);
+    eventually("every process in the tree gone", || {
+        pids.iter().all(|pid| !sys::pid_alive(*pid))
+    })
+    .await;
+    assert!(!d1v_tasks_outlive_daemon());
+    sup.shutdown(true).await;
+}
+
+#[cfg(windows)]
+fn d1v_tasks_outlive_daemon() -> bool {
+    crate::TASKS_OUTLIVE_DAEMON
 }

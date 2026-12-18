@@ -16,6 +16,9 @@ serde_json = "1.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
 tracing = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
+
 [dev-dependencies]
 d1v-daemon.workspace = true
 base64 = "0.22"

@@ -11,7 +11,7 @@ use d1v_daemon::{Daemon, DaemonConfig};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::{TcpListener, UnixStream, unix::OwnedWriteHalf},
+    net::TcpListener,
     sync::mpsc,
 };
 
@@ -144,7 +144,7 @@ async fn fake_model_with(responder: Responder, titler: TitleReply) -> FakeModel 
 }
 
 struct Client {
-    write: OwnedWriteHalf,
+    write: d1v_daemon::ipc::WriteHalf,
     responses: mpsc::UnboundedReceiver<Value>,
     notes: mpsc::UnboundedReceiver<Value>,
     next_id: u64,
@@ -152,8 +152,8 @@ struct Client {
 
 impl Client {
     async fn connect(socket: &Path) -> Self {
-        let stream = UnixStream::connect(socket).await.unwrap();
-        let (read, write) = stream.into_split();
+        let stream = d1v_daemon::ipc::connect(socket).await.unwrap();
+        let (read, write) = stream.split();
         let (response_tx, responses) = mpsc::unbounded_channel();
         let (note_tx, notes) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -278,8 +278,8 @@ async fn fixture_on(model: FakeModel) -> Fixture {
         ..DaemonConfig::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
-    let client = Client::connect(&daemon.paths.socket()).await;
-    let project_path = project.path().canonicalize().unwrap();
+    let client = Client::connect(&daemon.paths.endpoint()).await;
+    let project_path = d1v_core::paths::simplify_verbatim(project.path().canonicalize().unwrap());
     Fixture {
         daemon,
         client,
@@ -627,8 +627,10 @@ async fn a_subagent_runs_as_a_background_task_and_reports_to_its_parent() {
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_before_hello_are_refused() {
     let fx = fixture(vec![]).await;
-    let stream = UnixStream::connect(fx.daemon.paths.socket()).await.unwrap();
-    let (read, mut write) = stream.into_split();
+    let stream = d1v_daemon::ipc::connect(&fx.daemon.paths.endpoint())
+        .await
+        .unwrap();
+    let (read, mut write) = stream.split();
     write
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"sessions.list\",\"params\":{}}\n")
         .await
@@ -801,7 +803,7 @@ async fn a_registered_titler_is_preferred_and_hidden_from_the_model() {
         Arc::new(|_| title_json("🐛", "From the model")),
     )
     .await;
-    let mut app = Client::connect(&fx.daemon.paths.socket()).await;
+    let mut app = Client::connect(&fx.daemon.paths.endpoint()).await;
     app.call(
         "providers.register",
         json!({"provider": "titler", "tools": [{
@@ -1020,7 +1022,7 @@ async fn the_account_default_project_runs_folders_without_a_key() {
         ..DaemonConfig::default()
     };
     let daemon = Daemon::start(config).await.unwrap();
-    let mut client = Client::connect(&daemon.paths.socket()).await;
+    let mut client = Client::connect(&daemon.paths.endpoint()).await;
 
     assert_eq!(
         client.call("account.status", json!({})).await.unwrap(),
@@ -1744,7 +1746,7 @@ async fn a_picture_attachment_reaches_the_model_and_the_event() {
     assert_eq!(
         mentions[0],
         json!({"kind": "file", "path": "src/parser.rs",
-               "resolved_path": fx.project.join("src/parser.rs"), "exists": true})
+               "resolved_path": fx.project.join("src").join("parser.rs"), "exists": true})
     );
     assert_eq!(mentions[1]["exists"], false);
 
@@ -1766,9 +1768,15 @@ async fn a_picture_attachment_reaches_the_model_and_the_event() {
     assert!(text.contains("data.csv (4 bytes; read it with your tools"));
     assert!(text.contains(&format!(
         "- file {} (exists)",
-        fx.project.join("src/parser.rs").display()
+        fx.project.join("src").join("parser.rs").display()
     )));
-    assert!(text.contains("src/missing.rs (does not exist)"));
+    assert!(
+        text.contains(&format!(
+            "src{}missing.rs (does not exist)",
+            std::path::MAIN_SEPARATOR
+        )),
+        "{text}"
+    );
     assert_eq!(parts[1]["type"], "image_url");
     let url = parts[1]["image_url"]["url"].as_str().unwrap();
     assert_eq!(
@@ -2160,7 +2168,7 @@ async fn files_search_commands_and_compact_round_trip() {
     assert_eq!(
         listed["commands"][1],
         json!({"name": "review", "description": "Review the diff", "argument_hint": "[path]",
-               "source": "project", "path": root.join(".claude/commands/review.md")})
+               "source": "project", "path": root.join(".claude").join("commands").join("review.md")})
     );
     assert_eq!(listed["commands"][0]["name"], "git:sync");
     let expanded = fx

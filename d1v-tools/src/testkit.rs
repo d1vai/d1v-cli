@@ -320,6 +320,18 @@ impl TaskSupervisor for FakeSupervisor {
         } else {
             file.try_clone()?
         };
+        // Windows: the daemon's POSIX shell there, Git Bash (the tests need it).
+        #[cfg(windows)]
+        let child = Command::new(&d1v_core::Shell::system().program)
+            .arg("-c")
+            .arg(&spec.command)
+            .current_dir(&spec.cwd)
+            .envs(spec.env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(file))
+            .stderr(Stdio::from(stderr))
+            .spawn()?;
+        #[cfg(not(windows))]
         let child = Command::new("/bin/sh")
             .arg("-c")
             .arg(&spec.command)
@@ -520,7 +532,7 @@ impl Harness {
 
     pub fn with_config(preset: PermissionPreset, adjust: impl FnOnce(&mut ToolsConfig)) -> Self {
         let root = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(root.path()).unwrap();
+        let base = d1v_core::paths::simplify_verbatim(std::fs::canonicalize(root.path()).unwrap());
         let home = base.join("home");
         let cwd = home.join("project");
         let trash = base.join("trash");
@@ -594,6 +606,9 @@ impl Harness {
     }
 
     pub fn path(&self, relative: &str) -> PathBuf {
+        // Windows: the tools report `\`-separated paths.
+        #[cfg(windows)]
+        let relative = relative.replace('/', "\\");
         self.cwd.join(relative)
     }
 

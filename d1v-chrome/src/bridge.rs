@@ -1,5 +1,5 @@
 //! The bridge loop: native messaging with the extension on one side, a JSON-RPC
-//! client of the daemon's Unix socket on the other.
+//! client of the daemon's endpoint (Unix socket or Windows named pipe) on the other.
 //!
 //! The bridge registers the `chrome` capability provider, forwards each
 //! `provider.call` to the extension and returns its answer. Chrome starts the bridge
@@ -16,7 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use d1v_core::CancellationToken;
+use d1v_core::{
+    CancellationToken,
+    ipc::{self, WriteHalf as OwnedWriteHalf},
+};
 use d1v_proto::{
     ErrorCode, Frame, HelloParams, JsonRpc, PROTOCOL_VERSION, ProviderCall, ProviderResult,
     ProvidersRegisterParams, Request, Response, RpcError, methods, notifications, provider,
@@ -24,7 +27,6 @@ use d1v_proto::{
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
-    net::{UnixStream, unix::OwnedWriteHalf},
     sync::{Notify, mpsc, oneshot},
     task::JoinSet,
 };
@@ -38,7 +40,7 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
-    /// The daemon's socket.
+    /// The daemon's endpoint (`Paths::endpoint`).
     pub socket: PathBuf,
     pub client_version: String,
     /// Longest wait for the extension to answer one call. Below the daemon's own
@@ -246,7 +248,7 @@ async fn daemon_loop(shared: &Arc<Shared>) {
     shared.set_state(DaemonState::Connecting, None);
     loop {
         let connected = tokio::select! {
-            connected = UnixStream::connect(&config.socket) => connected,
+            connected = ipc::connect(&config.socket) => connected,
             _ = shared.shutdown.cancelled() => return,
         };
         match connected {
@@ -394,8 +396,8 @@ async fn register(conn: &DaemonConn, shared: &Shared) -> Result<(), String> {
 
 /// Serves one daemon connection until it drops or Chrome goes away. Returns whether
 /// the provider got registered, and why the connection ended.
-async fn serve_daemon(stream: UnixStream, shared: &Arc<Shared>) -> (bool, String) {
-    let (read, write) = stream.into_split();
+async fn serve_daemon(stream: ipc::Stream, shared: &Arc<Shared>) -> (bool, String) {
+    let (read, write) = stream.split();
     let (tx, rx) = mpsc::channel(shared.config.queue);
     let conn = Arc::new(DaemonConn {
         tx,

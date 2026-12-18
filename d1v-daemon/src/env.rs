@@ -15,7 +15,6 @@
 use std::{
     collections::{BTreeSet, HashMap},
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -231,7 +230,7 @@ pub fn merge(cwd: &str, variables: &[EnvVariable], mode: EnvMergeMode) -> Result
     }
     if existing.is_some() && result.added.is_empty() && result.replaced.is_empty() {
         // Nothing to write; still make sure the file is private and kept out of git.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        let _ = d1v_core::secure::make_private(&path);
         exclude_from_git(&path);
         return Ok(result);
     }
@@ -240,21 +239,29 @@ pub fn merge(cwd: &str, variables: &[EnvVariable], mode: EnvMergeMode) -> Result
     Ok(result)
 }
 
-/// Temp file in the same directory (mode 0600, created exclusively), fsync, rename.
+/// Temp file in the same directory (private, created exclusively), fsync, rename.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let temp = dir.join(format!(".env.d1v.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temp);
     let write = || -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp)?;
+        // Windows: owner-only before any secret is written (drops the folder's
+        // inherited entries); the rename keeps it.
+        #[cfg(windows)]
+        d1v_core::secure::make_private(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         // `mode` is filtered by the umask; set it exactly.
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+        #[cfg(unix)]
+        std::fs::set_permissions(&temp, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        // Windows cannot rename a file that is still open without delete sharing.
+        #[cfg(windows)]
+        drop(file);
         // A symlink planted since the check is replaced, never followed.
         std::fs::rename(&temp, path)
     };
@@ -368,17 +375,21 @@ mod tests {
 
     fn dir() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir
-            .path()
-            .canonicalize()
-            .unwrap()
+        let path = d1v_core::paths::simplify_verbatim(dir.path().canonicalize().unwrap())
             .to_string_lossy()
             .into_owned();
         (dir, path)
     }
 
-    fn mode(path: &Path) -> u32 {
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    /// Mode 0600 on Unix; the owner-only DACL on Windows.
+    fn assert_private(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(d1v_core::secure::is_private(path).unwrap());
     }
 
     #[test]
@@ -409,7 +420,7 @@ mod tests {
             "# local settings\nLOCAL_ONLY=yes\n\nexport D1V_PAI_API_KEY=mine\nEMPTY=filled\n\
              DATABASE_URL=postgres://u:p@h/db\nD1V_PROJECT_ID=prj_1\n"
         );
-        assert_eq!(mode(&file), 0o600);
+        assert_private(&file);
     }
 
     #[test]
@@ -488,13 +499,20 @@ mod tests {
         let (_guard, cwd) = dir();
         let target = Path::new(&cwd).join("elsewhere");
         std::fs::write(&target, "A=1\n").unwrap();
-        std::os::unix::fs::symlink(&target, Path::new(&cwd).join(".env")).unwrap();
-        let error =
-            merge(&cwd, &vars(&[("A", "secret-value")]), EnvMergeMode::Replace).unwrap_err();
-        assert!(matches!(error, CoreError::Denied(_)), "{error}");
-        assert!(!error.to_string().contains("secret-value"));
-        assert!(status(&cwd).is_err());
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), "A=1\n");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, Path::new(&cwd).join(".env")).is_ok();
+        // Windows needs Developer Mode or elevation for a symlink; skip without them.
+        #[cfg(windows)]
+        let linked =
+            std::os::windows::fs::symlink_file(&target, Path::new(&cwd).join(".env")).is_ok();
+        if linked {
+            let error =
+                merge(&cwd, &vars(&[("A", "secret-value")]), EnvMergeMode::Replace).unwrap_err();
+            assert!(matches!(error, CoreError::Denied(_)), "{error}");
+            assert!(!error.to_string().contains("secret-value"));
+            assert!(status(&cwd).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "A=1\n");
+        }
 
         let (_guard2, cwd) = dir();
         let error = merge(&cwd, &vars(&[("A", "x\ny-secret")]), EnvMergeMode::Fill).unwrap_err();

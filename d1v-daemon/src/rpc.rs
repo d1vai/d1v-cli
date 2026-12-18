@@ -94,6 +94,10 @@ impl Rpc {
     /// directories are the paths tools and git report.
     pub fn worktrees_dir(&self) -> std::path::PathBuf {
         let dir = self.paths.root.join("worktrees");
+        // Windows: without the `\\?\` prefix, which git cannot take.
+        #[cfg(windows)]
+        return d1v_core::paths::simplify_verbatim(dir.canonicalize().unwrap_or(dir));
+        #[cfg(not(windows))]
         dir.canonicalize().unwrap_or(dir)
     }
 }

@@ -4,7 +4,6 @@ pub mod auth;
 pub mod banner;
 pub mod base_url;
 pub mod config;
-#[cfg(unix)]
 pub mod daemon;
 pub mod db;
 pub mod debug;

@@ -67,6 +67,9 @@ fn scan(cwd: &Path, home: Option<&Path>) -> Vec<Found> {
                 .find(|(key, _)| key == "argument-hint" || key == "argument_hint")
                 .map(|(_, value)| value.clone())
                 .filter(|value| !value.is_empty());
+            // Windows: one separator style (the roots are joined from `.claude/commands`).
+            #[cfg(windows)]
+            let path = PathBuf::from(path.to_string_lossy().replace('/', "\\"));
             found.push(Found {
                 info: CommandInfo {
                     name,
@@ -278,8 +281,8 @@ mod tests {
         );
         let review = commands.iter().find(|c| c.name == "review").unwrap();
         assert_eq!(review.argument_hint.as_deref(), Some("[path]"));
-        assert!(review.path.ends_with(".claude/commands/review.md"));
-        assert!(commands[0].path.ends_with(".d1v/commands/deploy.md"));
+        assert!(Path::new(&review.path).ends_with(".claude/commands/review.md"));
+        assert!(Path::new(&commands[0].path).ends_with(".d1v/commands/deploy.md"));
 
         assert_eq!(
             expand(cwd, Some(home), "review", "src/").unwrap(),

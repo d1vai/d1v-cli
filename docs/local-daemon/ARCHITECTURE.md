@@ -176,6 +176,115 @@ Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash co
   `visible_on` (one pass, a binary-searched tail cut per rewind). `sessions.rewind`
   holds the runner slot like compaction. Files on disk are not restored.
 
+## Windows
+
+The daemon, the `d1v daemon` client commands and the Chrome bridge build and run on
+Windows 10/11 (x64 and ARM64). The wire protocol is byte-for-byte the same; only the
+transport, process control and a few file rules differ. Platform code lives behind one
+interface per crate: `d1v_core::ipc` (transport), `d1v_core::secure` (owner-only
+files), `d1v_core::shell` (shell choice), `d1v-daemon/src/sys.rs` (single instance,
+stop requests) and `d1v-tasks/src/sys/{unix,windows}.rs` (process groups, sampling).
+
+### Endpoint
+
+The local home (`D1V_LOCAL_HOME`, else `%LOCALAPPDATA%\ai.d1v\local`) picks the
+endpoint, as it picks `<root>/run/d1vd.sock` on Unix:
+
+```
+\\.\pipe\d1vd-<key>
+key = first 32 hex digits (lowercase) of SHA-256 over the UTF-8 key text
+key text = the root made absolute (GetFullPathNameW), "/" replaced by "\",
+           trailing "\" removed unless it is a drive root ("C:\"),
+           ASCII letters lowered (Windows paths compare case-insensitively)
+```
+
+Test vector: `C:\Users\Ada\AppData\Local\ai.d1v\local` gives
+`\\.\pipe\d1vd-ba88e30de3d9a8469d0cd331594e44c3`. A client either computes the same
+(`d1v_core::Paths::endpoint`) or runs `d1vd --print-endpoint` with the same
+`D1V_LOCAL_HOME`; the command prints the socket path on Unix.
+
+- Security: the pipe's DACL is `D:P(A;;FA;;;<user SID>)`, remote clients are rejected,
+  the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so another
+  process cannot squat the name and a second daemon on the same root fails with
+  "already running". The server checks each client's process user SID (another user
+  is refused); the client checks the server's process user SID before it sends
+  anything (`GetNamedPipeServerProcessId`), so a pipe squatted by another account is
+  refused too.
+- Many clients: a fresh pipe instance is created before a connected one is handed out
+  (up to 254 at once).
+- Single instance: `<root>/run/d1vd.lock` opened with no sharing (Unix: `flock`).
+
+### Stopping
+
+There is no SIGTERM. The daemon stops cleanly on Ctrl+C, Ctrl+Break, console close,
+logoff and shutdown, and on its stop event `Local\d1vd-stop-<key>` (same key; owner-only
+DACL). A daemon started detached with no console, as the app starts it, is stopped by
+setting that event: `d1vd --stop` (waits until the pipe is gone, exit 1 if nothing is
+running) or `d1v_daemon::request_stop`.
+
+### Tasks
+
+Each task is created suspended in a new process group, put into its own Job Object
+with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then resumed, so every process it starts is
+in the job from its first instruction.
+
+| | Unix | Windows |
+|---|---|---|
+| Graceful stop | `SIGTERM` to the process group | `CTRL_BREAK_EVENT` to the group (through a briefly attached console when the daemon has none) |
+| Hard stop | `SIGKILL` to the group | `TerminateJobObject` |
+| Daemon exits | Tasks keep running unless `stop_tasks`; the next daemon adopts them | Tasks always stop (the job handle closes with the daemon, kill-on-close); nothing is adopted |
+| Alive | `kill(-pgid, 0)` | the job has active processes |
+| CPU | `/proc` or `ps` per group | job accounting (user + kernel time) |
+| Memory | RSS summed over the group | working set summed over the job's processes |
+| Ports | `/proc/net/tcp` or `lsof` | `GetExtendedTcpTable` listeners owned by the job's processes |
+| Start token | `/proc` start time or `ps lstart` | process creation time |
+
+A process that breaks away from the job (only possible with
+`JOB_OBJECT_LIMIT_BREAKAWAY_OK`, which is not set) or a console program that ignores
+Ctrl+Break still stops at the hard-stop step.
+
+### Shell
+
+Order: Git Bash (`D1V_GIT_BASH`, next to `git.exe` on `PATH`, the usual install
+folders; never the WSL launcher in `System32` or `WindowsApps`), PowerShell 7
+(`pwsh`), Windows PowerShell 5.1, `cmd.exe`. Git Bash comes first because models
+write POSIX shell best and the permission engine parses POSIX shell; PowerShell and
+cmd commands are not parsed, so they always need approval outside full access.
+Windows adds one sentence naming the shell to the shell tool's description and a
+`Shell:` line to the environment block. On macOS and Linux both texts are unchanged.
+
+- Git Bash runs `bash.exe <taskdir>/command.sh` (the same wrapper script as Unix).
+- PowerShell runs `-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass
+  -Command`, ending with an exit rule that maps `$?`/`$LASTEXITCODE` to the exit code.
+- cmd runs `/d /s /c "<command>"`.
+
+### Files
+
+- Owner-only files (`.env` writes, `models.json`, secrets) get a protected DACL that
+  grants only the current user (`D:P(A;;FA;;;<SID>)`); on Unix mode 0600.
+- Atomic replace of an existing file uses `ReplaceFileW`, which keeps its ACL,
+  attributes and streams; a new file is renamed into place. Edits keep CRLF as on
+  every platform (the edit tool matches and writes line endings as found).
+- `canonicalize` results drop the `\\?\` prefix when the short form means the same
+  path; long paths keep it. Paths compare case-insensitively (as on macOS).
+- Paths the daemon builds for the model and the app (mentions, command files) use `\`
+  throughout.
+- Git Bash paths (`/c/dir`) in commands are read as `C:\dir` by the permission engine;
+  other MSYS mounts (`/tmp`, `/usr`) are not translated.
+  Files named `CON`, `NUL`, `COM1`… are refused for writing. Drive roots, `%SystemRoot%`,
+  Program Files, ProgramData and `AppData` are protected like `/` and `~/Library`;
+  the Windows credential folders and browser profiles count as secrets.
+- The Trash is `%USERPROFILE%\.d1v\Trash` (the Recycle Bin has no path to move into).
+- There is no command sandbox on Windows (`available()` is false, as on Linux).
+
+### Chrome bridge
+
+The native-messaging manifest is written to the browser's data folder and registered
+under `HKCU\Software\Google\Chrome\NativeMessagingHosts\ai.d1v.chrome_bridge` (also
+Chromium, Edge and Brave keys), whose default value is the manifest path. The launcher
+is `chrome-bridge.cmd`. The bridge reaches the daemon through `d1v_core::ipc` like
+every client.
+
 ## Conventions
 
 - Rust 1.95, edition 2024, `cargo fmt`, no `unsafe` outside small, commented FFI.

@@ -655,7 +655,7 @@ async fn apply_patch_add_update_delete_move() {
     assert_eq!(deleted.before.as_deref(), Some(&b"old\n"[..]));
     let moved_from = changes
         .iter()
-        .find(|c| c.path.ends_with("src/app.py"))
+        .find(|c| std::path::Path::new(&c.path).ends_with("src/app.py"))
         .unwrap();
     assert_eq!(moved_from.after, None);
     let added = changes
@@ -783,8 +783,9 @@ async fn glob_and_grep_respect_gitignore() {
     let out = h
         .call("glob", json!({"pattern": "**/*.rs", "hidden": true}))
         .await;
-    assert!(out.output.contains(".hidden/h.rs"));
-    assert!(!out.output.contains("ignored/"));
+    let sep = std::path::MAIN_SEPARATOR;
+    assert!(out.output.contains(&format!(".hidden{sep}h.rs")));
+    assert!(!out.output.contains(&format!("ignored{sep}")));
 
     let out = h
         .call("glob", json!({"pattern": "*.nothing", "path": "undefined"}))

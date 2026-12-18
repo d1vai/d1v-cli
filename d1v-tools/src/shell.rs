@@ -75,9 +75,15 @@ pub fn looks_like_dev_server(command: &str) -> bool {
 #[async_trait]
 impl Tool for ShellTool {
     fn descriptor(&self) -> ToolDescriptor {
+        // Windows names its shell (Git Bash, PowerShell or cmd); elsewhere the text is
+        // exactly the one the model has always seen.
+        #[cfg(windows)]
+        let description = format!("{DESCRIPTION} {}", d1v_core::Shell::system().guidance());
+        #[cfg(not(windows))]
+        let description = DESCRIPTION.to_string();
         ToolDescriptor {
             name: "shell".into(),
-            description: DESCRIPTION.into(),
+            description,
             parameters: json!({
                 "type": "object",
                 "properties": {
