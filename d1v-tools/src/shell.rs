@@ -114,6 +114,12 @@ impl Tool for ShellTool {
             Some(dir) => gate::resolve_arg(&self.0, ctx, dir),
             None => cwd.clone(),
         };
+        // Windows: a share is not opened (not even to see that it exists) before the
+        // user agrees, and commands do not start in one.
+        #[cfg(windows)]
+        if let Err(refusal) = gate::refuse_remote(&workdir) {
+            return refusal;
+        }
         if !workdir.is_dir() {
             return ToolOutput::error(format!(
                 "Working directory does not exist: {}",

@@ -225,6 +225,12 @@ impl ApplyPatchTool {
     ) -> Result<&'p mut FileState, String> {
         if !plan.files.contains_key(path) {
             let shown = fsx::display(path);
+            #[cfg(windows)]
+            if !fsx::windows::is_local(path) {
+                return Err(format!(
+                    "{shown} is a network, device or NT path; files there are not changed"
+                ));
+            }
             let original = match fs::metadata(path) {
                 Ok(meta) if meta.is_dir() => {
                     return Err(format!("Path is a directory, not a file: {shown}"));

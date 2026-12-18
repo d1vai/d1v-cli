@@ -91,6 +91,15 @@ fn prepare_one(dir: &Path, attachment: &Attachment) -> Result<Attachment> {
     if !path.is_absolute() {
         return Err(invalid(attachment, "the path must be absolute"));
     }
+    // Windows: opening `\\host\share\x` signs in to `host` with the user's
+    // credentials, so shares and device paths are refused without being opened.
+    #[cfg(windows)]
+    if !d1v_tools::permissions::is_local_path(path) {
+        return Err(invalid(
+            attachment,
+            "it is a network or device path; attach a local copy instead",
+        ));
+    }
     let metadata = std::fs::metadata(path)
         .map_err(|error| invalid(attachment, format_args!("cannot be read: {error}")))?;
     let name = if attachment.name.trim().is_empty() {
@@ -208,6 +217,15 @@ pub fn resolve_mentions(
                 // Windows: `src/x.rs` joined onto `C:\proj` reads `C:\proj\src/x.rs`.
                 #[cfg(windows)]
                 let absolute = PathBuf::from(absolute.to_string_lossy().replace('/', "\\"));
+                // Windows: a share is not opened just to see whether it exists.
+                #[cfg(windows)]
+                if !d1v_tools::permissions::is_local_path(&absolute) {
+                    return Mention::File {
+                        path: path.clone(),
+                        exists: None,
+                        resolved_path: Some(absolute.to_string_lossy().into_owned()),
+                    };
+                }
                 Mention::File {
                     path: path.clone(),
                     exists: Some(absolute.exists()),

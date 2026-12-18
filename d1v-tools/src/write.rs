@@ -60,6 +60,10 @@ impl Tool for WriteTool {
         }
         let path = gate::resolve_arg(&self.0, ctx, &args.path);
         let shown = fsx::display(&path);
+        #[cfg(windows)]
+        if let Err(refusal) = gate::refuse_remote(&path) {
+            return refusal;
+        }
         let before = match fs::metadata(&path) {
             Ok(meta) if meta.is_dir() => {
                 return ToolOutput::error(format!("Path is a directory, not a file: {shown}"));

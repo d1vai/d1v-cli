@@ -69,15 +69,23 @@ fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// The pipe's DACL admits this user alone; the client's process is checked as well.
+/// The pipe's DACL admits this user alone; the client's process is checked as well:
+/// its user, and an integrity level no lower than the daemon's (and never below
+/// medium). A client that cannot be identified is refused too. The only legitimate
+/// one is an elevated client of an unelevated daemon (an administrator terminal),
+/// whose token the daemon may not read; it can run unelevated instead.
 #[cfg(windows)]
 fn admit(stream: &ipc::Stream) -> bool {
     match stream.peer() {
         ipc::Peer::OtherUser(who) => {
-            tracing::warn!(peer = %who, "refused a connection from another user");
+            tracing::warn!(peer = %who, "refused a connection");
             false
         }
-        ipc::Peer::SameUser | ipc::Peer::Unknown => true,
+        ipc::Peer::Unknown => {
+            tracing::warn!("refused a connection from a client that could not be identified");
+            false
+        }
+        ipc::Peer::SameUser => true,
     }
 }
 

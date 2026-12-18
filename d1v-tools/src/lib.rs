@@ -32,6 +32,10 @@ pub mod shell_parse;
 mod task_tools;
 mod todo;
 pub mod versions;
+/// PowerShell and cmd tokenizer for the Windows permission checks (also built for
+/// tests, which run on every platform).
+#[cfg(any(windows, test))]
+mod win_shell;
 mod write;
 
 #[cfg(test)]

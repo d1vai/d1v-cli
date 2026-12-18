@@ -75,6 +75,11 @@ pub fn launch(
     command
         .current_dir(&spec.cwd)
         .envs(spec.env.iter().map(|(key, value)| (key, value)))
+        // cmd (and anything else using `SearchPath`) would otherwise run `git.exe` or
+        // `node.cmd` from the working directory before `PATH`: a file the agent wrote
+        // there would run in place of the real program. Set after the task's own
+        // variables so a command cannot turn it off.
+        .env("NoDefaultCurrentDirectoryInExePath", "1")
         .env("D1V_TASK_ID", id)
         .stdin(Stdio::null())
         .creation_flags(sys::creation_flags())

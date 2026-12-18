@@ -1,3 +1,99 @@
+# Goal: Windows security review fixes for the local daemon
+
+## Current Execution
+
+- Goal: fix the security review findings H1, M4–M8, L1–L4 in the Windows port of
+  `d1vd` without changing macOS or Linux behaviour.
+- Background: contract in `docs/local-daemon/ARCHITECTURE.md` ("Windows", including
+  "Threat notes" and "No sandbox, so no grants"). Every behaviour change is
+  `cfg(windows)`; `PROTOCOL_VERSION` stays 1 and the one wire change
+  (`Approval.unsandboxed`) is additive and sent only when true.
+- Selected validators: `@session-runtime-qa`, `@cli-json-qa`.
+- Todo:
+  - [x] H1 command checker: Windows program spellings (separators, case, `PATHEXT`,
+    trailing dots), nested `cmd /c`, `powershell -Command`, `iex`, `start`, `wsl`,
+    PowerShell/cmd tokenizer (`win_shell.rs`) with delete and write target checks,
+    delete/wipe words and unreadable commands ask under full access, Windows
+    `NO_GRANT`.
+    - Evidence: `permissions::windows_tests::recursive_delete_of_home_is_refused_in_every_spelling_and_preset`
+      (44 spellings x 4 presets, all deny),
+      `powershell_and_cmd_ask_under_full_access_for_deletes_and_unreadable_commands`,
+      `powershell_and_cmd_writes_into_protected_locations_are_refused`,
+      `windows_program_spellings_are_recognised`; `win_shell::tests` (4, run on every
+      platform).
+  - [x] M4 network paths: classified from text before any file access (`fsx::resolve`
+    returns them unopened); reads ask, writes and deletes refused, loopback admin
+    shares and device paths refused; tools refuse before their first access;
+    attachments and mentions too.
+    - Evidence: `network_paths_are_decided_without_touching_them` (a probe in
+      `fsx::resolve` and `read_verdict` records every path opened: none is a share);
+      `fsx::windows::tests` (3, every platform).
+  - [x] M5 Win32 names: non-existing components compared as Win32 creates them;
+    streams refused for writes; 8.3-looking names ask.
+    - Evidence: `trailing_dots_spaces_and_streams_do_not_bypass_protected_folders`.
+  - [x] M6 no sandbox, so no shell grants on Windows (`shell_grants_disabled`), and
+    `Approval.unsandboxed`; `%LOCALAPPDATA%\D1V` and `%LOCALAPPDATA%\ai.d1v`
+    write-protected.
+    - Evidence: `shell_commands_get_no_grants_on_windows`,
+      `event::tests::unsandboxed_is_sent_only_when_true`,
+      `tool_tests::shell_approvals_per_preset` (Windows branch: no pattern,
+      `unsandboxed`; the one existing Windows test changed).
+  - [x] M7 `.git` writes ask under every preset with no grant; the daemon's git runs
+    with `core.fsmonitor=false`, `core.hooksPath=NUL`, `GIT_CONFIG_NOSYSTEM=1`.
+    - Evidence: `git_folder_writes_always_ask`,
+      `worktree::tests::the_repository_cannot_make_the_daemons_git_run_programs`
+      (the hook runs for plain git, not for the daemon's `status` / `worktree add`).
+  - [x] M8 elevation: `d1vd` refuses to run elevated without `--allow-elevated`;
+    elevated objects get `S:(ML;;NWNR;;;HI)`; the server admits clients at its own
+    integrity or above (never below medium); `Peer::Unknown` refused.
+    - Evidence: VM as SYSTEM: `d1vd` exits 2 with the reason, `--allow-elevated`
+      starts and `--stop` stops it; `ipc::windows::tests::a_client_below_the_daemons_integrity_cannot_open_the_pipe`
+      (as SYSTEM a medium-integrity impersonated client is refused, proving the label;
+      as the user a low one is refused), `integrity_rules`.
+  - [x] L1 stop event reused only when this user owns it; ARCHITECTURE corrected
+    (squatting is a denial of service, not prevented).
+    - Evidence: `a_stop_event_owned_by_another_account_is_refused` (runs elevated / as
+      SYSTEM; skipped as an ordinary user).
+  - [x] L2 client refuses endpoints other than `\\.\pipe\…` and servers below
+    medium integrity.
+    - Evidence: `only_local_pipes_are_endpoints`,
+      `a_remote_endpoint_is_refused_without_opening_it`, `integrity_rules`.
+  - [x] L3 Startup folder, PowerShell profiles (also the Documents known folder),
+    Git Bash start-up files and `.gitconfig`, Windows Terminal settings
+    write-protected; PSReadLine history secret.
+    - Evidence: `windows_start_up_and_app_folders_are_protected`.
+  - [x] L4 `NoDefaultCurrentDirectoryInExePath=1` for every task.
+    - Evidence: `tests::windows_cmd_tasks_do_not_run_programs_from_the_working_directory`.
+  - [x] macOS and Linux unchanged.
+    - Evidence: `cargo test --workspace` on macOS 854 passed, 0 failed, 1 ignored
+      (846 + 8 platform-independent tests: `win_shell` 4, `fsx::windows` 3, the
+      `unsandboxed` wire test); `cargo tree --workspace --target aarch64-apple-darwin
+      -e all` identical to HEAD; the app's `LocalDaemonIntegrationTests` passed (6)
+      against this `d1vd`.
+  - [x] Windows suite.
+    - Evidence: VM (Windows 11 ARM64), `cargo test --workspace` as the logged-in user:
+      857 passed, 0 failed, 1 ignored (baseline 833 + 24 new); `cargo fmt --check`
+      clean.
+
+### Validator Handoff
+
+- Result: passed on macOS and on the Windows VM.
+- Checked: every spelling in the review, network-path I/O (probe), Win32 name
+  folding, grants and the approval flag, `.git`, git hardening, elevation refusal and
+  labels as SYSTEM, stop-event ownership, endpoint checks, cmd search path.
+- Failed: none.
+- Not checked: an elevated client of the same user against an unelevated daemon (no
+  elevated same-user session on the VM; by design it is refused as `Peer::Unknown`);
+  the Windows app's handling of `unsandboxed`.
+- Risk: PowerShell and cmd commands with delete words or constructs the tokenizer
+  cannot read now ask under full access, and every shell command on Windows asks
+  outside full access (more prompts). Repository filters during the daemon's
+  `git status` and `git config core.fsmonitor` through the shell remain (ARCHITECTURE
+  "Threat notes").
+- Plan update: complete.
+
+---
+
 # Goal: `hello` lists the daemon's methods
 
 ## Current Execution

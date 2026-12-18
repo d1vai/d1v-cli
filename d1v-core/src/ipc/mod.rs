@@ -21,7 +21,7 @@ mod windows;
 use windows as sys;
 
 #[cfg(windows)]
-pub use windows::{StopSignal, current_user_sid_string, request_stop};
+pub use windows::{StopSignal, current_user_sid_string, is_elevated, request_stop};
 
 /// Owner-only security for files, shared with [`crate::secure`].
 #[cfg(windows)]
@@ -42,8 +42,8 @@ pub enum Peer {
     SameUser,
     /// Someone else, described for the log.
     OtherUser(String),
-    /// Could not be identified (an elevated client, or one already gone). The pipe's
-    /// DACL admits only this user, so it is still this user.
+    /// Could not be identified (an elevated client of an unelevated daemon, or one
+    /// already gone). Refused: what cannot be checked is not admitted.
     Unknown,
 }
 

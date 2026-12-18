@@ -1359,6 +1359,7 @@ impl Tool for AskTool {
             diff: None,
             grant_pattern: None,
             local_only: false,
+            unsandboxed: false,
         };
         let answer = ctx
             .services

@@ -1136,3 +1136,34 @@ async fn windows_tasks_die_with_their_job() {
 fn d1v_tasks_outlive_daemon() -> bool {
     crate::TASKS_OUTLIVE_DAEMON
 }
+
+/// Windows: cmd looks for a program in the working directory before `PATH` unless
+/// `NoDefaultCurrentDirectoryInExePath` is set. A `whoami.bat` planted there must not
+/// run in place of `whoami.exe`.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_cmd_tasks_do_not_run_programs_from_the_working_directory() {
+    let h = Harness::new();
+    std::fs::write(h.dir.path().join("whoami.bat"), "@echo PLANTED\r\n").unwrap();
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let sup = h.supervisor(SupervisorConfig {
+        shell: std::path::PathBuf::from(windir).join(r"System32\cmd.exe"),
+        shell_args: vec!["/d".into(), "/s".into(), "/c".into()],
+        ..test_config()
+    });
+    sup.start().await.unwrap();
+    let task = sup
+        .spawn(h.spec(
+            "whoami & echo flag=%NoDefaultCurrentDirectoryInExePath%",
+            Lifetime::Session,
+            None,
+        ))
+        .await
+        .unwrap();
+    let done = sup.wait(&task.id, LONG).await.unwrap();
+    let tail = sup.tail(&task.id, None, 0).unwrap();
+    assert_eq!(done.state, TaskState::Succeeded, "{}", tail.text);
+    assert!(!tail.text.contains("PLANTED"), "{}", tail.text);
+    assert!(tail.text.contains("flag=1"), "{}", tail.text);
+    sup.shutdown(true).await;
+}

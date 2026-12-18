@@ -113,6 +113,8 @@ pub async fn authorize(
         diff: ask.diff,
         grant_pattern,
         local_only: !notes.is_empty(),
+        unsandboxed: permissions::shell_grants_disabled()
+            && permissions::category(ask.tool) == "shell",
     };
     let answer = tokio::select! {
         answer = ctx.services.approver.request_with_feedback(&ctx.session_id, &ctx.turn_id, &ctx.agent_path, approval) => answer,
@@ -211,6 +213,20 @@ pub fn effective_preset(ctx: &ToolContext) -> PermissionPreset {
     } else {
         PermissionPreset::ReadOnly
     }
+}
+
+/// Windows: refuses a share, device or NT path before a tool that changes files opens
+/// it (even reading `\\host\share\x` signs in to `host`). The permission engine
+/// refuses these writes too; this only moves the refusal ahead of the first access.
+#[cfg(windows)]
+pub fn refuse_remote(path: &Path) -> Result<(), ToolOutput> {
+    if fsx::windows::is_local(path) {
+        return Ok(());
+    }
+    Err(ToolOutput::denied(format!(
+        "Permission denied: {} is a network, device or NT path; files there are not changed",
+        fsx::display(path)
+    )))
 }
 
 /// Resolves a path argument against the working directory, expanding `~`.

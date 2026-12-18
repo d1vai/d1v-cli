@@ -216,13 +216,27 @@ Test vector: `C:\Users\Ada\AppData\Local\ai.d1v\local` gives
 (`d1v_core::Paths::endpoint`) or runs `d1vd --print-endpoint` with the same
 `D1V_LOCAL_HOME`; the command prints the socket path on Unix.
 
-- Security: the pipe's DACL is `D:P(A;;FA;;;<user SID>)`, remote clients are rejected,
-  the first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`, so another
-  process cannot squat the name and a second daemon on the same root fails with
-  "already running". The server checks each client's process user SID (another user
-  is refused); the client checks the server's process user SID before it sends
-  anything (`GetNamedPipeServerProcessId`), so a pipe squatted by another account is
-  refused too.
+- Security: the pipe's DACL is `D:P(A;;FA;;;<user SID>)` with the user as owner, and
+  remote clients are rejected. The first instance is created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, so a second daemon on the same root fails with
+  "already running". This does not stop squatting: the name is predictable, and any
+  process in the session that creates it first keeps the daemon from starting (a
+  denial of service, not prevented). A squatter running as another account, or as this
+  user at a lower integrity level, still cannot talk to a client or the daemon: the
+  server admits a client only when the client's process runs as the same user at an
+  integrity level no lower than the daemon's and never below medium
+  (`admits_client`); a client it cannot identify (`Peer::Unknown`: gone already, or an
+  elevated client whose token an unelevated daemon may not read) is refused. Before
+  sending anything the client checks, through `GetNamedPipeServerProcessId`, that the
+  server runs as the same user at medium integrity or above (or at the client's own
+  level when that is lower; `trusts_server`), and it
+  refuses an endpoint that is not `\\.\pipe\…` (a server name other than `.` would
+  sign in to another computer). The server's image is not checked: tests and
+  embedders serve the pipe from their own process.
+- Elevation: `d1vd` refuses to run elevated (exit 2, with the reason on stderr) unless
+  `--allow-elevated` is given. An elevated daemon labels its pipe and stop event
+  `S:(ML;;NWNR;;;HI)`, so the user's ordinary medium-integrity processes cannot open
+  them, and refuses medium clients as above.
 - Many clients: a fresh pipe instance is created before a connected one is handed out
   (up to 254 at once).
 - Single instance: `<root>/run/d1vd.lock` opened with no sharing (Unix: `flock`).
@@ -231,7 +245,9 @@ Test vector: `C:\Users\Ada\AppData\Local\ai.d1v\local` gives
 
 There is no SIGTERM. The daemon stops cleanly on Ctrl+C, Ctrl+Break, console close,
 logoff and shutdown, and on its stop event `Local\d1vd-stop-<key>` (same key; owner-only
-DACL). A daemon started detached with no console, as the app starts it, is stopped by
+DACL). The name is predictable: when the event already exists the daemon reuses it
+only if its owner is the current user (one left by a daemon still shutting down);
+otherwise it refuses to start rather than wait on an event someone else controls. A daemon started detached with no console, as the app starts it, is stopped by
 setting that event: `d1vd --stop` (waits until the pipe is gone, exit 1 if nothing is
 running) or `d1v_daemon::request_stop`.
 
@@ -256,13 +272,46 @@ A process that breaks away from the job (only possible with
 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`, which is not set) or a console program that ignores
 Ctrl+Break still stops at the hard-stop step.
 
+Every task gets `NoDefaultCurrentDirectoryInExePath=1` (after its own variables), so
+cmd does not run a `git.bat` or `node.cmd` the agent left in the working directory in
+place of the program on `PATH`.
+
 ### Shell
 
 Order: Git Bash (`D1V_GIT_BASH`, next to `git.exe` on `PATH`, the usual install
 folders; never the WSL launcher in `System32` or `WindowsApps`), PowerShell 7
 (`pwsh`), Windows PowerShell 5.1, `cmd.exe`. Git Bash comes first because models
-write POSIX shell best and the permission engine parses POSIX shell; PowerShell and
-cmd commands are not parsed, so they always need approval outside full access.
+write POSIX shell best and the permission engine parses POSIX shell best.
+
+Permission checks for commands on Windows (`d1v-tools/src/permissions.rs`, module
+`windows`, and `d1v-tools/src/win_shell.rs`):
+
+- Program names are read as Windows runs them: both separators, any case, trailing
+  dots and spaces and the `PATHEXT` extension dropped (`C:\Git\usr\bin\RM.exe` is
+  `rm`).
+- `cmd /c …`, `powershell|pwsh -Command …`, `Invoke-Expression '…'` and `start …`
+  inside a command are analysed in their own language; `-EncodedCommand`, `wsl`, and a
+  command that is computed at run time ask under every preset.
+- PowerShell and cmd command lines (the system shell when Git Bash is missing, or
+  nested) are tokenized conservatively. `Remove-Item` and its aliases, `rd`, `rmdir`,
+  `del`, `erase`, redirects and the copy, move and content cmdlets get the same target
+  checks as POSIX `rm` and `>`, with `~`, `$HOME`, `$env:USERPROFILE`,
+  `%USERPROFILE%` and `%HOMEDRIVE%%HOMEPATH%` read as the home folder, so a recursive
+  delete of the home folder is refused in every spelling, as on macOS. Anything the
+  tokenizer cannot read with certainty (script blocks, subexpressions, escapes, cmd
+  parentheses and `^`, unknown variables in a target) and any delete or wipe word (`rm`,
+  `rd`, `del`, `erase`, `Remove-Item`, `ri`, `cipher`, `diskpart`, `format`,
+  `Format-Volume`, `vssadmin` …) asks even under full access, with no grant. Plain
+  PowerShell and cmd commands run under full access and ask under every other preset.
+- A share, device or NT path named anywhere in a command (`\\host\share`,
+  `//host/share`, `\\.\…`) asks under every preset.
+
+No sandbox, so no grants: there is no command sandbox on Windows, so a command the
+user approves runs with all of the user's rights and could rewrite the daemon's own
+state. Until there is one (`permissions::shell_grants_disabled`), shell commands on
+Windows are approved one at a time: no "always allow" is offered, grants stored
+earlier are not honoured, and the approval carries `"unsandboxed": true` (additive,
+sent only when true) so the app can say why. macOS and Linux keep their grants.
 Windows adds one sentence naming the shell to the shell tool's description and a
 `Shell:` line to the environment block. On macOS and Linux both texts are unchanged.
 
@@ -286,9 +335,51 @@ Windows adds one sentence naming the shell to the shell tool's description and a
   other MSYS mounts (`/tmp`, `/usr`) are not translated.
   Files named `CON`, `NUL`, `COM1`… are refused for writing. Drive roots, `%SystemRoot%`,
   Program Files, ProgramData and `AppData` are protected like `/` and `~/Library`;
-  the Windows credential folders and browser profiles count as secrets.
+  the Windows credential folders, browser profiles and PowerShell's PSReadLine
+  history count as secrets.
+- Also write-protected: `%LOCALAPPDATA%\ai.d1v` (the daemon) and `%LOCALAPPDATA%\D1V`
+  (the app's settings), the Startup folder, PowerShell profiles (`Documents\PowerShell`,
+  `Documents\WindowsPowerShell`, also under the Documents known folder when OneDrive
+  moves it), Windows Terminal settings (packaged and unpackaged), and Git Bash's
+  `~/.bashrc`, `~/.bash_profile`, `~/.bash_login`, `~/.bash_logout`, `~/.profile`,
+  `~/.gitconfig`, `~/.config/git`.
+- Network paths are classified from their text before anything opens them (even
+  resolving `\\host\share` signs in to `host`, leaking an NTLM hash): `\\host\…`,
+  `//host/…`, `\\?\UNC\…` and WebDAV `\\host@SSL\…` are network paths, `\\.\…`,
+  `\\?\` before anything but a drive and `\??\…` are device paths, and
+  `\\localhost\c$\…`, `\\127.0.0.1\…` or `\\<computer name>\…` are this computer
+  through a share. Reading a network path asks under every preset and says it is one;
+  writing or deleting one is refused, and so is every device path and loopback share
+  (use the local path). The file tools refuse them before their first file access, an
+  attachment on one is refused, and a mention of one is not checked for existence.
+  Only drive paths and `\\?\C:\…` are canonicalized.
+- The part of a path that does not exist yet is compared the way Win32 will create it:
+  trailing dots and spaces dropped, `::$DATA` and `::$INDEX_ALLOCATION` dropped
+  (`~\.claude.\settings.json` is `~\.claude\settings.json`). A named stream
+  (`file.txt:x`) is refused for writing and asks for reading; a component that may be
+  an 8.3 short name (`CLAUDE~1`) asks under every preset with no grant.
+- Writes into a `.git` folder ask under every preset that may write, with no grant
+  (`.git/config` can name a program for `core.fsmonitor`, `.git/hooks` holds programs,
+  and git runs both). Asking rather than refusing keeps "set up a pre-commit hook"
+  possible with the user's consent; the agent could reach the same files with
+  `git config` anyway. The daemon's own git (`d1v-daemon/src/worktree.rs`) runs with
+  `-c core.fsmonitor=false -c core.hooksPath=NUL` and `GIT_CONFIG_NOSYSTEM=1`.
 - The Trash is `%USERPROFILE%\.d1v\Trash` (the Recycle Bin has no path to move into).
-- There is no command sandbox on Windows (`available()` is false, as on Linux).
+- There is no command sandbox on Windows (`available()` is false, as on Linux); see
+  "No sandbox, so no grants" above.
+
+### Threat notes
+
+- Same-user processes are trusted as the user (as on macOS): they can read the
+  daemon's files and start their own agent. What is defended is a lower-integrity or
+  other-account process reaching the pipe, an elevated daemon driven by an ordinary
+  process, a squatted stop event, and the agent itself turning one approval into
+  lasting control (grants, start-up files, `.git`, the app's settings).
+- Not defended: a squatted pipe name stops the daemon from starting (denial of
+  service); repository filters (`filter.<name>.clean` with a `.gitattributes` the agent
+  wrote) can still run during the daemon's `git status`, though writing `.git/config`
+  asks; `git config core.fsmonitor …` through the shell under full access is not
+  recognised; commands the user approves run unsandboxed with the user's rights.
 
 ### Chrome bridge
 

@@ -978,7 +978,18 @@ async fn shell_approvals_per_preset() {
     assert!(h.specs().is_empty());
     let approvals = h.approvals();
     assert_eq!(approvals[0].subject, "npm test");
-    assert_eq!(approvals[0].grant_pattern.as_deref(), Some("npm test *"));
+    #[cfg(not(windows))]
+    {
+        assert_eq!(approvals[0].grant_pattern.as_deref(), Some("npm test *"));
+        assert!(!approvals[0].unsandboxed);
+    }
+    // Windows has no sandbox: no "always allow", and the approval says why
+    // (`permissions::shell_grants_disabled`).
+    #[cfg(windows)]
+    {
+        assert_eq!(approvals[0].grant_pattern, None);
+        assert!(approvals[0].unsandboxed);
+    }
 
     // Allowed once: runs.
     h.answer(&[Decision::AllowOnce], Decision::Unavailable);

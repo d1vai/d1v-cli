@@ -134,21 +134,114 @@ fn windows_locations(
     let local = home.join(r"AppData\Local");
     let roaming = home.join(r"AppData\Roaming");
     protected.extend([home.join("AppData"), local.clone(), roaming.clone()]);
+    // `%LOCALAPPDATA%` and `%APPDATA%` may be redirected away from the home folder;
+    // both spellings count.
+    let mut locals = vec![local.clone()];
+    let mut roamings = vec![roaming.clone()];
+    if let Some(dir) = var("LOCALAPPDATA").map(|dir| fsx::resolve(Path::new(&dir), Path::new("/")))
+        && !locals
+            .iter()
+            .any(|known| within(&dir, known) && within(known, &dir))
+    {
+        locals.push(dir);
+    }
+    if let Some(dir) = var("APPDATA").map(|dir| fsx::resolve(Path::new(&dir), Path::new("/")))
+        && !roamings
+            .iter()
+            .any(|known| within(&dir, known) && within(known, &dir))
+    {
+        roamings.push(dir);
+    }
+    for local in &locals {
+        write_protected.extend([
+            // The daemon's state and the Windows app's settings (`%LOCALAPPDATA%\D1V`).
+            local.join("ai.d1v"),
+            local.join("D1V"),
+            local.join(r"Microsoft\Credentials"),
+            // Windows Terminal settings (a profile's `commandline` runs at its next
+            // start): the Store package, its Preview, and the unpackaged install.
+            local.join(r"Packages\Microsoft.WindowsTerminal_8wekyb3d8bbwe\LocalState"),
+            local.join(r"Packages\Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe\LocalState"),
+            local.join(r"Microsoft\Windows Terminal"),
+        ]);
+        secret_dirs.extend([
+            local.join(r"Microsoft\Credentials"),
+            local.join(r"Google\Chrome\User Data"),
+            local.join(r"Microsoft\Edge\User Data"),
+        ]);
+    }
+    for roaming in &roamings {
+        write_protected.extend([
+            roaming.join(r"Microsoft\Credentials"),
+            roaming.join(r"Microsoft\Protect"),
+            // Programs here start at every sign-in.
+            roaming.join(r"Microsoft\Windows\Start Menu\Programs\Startup"),
+        ]);
+        secret_dirs.extend([
+            roaming.join(r"Microsoft\Credentials"),
+            roaming.join(r"Microsoft\Protect"),
+            roaming.join("gh"),
+            // PowerShell's command history keeps whatever was typed, tokens included.
+            roaming.join(r"Microsoft\Windows\PowerShell\PSReadLine"),
+        ]);
+    }
+    // PowerShell profiles run in every PowerShell the user starts (the daemon starts
+    // its own with -NoProfile). Documents may be redirected (OneDrive), so the known
+    // folder counts as well as `~\Documents`.
+    let mut documents = vec![home.join("Documents")];
+    if let Some(dir) = windows_documents_folder()
+        && !documents
+            .iter()
+            .any(|known| within(&dir, known) && within(known, &dir))
+    {
+        documents.push(dir);
+    }
+    for dir in &documents {
+        write_protected.extend([dir.join("PowerShell"), dir.join("WindowsPowerShell")]);
+    }
+    // Git Bash reads these at every start, and git runs what `.gitconfig` names.
     write_protected.extend([
-        local.join("ai.d1v"),
-        local.join(r"Microsoft\Credentials"),
-        roaming.join(r"Microsoft\Credentials"),
-        roaming.join(r"Microsoft\Protect"),
-    ]);
-    secret_dirs.extend([
-        local.join(r"Microsoft\Credentials"),
-        roaming.join(r"Microsoft\Credentials"),
-        roaming.join(r"Microsoft\Protect"),
-        roaming.join("gh"),
-        local.join(r"Google\Chrome\User Data"),
-        local.join(r"Microsoft\Edge\User Data"),
+        home.join(".bashrc"),
+        home.join(".bash_profile"),
+        home.join(".bash_login"),
+        home.join(".bash_logout"),
+        home.join(".profile"),
+        home.join(".gitconfig"),
+        home.join(r".config\git"),
     ]);
     (protected, write_protected, secret_dirs)
+}
+
+/// The Documents known folder (`FOLDERID_Documents`), which OneDrive and group policy
+/// may move away from `~\Documents`.
+#[cfg(windows)]
+fn windows_documents_folder() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_Documents, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: a valid folder id and out pointer; no token (the current user). The
+    // returned string is freed below whether or not the call succeeded.
+    let hr = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Documents,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut raw,
+        )
+    };
+    let path = (hr >= 0 && !raw.is_null()).then(|| {
+        // SAFETY: on success `raw` is a NUL-terminated UTF-16 string.
+        let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
+        // SAFETY: `len` units are readable.
+        let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+        PathBuf::from(std::ffi::OsString::from_wide(wide))
+    });
+    // SAFETY: allocated by SHGetKnownFolderPath (null is allowed).
+    unsafe { CoTaskMemFree(raw as *const _) };
+    path.map(|dir| fsx::resolve(&dir, Path::new("/")))
 }
 
 /// The grants that apply to `session_id` working in `cwd`.
@@ -386,6 +479,10 @@ fn grants_for<'a>(request: &'a Request<'_>) -> impl Iterator<Item = &'a Grant> {
 
 fn read_verdict(request: &Request<'_>, env: &Env, path: &Path) -> Verdict {
     let path = env.resolve(path, &env.cwd);
+    #[cfg(windows)]
+    if let Some(verdict) = windows::path_verdict(&path, windows::Access::Read) {
+        return verdict;
+    }
     let inside = env.inside_cwd(&path);
     if !inside && env.looks_secret(&path) {
         return Verdict::ask_because(format!(
@@ -403,6 +500,8 @@ fn read_verdict(request: &Request<'_>, env: &Env, path: &Path) -> Verdict {
             if grants_for(request).any(|grant| wildcard_match(&grant.pattern, &text)) {
                 return Verdict::Allow;
             }
+            #[cfg(all(windows, test))]
+            fsx::windows::probe::touched(&path);
             let dir = if path.is_dir() {
                 path.clone()
             } else {
@@ -419,6 +518,17 @@ fn read_verdict(request: &Request<'_>, env: &Env, path: &Path) -> Verdict {
 fn write_verdict(request: &Request<'_>, env: &Env, path: &Path, delete: bool) -> Verdict {
     let path = env.resolve(path, &env.cwd);
     let text = fsx::display(&path);
+    #[cfg(windows)]
+    if let Some(verdict) = windows::path_verdict(
+        &path,
+        if delete {
+            windows::Access::Delete
+        } else {
+            windows::Access::Write
+        },
+    ) {
+        return verdict;
+    }
     // Windows maps these names to devices in every folder: writing `con.txt` would
     // print to a console, `nul` would swallow the content.
     #[cfg(windows)]
@@ -445,6 +555,12 @@ fn write_verdict(request: &Request<'_>, env: &Env, path: &Path, delete: bool) ->
         return Verdict::Deny {
             reason: "the session is read-only".into(),
         };
+    }
+    // Windows: Git's own folder and names that cannot be resolved ask under every
+    // preset, with no grant offered.
+    #[cfg(windows)]
+    if let Some(note) = windows::write_note(&path) {
+        return Verdict::ask_because(note);
     }
     let exact = (!has_wildcard(&text)).then(|| text.clone());
     if inside {
@@ -479,15 +595,16 @@ fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path
     let workdir = env.resolve(workdir, &env.cwd);
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut analysis = analyze_shell(command, &workdir, env);
-    // Windows without Git Bash: the command is PowerShell or cmd, which the POSIX
-    // analysis cannot read, so it never counts as checked.
+    // Windows without Git Bash: the command is PowerShell or cmd. It is read by the
+    // Windows analysis instead (deletes of protected folders are refused, delete words
+    // and anything it cannot read ask under every preset), and never counts as fully
+    // checked, so every other preset asks.
     #[cfg(windows)]
-    if d1v_core::Shell::system().kind != d1v_core::ShellKind::Posix {
-        analysis.simple = false;
-        analysis.uncertain.push(format!(
-            "{} commands cannot be checked",
-            d1v_core::Shell::system().label
-        ));
+    if let Some((dialect, label)) = windows::system_dialect() {
+        analysis = analyze_native(command, dialect, &workdir, env);
+        analysis
+            .uncertain
+            .push(format!("{label} commands cannot be checked"));
     }
     if let Some(reason) = analysis.deny.first() {
         return Verdict::Deny {
@@ -506,6 +623,14 @@ fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path
     }
     if !notes.is_empty() {
         return Verdict::ask_because(notes.join("; "));
+    }
+    // Windows: no sandbox, so no grants (see `shell_grants_disabled`).
+    #[cfg(windows)]
+    if shell_grants_disabled() {
+        return match request.preset {
+            PermissionPreset::FullAccess => Verdict::Allow,
+            _ => Verdict::ask(None),
+        };
     }
     match request.preset {
         PermissionPreset::FullAccess => Verdict::Allow,
@@ -666,6 +791,10 @@ fn grant_prefix(command: &Simple) -> Option<String> {
     if NO_GRANT.contains(&base) || has_wildcard(first) {
         return None;
     }
+    #[cfg(windows)]
+    if windows::NO_GRANT.contains(&base) {
+        return None;
+    }
     if INLINE_CODE.contains(&base)
         && values[1..]
             .iter()
@@ -685,8 +814,19 @@ fn grant_prefix(command: &Simple) -> Option<String> {
     Some(format!("{prefix} *"))
 }
 
+#[cfg(not(windows))]
 fn basename(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
+}
+
+/// Windows: `C:\Git\usr\bin\RM.exe` runs `rm`. The name is split on both separators;
+/// a program the rules know is returned in its canonical spelling (lower case, no
+/// `.exe`/`.cmd`/`.bat`/`.com`/`.ps1`, no trailing dots or spaces), any other name as
+/// written.
+#[cfg(windows)]
+fn basename(program: &str) -> &str {
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    windows::known_program(name).unwrap_or(name)
 }
 
 fn is_assignment(text: &str) -> bool {
@@ -735,6 +875,9 @@ impl Analyzer<'_> {
                     || word.starts_with("mkfs.")
                     || word.starts_with("newfs_")
             });
+        // Windows: the PowerShell and cmd delete and wipe words too, in any case.
+        #[cfg(windows)]
+        let risky = risky || windows::risky_word(script).is_some();
         if risky {
             self.out.destructive = true;
             self.ask(reason);
@@ -771,6 +914,9 @@ impl Analyzer<'_> {
 
     /// Checks one simple command; returns the working directory after it.
     fn simple(&mut self, command: &Simple, cwd: Option<PathBuf>) -> Option<PathBuf> {
+        // Windows: a share or device named anywhere in the command asks.
+        #[cfg(windows)]
+        self.remote_words(command);
         for word in command
             .words
             .iter()
@@ -1062,6 +1208,14 @@ impl Analyzer<'_> {
                 self.out.destructive = true;
                 self.ask(format!("{program} can erase disks"));
             }
+            #[cfg(windows)]
+            "cmd" | "powershell" | "pwsh" | "wsl" | "start" | "start-process" | "saps"
+            | "cscript" | "wscript" | "mshta" | "rundll32" | "regsvr32" | "schtasks" | "reg"
+            | "invoke-item" | "ii" | "invoke-command" | "icm" | "cipher" | "diskpart"
+            | "vssadmin" | "format-volume" | "clear-disk" | "initialize-disk"
+            | "remove-partition" | "sdelete" => {
+                self.windows_program(&program, &args, cwd.as_deref());
+            }
             "kill" | "killall" | "pkill" | "truncate" | "launchctl" | "defaults" | "crontab"
             | "chflags" | "ln" => {
                 self.out.destructive = true;
@@ -1335,10 +1489,24 @@ impl Analyzer<'_> {
         };
         if let (Some(value), Some(glob_at)) = (word.value.as_deref(), word.glob_at) {
             let prefix = &value[..glob_at];
-            let dir = match prefix.rfind('/') {
+            // Windows: `C:\dir\*` as well as `C:/dir/*`.
+            #[cfg(windows)]
+            let slash = prefix.rfind(['/', '\\']);
+            #[cfg(not(windows))]
+            let slash = prefix.rfind('/');
+            let dir = match slash {
                 Some(0) => "/",
                 Some(slash) => &prefix[..slash],
                 None => ".",
+            };
+            // Windows: `C:\*` globs the drive root, not the drive's current folder.
+            #[cfg(windows)]
+            let drive_root = format!("{dir}\\");
+            #[cfg(windows)]
+            let dir = if dir.len() == 2 && dir.ends_with(':') {
+                drive_root.as_str()
+            } else {
+                dir
             };
             let dir_word = Word {
                 raw: dir.to_string(),
@@ -1354,6 +1522,8 @@ impl Analyzer<'_> {
                 }
             };
             let shown = fsx::display(&dir);
+            #[cfg(windows)]
+            self.windows_target(&dir, verb);
             if self.env.is_protected_root(&dir) {
                 self.deny(format!(
                     "the command {verb} everything matching {} in {shown}, a protected location",
@@ -1389,6 +1559,8 @@ impl Analyzer<'_> {
             }
         };
         let shown = fsx::display(&path);
+        #[cfg(windows)]
+        self.windows_target(&path, verb);
         if self.env.is_protected_root(&path) {
             self.deny(format!("the command {verb} {shown}, a protected location"));
         } else if !self.env.inside_cwd(&path) {
@@ -1437,6 +1609,16 @@ impl Analyzer<'_> {
 
     /// A file the command writes (redirect, dd of=, mv destination).
     fn write_target(&mut self, word: &Word, cwd: Option<&Path>) {
+        // Windows' null device: `> NUL` (cmd), `> $null` (PowerShell).
+        #[cfg(windows)]
+        if word.raw.eq_ignore_ascii_case("$null")
+            || word
+                .value
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case("nul"))
+        {
+            return;
+        }
         if let Some(value) = word.value.as_deref()
             && (matches!(
                 value,
@@ -1455,6 +1637,8 @@ impl Analyzer<'_> {
             }
         };
         let shown = fsx::display(&path);
+        #[cfg(windows)]
+        self.windows_target(&path, "writes to");
         if self.env.is_write_protected(&path) && !self.env.inside_cwd(&path) {
             self.deny(format!(
                 "the command writes to {shown}, a protected location"
@@ -1469,6 +1653,998 @@ impl Analyzer<'_> {
             ));
         }
     }
+}
+
+/// The no-sandbox policy for shell commands. Windows has no command sandbox
+/// (`sandbox::available()` is false there), so a shell command the user approves runs
+/// with all of the user's rights and can rewrite the daemon's own state (its grants,
+/// settings and models). Until there is one, every shell command on Windows is
+/// approved one at a time: no "always allow" is offered, grants stored earlier are not
+/// honoured, and the approval says so (`Approval::unsandboxed`). macOS and Linux keep
+/// their grants exactly as before (this is false there).
+pub fn shell_grants_disabled() -> bool {
+    cfg!(windows)
+}
+
+/// Windows: true for a drive path, a relative path or `\\?\C:\…`, which may be opened;
+/// false for a share, a device or an NT path, which must not be opened before the
+/// user agrees (opening `\\host\share` signs in to `host`). Decided from the text.
+#[cfg(windows)]
+pub fn is_local_path(path: &Path) -> bool {
+    fsx::windows::is_local(path)
+}
+
+/// A PowerShell or cmd command line, analysed by the Windows rules.
+#[cfg(windows)]
+fn analyze_native(command: &str, dialect: Dialect, workdir: &Path, env: &Env) -> ShellAnalysis {
+    let mut analyzer = Analyzer {
+        env,
+        out: ShellAnalysis::default(),
+        depth: 0,
+    };
+    analyzer.native(command, dialect, Some(workdir.to_path_buf()));
+    analyzer.out
+}
+
+#[cfg(windows)]
+use crate::win_shell::{self, Dialect};
+
+/// Windows rules that have no Unix counterpart.
+#[cfg(windows)]
+mod windows {
+    use std::path::{Component, Path};
+
+    use super::{DELETE_VERBS, INLINE_CODE, NO_GRANT as POSIX_NO_GRANT, TWO_WORD, Verdict};
+    use crate::{fsx, win_shell::Dialect};
+
+    /// Programs for which no grant is offered on Windows, on top of the POSIX ones:
+    /// they run other commands, start programs, or change the system.
+    pub const NO_GRANT: &[&str] = &[
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wsl",
+        "start",
+        "start-process",
+        "saps",
+        "cscript",
+        "wscript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+        "schtasks",
+        "reg",
+        "invoke-expression",
+        "iex",
+        "invoke-command",
+        "icm",
+        "invoke-item",
+        "ii",
+    ];
+
+    /// Words that delete, wipe or erase, in any shell. A PowerShell or cmd command
+    /// holding one asks under every preset; so does a POSIX script that cannot be read.
+    const RISKY: &[&str] = &[
+        "rm",
+        "rmdir",
+        "unlink",
+        "trash",
+        "shred",
+        "srm",
+        "dd",
+        "mkfs",
+        "newfs",
+        "fdisk",
+        "diskutil",
+        "format",
+        "rd",
+        "del",
+        "erase",
+        "remove-item",
+        "ri",
+        "cipher",
+        "diskpart",
+        "format-volume",
+        "clear-disk",
+        "initialize-disk",
+        "remove-partition",
+        "vssadmin",
+        "sdelete",
+    ];
+
+    /// Every other program name the rules match on.
+    const OTHER: &[&str] = &[
+        "noglob",
+        "caffeinate",
+        "stdbuf",
+        "gtimeout",
+        "cd",
+        "pushd",
+        "popd",
+        "find",
+        "mv",
+        "chmod",
+        "chown",
+        "chgrp",
+        "kill",
+        "killall",
+        "pkill",
+        "truncate",
+        "launchctl",
+        "defaults",
+        "crontab",
+        "chflags",
+        "ln",
+        "chdir",
+        "set-location",
+        "sl",
+        "push-location",
+        "pop-location",
+        "set-content",
+        "add-content",
+        "ac",
+        "out-file",
+        "new-item",
+        "ni",
+        "tee-object",
+        "tee",
+        "copy-item",
+        "cp",
+        "copy",
+        "cpi",
+        "move-item",
+        "mi",
+        "move",
+        "xcopy",
+        "robocopy",
+        "if",
+        "for",
+        "call",
+    ];
+
+    /// The canonical spelling of a program the rules know: `RM.exe`, `rm.` and `Rm`
+    /// all run `rm` (NTFS ignores case, Win32 drops trailing dots and spaces, and
+    /// `PATHEXT` supplies the extension).
+    pub fn known_program(name: &str) -> Option<&'static str> {
+        let lower = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+        let stem = [".exe", ".com", ".cmd", ".bat", ".ps1"]
+            .iter()
+            .find_map(|ext| lower.strip_suffix(ext))
+            .unwrap_or(&lower)
+            .trim_end_matches(['.', ' ']);
+        if stem.starts_with("mkfs.") {
+            return Some("mkfs.");
+        }
+        if stem.starts_with("newfs_") {
+            return Some("newfs_");
+        }
+        [
+            POSIX_NO_GRANT,
+            INLINE_CODE,
+            TWO_WORD,
+            DELETE_VERBS,
+            NO_GRANT,
+            RISKY,
+            OTHER,
+        ]
+        .iter()
+        .flat_map(|list| list.iter())
+        .find(|known| **known == stem)
+        .copied()
+    }
+
+    /// The first word in `text` that deletes, wipes or erases.
+    pub fn risky_word(text: &str) -> Option<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')))
+            .find(|word| {
+                known_program(word).is_some_and(|name| {
+                    RISKY.contains(&name) || name == "mkfs." || name == "newfs_"
+                })
+            })
+            .map(str::to_string)
+    }
+
+    /// The system shell when it is not POSIX (Git Bash is analysed as POSIX).
+    pub fn system_dialect() -> Option<(Dialect, String)> {
+        #[cfg(test)]
+        if let Some(forced) = FORCED.with(|forced| forced.get()) {
+            return forced.map(|dialect| (dialect, dialect.label().to_string()));
+        }
+        let shell = d1v_core::Shell::system();
+        match shell.kind {
+            d1v_core::ShellKind::Posix => None,
+            d1v_core::ShellKind::PowerShell => Some((Dialect::PowerShell, shell.label.clone())),
+            d1v_core::ShellKind::Cmd => Some((Dialect::Cmd, shell.label.clone())),
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Tests pick the shell: `Some(None)` is Git Bash.
+        pub static FORCED: std::cell::Cell<Option<Option<Dialect>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Access {
+        Read,
+        Write,
+        Delete,
+    }
+
+    /// Shares, devices and streams, decided from the path's text before anything else
+    /// (`fsx::resolve` has not opened them either).
+    pub fn path_verdict(path: &Path, access: Access) -> Option<Verdict> {
+        let shown = fsx::display(path);
+        match fsx::windows::locate(path) {
+            fsx::windows::Location::Local => {}
+            fsx::windows::Location::Network { host } => {
+                return Some(match access {
+                    Access::Read => Verdict::ask_because(format!(
+                        "{shown} is a network path on another computer ({host}); opening it sends your Windows sign-in to that computer"
+                    )),
+                    Access::Write | Access::Delete => Verdict::Deny {
+                        reason: format!(
+                            "{shown} is a network path on another computer ({host}); files on network paths are not changed"
+                        ),
+                    },
+                });
+            }
+            fsx::windows::Location::ThisComputer { local } => {
+                return Some(Verdict::Deny {
+                    reason: match local {
+                        Some(local) => format!(
+                            "{shown} reaches this computer through a network share; use {} instead",
+                            fsx::display(&local)
+                        ),
+                        None => format!(
+                            "{shown} reaches this computer through a network share; use the local path instead"
+                        ),
+                    },
+                });
+            }
+            fsx::windows::Location::Device => {
+                return Some(Verdict::Deny {
+                    reason: format!("{shown} is a device or NT object path"),
+                });
+            }
+        }
+        if has_stream(path) {
+            return Some(match access {
+                Access::Read => {
+                    Verdict::ask_because(format!("{shown} names an alternate data stream"))
+                }
+                Access::Write | Access::Delete => Verdict::Deny {
+                    reason: format!("{shown} names an alternate data stream, which is not written"),
+                },
+            });
+        }
+        None
+    }
+
+    /// A component with a `:` after the drive: `file.txt:stream`, `dir::$DATA`.
+    pub fn has_stream(path: &Path) -> bool {
+        path.components().any(|component| {
+            matches!(component, Component::Normal(name) if name.to_string_lossy().contains(':'))
+        })
+    }
+
+    /// Why a write to `path` asks under every preset with no grant: Git's own folder
+    /// (`.git/config` can set `core.fsmonitor`, `.git/hooks` holds programs, and git
+    /// runs both, the daemon's own `git status` included), or a name that may be the
+    /// 8.3 short name of a folder that does not exist yet.
+    pub fn write_note(path: &Path) -> Option<String> {
+        let shown = fsx::display(path);
+        let names = || {
+            path.components().filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+        };
+        if names().any(|name| name.eq_ignore_ascii_case(".git")) {
+            return Some(format!(
+                "changes {shown} inside Git's own folder (.git), whose config and hooks make git run programs"
+            ));
+        }
+        if names().any(|name| fsx::windows::looks_short_name(&name)) {
+            return Some(format!(
+                "changes {shown}, whose name may be a short (8.3) name that cannot be checked"
+            ));
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+impl Analyzer<'_> {
+    /// A share, device or NT path named anywhere in the command: asked under every
+    /// preset, with no grant (reaching a share signs in to it).
+    fn remote_words(&mut self, command: &Simple) {
+        let computer = std::env::var("COMPUTERNAME").ok();
+        for word in command
+            .words
+            .iter()
+            .chain(command.redirects.iter().filter_map(|r| r.target.as_ref()))
+        {
+            let text = word.value.as_deref().unwrap_or(&word.raw);
+            if let Some((name, location)) = fsx::windows::mentions_remote(text, computer.as_deref())
+            {
+                self.out.destructive = true;
+                self.ask(match location {
+                    fsx::windows::Location::Network { host } => format!(
+                        "the command names {name}, a network path on another computer ({host}); opening it sends your Windows sign-in to that computer"
+                    ),
+                    fsx::windows::Location::ThisComputer { .. } => format!(
+                        "the command names {name}, this computer reached through a network share"
+                    ),
+                    _ => format!("the command names {name}, a device or NT object path"),
+                });
+            }
+        }
+    }
+
+    /// Windows checks on a path a command deletes or writes: streams, `.git`, short
+    /// names, and this computer's administrative shares (`\\localhost\c$\…`).
+    fn windows_target(&mut self, path: &Path, verb: &str) {
+        let shown = fsx::display(path);
+        if windows::has_stream(path) {
+            self.out.destructive = true;
+            self.ask(format!(
+                "the command {verb} {shown}, an alternate data stream"
+            ));
+        }
+        if let Some(note) = windows::write_note(path) {
+            self.out.destructive = true;
+            self.ask(format!("the command {note}"));
+        }
+        if let fsx::windows::Location::ThisComputer { local: Some(local) } =
+            fsx::windows::locate(path)
+        {
+            let local = self.env.resolve(&local, Path::new("/"));
+            if self.env.is_protected_root(&local) || self.env.is_write_protected(&local) {
+                self.deny(format!(
+                    "the command {verb} {shown}, which is {}, a protected location",
+                    fsx::display(&local)
+                ));
+            }
+        }
+    }
+
+    /// Windows programs met in a POSIX command line (Git Bash) or delegated from a
+    /// PowerShell or cmd one.
+    fn windows_program(&mut self, program: &str, args: &[&Word], cwd: Option<&Path>) {
+        self.out.destructive = true;
+        let joined = || {
+            args.iter()
+                .map(|word| word.value.clone().unwrap_or_else(|| word.raw.clone()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        match program {
+            "cmd" => self.nested_cmd(args, cwd),
+            "powershell" | "pwsh" => self.nested_powershell(program, args, cwd),
+            "wsl" => self.ask("wsl runs a Linux command, which is not checked".into()),
+            "start" => {
+                // `start "title" /b /wait /d dir program args`: the program it starts
+                // is checked like any other command.
+                let mut index = 0;
+                if args.first().is_some_and(|word| word.raw.starts_with('"')) {
+                    index += 1;
+                }
+                while let Some(value) = args.get(index).and_then(|word| word.value.as_deref()) {
+                    if !value.starts_with('/') {
+                        break;
+                    }
+                    index += if value.eq_ignore_ascii_case("/d") {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let rest: Vec<Word> = args[index.min(args.len())..]
+                    .iter()
+                    .map(|word| (*word).clone())
+                    .collect();
+                if !rest.is_empty() {
+                    self.simple(
+                        &Simple {
+                            words: rest,
+                            redirects: Vec::new(),
+                        },
+                        cwd.map(Path::to_path_buf),
+                    );
+                }
+                self.unreadable(
+                    &joined(),
+                    "start runs another program, which is not checked".into(),
+                );
+            }
+            "cipher" => {
+                if args.iter().any(|word| {
+                    word.value
+                        .as_deref()
+                        .is_none_or(|value| value.to_ascii_lowercase().starts_with("/w"))
+                }) {
+                    self.ask("cipher /w overwrites the free space of a disk".into());
+                } else {
+                    self.uncertain("cipher changes the encryption of files".into());
+                }
+            }
+            "diskpart" | "vssadmin" | "format-volume" | "clear-disk" | "initialize-disk"
+            | "remove-partition" | "sdelete" => {
+                self.ask(format!("{program} can erase disks, partitions or backups"));
+            }
+            _ => self.unreadable(
+                &joined(),
+                format!(
+                    "{program} runs other programs or changes the system, which is not checked"
+                ),
+            ),
+        }
+    }
+
+    /// `cmd [/d /s /q /v:on …] /c <command>` (Git Bash writes `//c`).
+    fn nested_cmd(&mut self, args: &[&Word], cwd: Option<&Path>) {
+        let mut delayed = false;
+        for (index, word) in args.iter().enumerate() {
+            let Some(value) = word.value.as_deref() else {
+                self.ask(format!(
+                    "cmd runs a command computed at run time ({})",
+                    word.raw
+                ));
+                return;
+            };
+            let Some(flag) = value
+                .strip_prefix('/')
+                .map(|flag| flag.trim_start_matches('/'))
+            else {
+                break;
+            };
+            let lower = flag.to_ascii_lowercase();
+            if lower.starts_with(['c', 'k', 'r']) {
+                let mut parts = Vec::new();
+                if flag.len() > 1 {
+                    parts.push(flag[1..].to_string());
+                }
+                for word in &args[index + 1..] {
+                    match &word.value {
+                        Some(value) => parts.push(value.clone()),
+                        None => {
+                            self.ask(format!(
+                                "cmd runs a command computed at run time ({})",
+                                word.raw
+                            ));
+                            return;
+                        }
+                    }
+                }
+                let text = parts.join(" ");
+                let text = text.trim();
+                let text = text
+                    .strip_prefix('"')
+                    .and_then(|inner| inner.strip_suffix('"'))
+                    .unwrap_or(text);
+                if delayed {
+                    self.ask("cmd /v expands !variables! that cannot be checked".into());
+                }
+                self.native(text, Dialect::Cmd, cwd.map(Path::to_path_buf));
+                return;
+            }
+            if lower.starts_with('v') && !lower.ends_with("off") {
+                delayed = true;
+            }
+        }
+        self.ask("cmd reads commands that cannot be checked".into());
+    }
+
+    /// `powershell|pwsh [options] -Command <script>`, `-EncodedCommand`, `-File`.
+    fn nested_powershell(&mut self, program: &str, args: &[&Word], cwd: Option<&Path>) {
+        const WITH_VALUE: &[&str] = &[
+            "executionpolicy",
+            "ep",
+            "windowstyle",
+            "w",
+            "workingdirectory",
+            "wd",
+            "version",
+            "v",
+            "inputformat",
+            "if",
+            "outputformat",
+            "of",
+            "o",
+            "configurationname",
+            "settingsfile",
+            "custompipename",
+            "psconsolefile",
+        ];
+        let mut index = 0;
+        while let Some(word) = args.get(index) {
+            let Some(value) = word.value.as_deref() else {
+                self.ask(format!(
+                    "{program} runs a command computed at run time ({})",
+                    word.raw
+                ));
+                return;
+            };
+            let Some(option) = value.strip_prefix(['-', '/']).filter(|o| !o.is_empty()) else {
+                // A bare word starts the command (powershell) or names a script (pwsh);
+                // both are read as a command, which checks the most.
+                self.powershell_command(program, &args[index..], cwd);
+                return;
+            };
+            let name = option
+                .split(':')
+                .next()
+                .unwrap_or(option)
+                .to_ascii_lowercase();
+            if matches!(name.as_str(), "e" | "ec")
+                || (name.len() >= 2 && "encodedcommand".starts_with(&name))
+            {
+                self.ask(format!(
+                    "{program} runs an encoded command, which cannot be checked"
+                ));
+                return;
+            }
+            if name == "f" || (name.len() >= 2 && "file".starts_with(&name)) {
+                self.uncertain(format!(
+                    "{program} runs a script file, which is not checked"
+                ));
+                return;
+            }
+            if name == "c" || (name.len() >= 3 && "command".starts_with(&name)) || name == "co" {
+                self.powershell_command(program, &args[index + 1..], cwd);
+                return;
+            }
+            index += if WITH_VALUE.iter().any(|known| {
+                *known == name || (name.len() >= 3 && known.starts_with(name.as_str()))
+            }) {
+                2
+            } else {
+                1
+            };
+        }
+        self.ask(format!("{program} reads commands that cannot be checked"));
+    }
+
+    fn powershell_command(&mut self, program: &str, words: &[&Word], cwd: Option<&Path>) {
+        let parts: Option<Vec<&str>> = words.iter().map(|word| word.value.as_deref()).collect();
+        match parts {
+            None => self.ask(format!("{program} runs a command computed at run time")),
+            Some(parts) if parts == ["-"] || parts.is_empty() => {
+                self.ask(format!("{program} reads commands that cannot be checked"))
+            }
+            Some(parts) => self.native(
+                &parts.join(" "),
+                Dialect::PowerShell,
+                cwd.map(Path::to_path_buf),
+            ),
+        }
+    }
+
+    /// A PowerShell or cmd script.
+    fn native(&mut self, script: &str, dialect: Dialect, cwd: Option<PathBuf>) {
+        if self.depth > 8 {
+            self.out.destructive = true;
+            self.ask("the command nests too deeply to check".into());
+            return;
+        }
+        self.depth += 1;
+        match win_shell::parse(script, dialect, &self.env.home_text) {
+            Ok(parsed) => {
+                let mut cwd = cwd;
+                for command in &parsed.commands {
+                    cwd = self.native_simple(command, dialect, cwd);
+                }
+            }
+            Err(error) => {
+                self.out.destructive = true;
+                self.ask(format!(
+                    "the {} command could not be checked ({error})",
+                    dialect.label()
+                ));
+            }
+        }
+        self.depth -= 1;
+        if let Some(word) = windows::risky_word(script) {
+            self.out.destructive = true;
+            self.ask(format!(
+                "the {} command uses {word}, which deletes or erases data",
+                dialect.label()
+            ));
+        }
+    }
+
+    /// One PowerShell or cmd statement; returns the working directory after it.
+    fn native_simple(
+        &mut self,
+        command: &Simple,
+        dialect: Dialect,
+        cwd: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        for redirect in &command.redirects {
+            if redirect.writes_file()
+                && let Some(target) = &redirect.target
+            {
+                self.write_target(target, cwd.as_deref());
+            }
+        }
+        let mut words = command.words.clone();
+        let Some(first) = words.first() else {
+            self.remote_words(command);
+            return cwd;
+        };
+        let Some(value) = first.value.clone() else {
+            self.remote_words(command);
+            self.out.destructive = true;
+            self.ask(format!(
+                "the program to run is computed at run time ({})",
+                first.raw
+            ));
+            return cwd;
+        };
+        // cmd reads `rd/s/q x` as `rd /s/q x`.
+        if dialect == Dialect::Cmd
+            && let Some(at) = value
+                .get(1..)
+                .and_then(|rest| rest.find('/'))
+                .map(|at| at + 1)
+            && value[..at].chars().all(|c| c.is_ascii_alphabetic())
+        {
+            let (name, option) = value.split_at(at);
+            words[0] = literal(name);
+            words.insert(1, literal(option));
+        }
+        let program = basename(words[0].value.as_deref().unwrap_or_default()).to_string();
+        let args: Vec<&Word> = words[1..].iter().collect();
+        let cwd_ref = cwd.as_deref();
+        match (dialect, program.as_str()) {
+            (_, "cd" | "chdir" | "set-location" | "sl" | "pushd" | "push-location") => {
+                self.remote_words(command);
+                let target = args.iter().find(|word| {
+                    !word.value.as_deref().is_some_and(|value| {
+                        value.len() > 1
+                            && (value.starts_with('-')
+                                || (dialect == Dialect::Cmd && value.starts_with('/')))
+                    })
+                });
+                return match (target.and_then(|word| word.value.as_deref()), &cwd) {
+                    (Some(value), Some(base)) if value != "-" => {
+                        Some(self.env.resolve(Path::new(value), base))
+                    }
+                    (Some(value), None) if Path::new(value).is_absolute() => {
+                        Some(self.env.resolve(Path::new(value), Path::new("/")))
+                    }
+                    _ => None,
+                };
+            }
+            (_, "popd" | "pop-location") => {
+                self.remote_words(command);
+                return None;
+            }
+            (
+                Dialect::PowerShell,
+                "remove-item" | "ri" | "rm" | "rmdir" | "rd" | "del" | "erase",
+            ) => {
+                self.remote_words(command);
+                self.powershell_delete(&args, cwd_ref);
+            }
+            (Dialect::Cmd, "rd" | "rmdir" | "del" | "erase") => {
+                self.remote_words(command);
+                self.out.destructive = true;
+                let recursive = args.iter().any(|word| {
+                    word.value.as_deref().is_some_and(|value| {
+                        value.starts_with('/')
+                            && value
+                                .to_ascii_lowercase()
+                                .split('/')
+                                .any(|flag| flag == "s")
+                    })
+                });
+                for word in &args {
+                    if !word
+                        .value
+                        .as_deref()
+                        .is_some_and(|value| value.starts_with('/'))
+                    {
+                        self.delete_target(word, recursive, cwd_ref);
+                    }
+                }
+            }
+            (
+                Dialect::PowerShell,
+                "set-content" | "add-content" | "ac" | "out-file" | "new-item" | "ni"
+                | "tee-object" | "tee",
+            ) => {
+                self.remote_words(command);
+                let parsed = powershell_args(
+                    &args,
+                    &[
+                        "path",
+                        "literalpath",
+                        "filepath",
+                        "value",
+                        "encoding",
+                        "itemtype",
+                        "name",
+                        "variable",
+                    ],
+                );
+                for (name, word) in &parsed.named {
+                    if matches!(*name, "path" | "literalpath" | "filepath") {
+                        self.write_target(&powershell_path(word, *name == "literalpath"), cwd_ref);
+                    }
+                }
+                for word in &parsed.positional {
+                    self.write_target(&powershell_path(word, false), cwd_ref);
+                }
+            }
+            (
+                Dialect::PowerShell,
+                "copy-item" | "cp" | "copy" | "cpi" | "move-item" | "mi" | "mv" | "move",
+            ) => {
+                self.remote_words(command);
+                self.out.destructive = true;
+                let moves = matches!(program.as_str(), "move-item" | "mi" | "mv" | "move");
+                let parsed = powershell_args(
+                    &args,
+                    &[
+                        "path",
+                        "literalpath",
+                        "destination",
+                        "filter",
+                        "include",
+                        "exclude",
+                    ],
+                );
+                let mut sources = Vec::new();
+                let mut destination = None;
+                for (name, word) in &parsed.named {
+                    match *name {
+                        "path" | "literalpath" => {
+                            sources.push(powershell_path(word, *name == "literalpath"))
+                        }
+                        "destination" => destination = Some(powershell_path(word, true)),
+                        _ => {}
+                    }
+                }
+                let mut positional = parsed.positional.iter();
+                if sources.is_empty()
+                    && let Some(word) = positional.next()
+                {
+                    sources.push(powershell_path(word, false));
+                }
+                if destination.is_none()
+                    && let Some(word) = positional.next()
+                {
+                    destination = Some(powershell_path(word, true));
+                }
+                if moves {
+                    for source in &sources {
+                        self.modify_target(source, cwd_ref);
+                    }
+                }
+                match destination {
+                    Some(destination) => self.write_target(&destination, cwd_ref),
+                    None => self.write_target(&literal("."), cwd_ref),
+                }
+            }
+            (Dialect::Cmd, "copy" | "move" | "xcopy" | "robocopy") => {
+                self.remote_words(command);
+                self.out.destructive = true;
+                let operands: Vec<&Word> = args
+                    .iter()
+                    .copied()
+                    .filter(|word| !word.value.as_deref().is_some_and(|v| v.starts_with('/')))
+                    .collect();
+                let options: Vec<String> = args
+                    .iter()
+                    .filter_map(|word| word.value.as_deref())
+                    .filter(|value| value.starts_with('/'))
+                    .map(str::to_ascii_lowercase)
+                    .collect();
+                let destination = if program == "robocopy" {
+                    operands.get(1).copied()
+                } else if operands.len() > 1 {
+                    operands.last().copied()
+                } else {
+                    None
+                };
+                if program == "move" {
+                    for source in &operands[..operands.len().saturating_sub(1)] {
+                        self.modify_target(source, cwd_ref);
+                    }
+                }
+                let destination = destination.cloned().unwrap_or_else(|| literal("."));
+                // robocopy /MIR and /PURGE delete whatever the source lacks.
+                if program == "robocopy"
+                    && options
+                        .iter()
+                        .any(|option| matches!(option.as_str(), "/mir" | "/purge"))
+                {
+                    self.delete_target(&destination, true, cwd_ref);
+                }
+                self.write_target(&destination, cwd_ref);
+            }
+            (Dialect::PowerShell, "iex" | "invoke-expression") => {
+                self.remote_words(command);
+                self.out.destructive = true;
+                let parts: Option<Vec<&str>> = args
+                    .iter()
+                    .filter(|word| {
+                        !word.value.as_deref().is_some_and(|value| {
+                            value.len() > 1 && "-command".starts_with(&value.to_ascii_lowercase())
+                        })
+                    })
+                    .map(|word| word.value.as_deref())
+                    .collect();
+                match parts {
+                    Some(parts) if !parts.is_empty() => {
+                        self.native(&parts.join(" "), Dialect::PowerShell, cwd.clone())
+                    }
+                    _ => self.ask(format!("{program} runs a command that cannot be checked")),
+                }
+            }
+            (Dialect::Cmd, "if" | "for") => {
+                self.remote_words(command);
+                self.out.destructive = true;
+                self.ask(format!("cmd's {program} cannot be checked"));
+            }
+            (Dialect::Cmd, "call") => {
+                let rest = Simple {
+                    words: words[1..].to_vec(),
+                    redirects: Vec::new(),
+                };
+                return self.native_simple(&rest, dialect, cwd);
+            }
+            _ => {
+                // Programs that mean the same in every shell (git, bash -c, cmd /c,
+                // dd, format …) go through the POSIX rules.
+                return self.simple(
+                    &Simple {
+                        words,
+                        redirects: Vec::new(),
+                    },
+                    cwd,
+                );
+            }
+        }
+        cwd
+    }
+
+    /// `Remove-Item` and its aliases.
+    fn powershell_delete(&mut self, args: &[&Word], cwd: Option<&Path>) {
+        self.out.destructive = true;
+        let parsed = powershell_args(
+            args,
+            &[
+                "path",
+                "literalpath",
+                "filter",
+                "include",
+                "exclude",
+                "credential",
+                "stream",
+            ],
+        );
+        // `-r`, `-rec`, `-Recurse`; `-rf` too (PowerShell rejects it, but reading it as
+        // recursive only checks more).
+        let recursive = parsed.switches.iter().any(|name| name.starts_with('r'));
+        let selective = parsed
+            .named
+            .iter()
+            .any(|(name, _)| matches!(*name, "filter" | "include" | "exclude"));
+        for (name, word) in &parsed.named {
+            if matches!(*name, "path" | "literalpath") {
+                let target = powershell_path(word, *name == "literalpath");
+                self.delete_target_with(&target, recursive, selective, cwd);
+            }
+        }
+        for word in &parsed.positional {
+            let target = powershell_path(word, false);
+            self.delete_target_with(&target, recursive, selective, cwd);
+        }
+    }
+}
+
+/// A literal word.
+#[cfg(windows)]
+fn literal(text: &str) -> Word {
+    Word {
+        raw: text.to_string(),
+        value: Some(text.to_string()),
+        glob_at: None,
+        substitutions: Vec::new(),
+    }
+}
+
+/// A PowerShell item path as a file-system path: the `FileSystem::` provider prefix
+/// dropped; a path on another provider's drive (`HKCU:`, `Env:`, `Temp:`) cannot be
+/// checked. `-LiteralPath` has no wildcards.
+#[cfg(windows)]
+fn powershell_path(word: &Word, literal_path: bool) -> Word {
+    let mut word = word.clone();
+    if let Some(value) = word.value.clone() {
+        let lower = value.to_ascii_lowercase();
+        let value = match lower.find("filesystem::") {
+            Some(at) => value[at + "filesystem::".len()..].to_string(),
+            None => value,
+        };
+        let drive_len = value.find(':').unwrap_or(0);
+        if drive_len > 1
+            && value[..drive_len]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            word.value = None;
+            word.glob_at = None;
+            return word;
+        }
+        word.glob_at = if literal_path {
+            None
+        } else {
+            value.find(['*', '?', '['])
+        };
+        word.value = Some(value);
+    }
+    word
+}
+
+/// PowerShell arguments: `-Name value` and `-Name:value` for the parameters in
+/// `with_value` (an unambiguous prefix of two letters or more counts), switches, and
+/// positional words. A parameter not recognised is read as a switch, so its value
+/// becomes a positional word, which is checked as a path: the safe direction.
+#[cfg(windows)]
+struct PowerShellArgs {
+    named: Vec<(&'static str, Word)>,
+    switches: Vec<String>,
+    positional: Vec<Word>,
+}
+
+#[cfg(windows)]
+fn powershell_args(args: &[&Word], with_value: &[&'static str]) -> PowerShellArgs {
+    let mut out = PowerShellArgs {
+        named: Vec::new(),
+        switches: Vec::new(),
+        positional: Vec::new(),
+    };
+    let mut iter = args.iter();
+    while let Some(word) = iter.next() {
+        let parameter = word.value.as_deref().filter(|value| {
+            value.len() > 1
+                && value.starts_with('-')
+                && !value[1..].starts_with(|c: char| c.is_ascii_digit())
+        });
+        let Some(parameter) = parameter else {
+            out.positional.push((*word).clone());
+            continue;
+        };
+        let (name, inline) = match parameter[1..].split_once(':') {
+            Some((name, value)) => (name.to_ascii_lowercase(), Some(value)),
+            None => (parameter[1..].to_ascii_lowercase(), None),
+        };
+        let matches: Vec<&'static str> = with_value
+            .iter()
+            .copied()
+            .filter(|full| *full == name || (name.len() >= 2 && full.starts_with(name.as_str())))
+            .collect();
+        let full = match matches.as_slice() {
+            [one] => Some(*one),
+            many => many.iter().copied().find(|full| *full == name),
+        };
+        match full {
+            Some(full) => {
+                let value = match inline {
+                    Some(text) => Some(literal(text)),
+                    None => iter.next().map(|word| (*word).clone()),
+                };
+                if let Some(value) = value {
+                    out.named.push((full, value));
+                }
+            }
+            None => out.switches.push(name),
+        }
+    }
+    out
 }
 
 // The rules for Unix paths (`/`, `~/Library`, `/dev`); Windows has its own below.

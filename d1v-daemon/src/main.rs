@@ -4,6 +4,11 @@
 //! - `--print-endpoint`: where clients connect (the Unix socket, or on Windows the
 //!   named pipe) for the root `D1V_LOCAL_HOME` or the default.
 //! - `--stop`: Windows only, asks the daemon on that root to stop and waits for it.
+//!
+//! Windows: the daemon refuses to run elevated (as administrator) unless
+//! `--allow-elevated` is given anywhere on the command line. Every command the agent
+//! runs would get administrator rights, and the user's ordinary processes could not
+//! reach the daemon anyway (its pipe is labelled high integrity when elevated).
 
 use d1v_daemon::DaemonConfig;
 
@@ -16,6 +21,15 @@ async fn main() -> anyhow::Result<()> {
         }
         Some("--stop") => return stop().await,
         _ => {}
+    }
+    #[cfg(windows)]
+    if d1v_daemon::ipc::is_elevated() && !std::env::args().any(|arg| arg == "--allow-elevated") {
+        eprintln!(
+            "d1vd: refusing to run elevated (as administrator). The agent's commands would \
+             run with administrator rights. Start d1vd from an ordinary, unelevated \
+             process, or pass --allow-elevated if this is really intended."
+        );
+        std::process::exit(2);
     }
     tracing_subscriber::fmt()
         .with_env_filter(

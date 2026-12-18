@@ -74,6 +74,10 @@ impl Tool for EditTool {
         }
         let path = gate::resolve_arg(&self.0, ctx, &args.path);
         let shown = fsx::display(&path);
+        #[cfg(windows)]
+        if let Err(refusal) = gate::refuse_remote(&path) {
+            return refusal;
+        }
         match fs::metadata(&path) {
             Err(_) => return ToolOutput::error(format!("File not found: {shown}")),
             Ok(meta) if meta.is_dir() => {

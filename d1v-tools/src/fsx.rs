@@ -36,21 +36,42 @@ pub fn normalize(path: &Path) -> PathBuf {
 /// nearest existing ancestor, so a path through a symlinked directory names the
 /// place it really lands.
 pub fn resolve(path: &Path, base: &Path) -> PathBuf {
+    // Windows: `//host/share` and `\??\…` do not parse as absolute, and joining them
+    // onto `C:\dir` would hide them; they are classified before anything else.
+    #[cfg(windows)]
+    if !windows::is_local(path) {
+        return windows::lexical(path);
+    }
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
         base.join(path)
     };
+    // Windows: a share, a device or an NT path is never opened here. Even resolving
+    // `\\host\share` signs in to `host` with the user's credentials (an NTLM hash
+    // leak), so it is only normalised as text; the permission engine refuses or asks.
+    #[cfg(windows)]
+    if !windows::is_local(&absolute) {
+        return windows::lexical(&absolute);
+    }
     let normal = normalize(&absolute);
     let mut existing = normal.clone();
     let mut rest = Vec::new();
     loop {
+        #[cfg(all(windows, test))]
+        windows::probe::touched(&existing);
         if let Ok(real) = fs::canonicalize(&existing) {
             // Windows: `\\?\C:\…` back to `C:\…`, so paths compare and display alike.
             #[cfg(windows)]
             let real = windows::simplify(real);
             let mut out = real;
             for name in rest.iter().rev() {
+                // Windows: the part that does not exist yet, spelled the way Win32 will
+                // create it (`.claude.` and `.claude ` become `.claude`).
+                #[cfg(windows)]
+                let Some(name) = windows::win32_name(std::ffi::OsStr::new(name)) else {
+                    continue;
+                };
                 out.push(name);
             }
             return out;
@@ -251,6 +272,203 @@ pub mod windows {
         PathBuf::from(value)
     }
 
+    /// Where a path leads, read from its text alone.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Location {
+        /// A drive path (`C:\…`), a relative one, or `\\?\C:\…`.
+        Local,
+        /// Another computer: `\\host\share`, Git Bash `//host/share`,
+        /// `\\?\UNC\host\share`, WebDAV `\\host@SSL\…`. Opening it signs in to `host`.
+        Network { host: String },
+        /// This computer through a share (`\\localhost\c$\…`, `\\127.0.0.1\…`,
+        /// `\\<computer name>\…`). `local` is the drive path an administrative share
+        /// (`c$`) stands for.
+        ThisComputer { local: Option<PathBuf> },
+        /// A device or NT object path: `\\.\…`, `\\?\` before anything but a drive,
+        /// `\??\…`.
+        Device,
+    }
+
+    /// Classifies `text` without touching the file system. `computer` is this
+    /// computer's name (`%COMPUTERNAME%`).
+    pub fn locate_text(text: &str, computer: Option<&str>) -> Location {
+        let text = text.replace('/', "\\");
+        if text.starts_with(r"\??\") {
+            return Location::Device;
+        }
+        let Some(rest) = text.strip_prefix(r"\\") else {
+            return Location::Local;
+        };
+        if rest == "?" || rest == "." || rest.starts_with(r".\") {
+            return Location::Device;
+        }
+        if let Some(verbatim) = rest.strip_prefix(r"?\") {
+            let bytes = verbatim.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes.len() == 2 || bytes[2] == b'\\')
+            {
+                return Location::Local;
+            }
+            return match verbatim.get(..4) {
+                Some(unc) if unc.eq_ignore_ascii_case(r"UNC\") => share(&verbatim[4..], computer),
+                _ => Location::Device,
+            };
+        }
+        share(rest, computer)
+    }
+
+    /// `host\share\rest` of a UNC path.
+    fn share(text: &str, computer: Option<&str>) -> Location {
+        let mut parts = text.split('\\');
+        let host = parts.next().unwrap_or_default();
+        if host.is_empty() {
+            return Location::Device;
+        }
+        // `host@SSL@8080` (WebDAV) is still `host`.
+        let name = host
+            .split('@')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        let loopback = name == "localhost"
+            || name == "::1"
+            || name == "[::1]"
+            || name == "0--1.ipv6-literal.net"
+            || name == "0:0:0:0:0:0:0:1"
+            || (name.starts_with("127.")
+                && name[4..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+            || computer.is_some_and(|computer| {
+                !computer.is_empty() && computer.eq_ignore_ascii_case(&name)
+            });
+        if !loopback {
+            return Location::Network {
+                host: host.to_string(),
+            };
+        }
+        let local = parts.next().and_then(|share| {
+            let bytes = share.as_bytes();
+            (bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b'$').then(|| {
+                let rest: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+                PathBuf::from(format!(
+                    "{}:\\{}",
+                    (bytes[0] as char).to_ascii_uppercase(),
+                    rest.join("\\")
+                ))
+            })
+        });
+        Location::ThisComputer { local }
+    }
+
+    /// [`locate_text`] for this computer.
+    pub fn locate(path: &std::path::Path) -> Location {
+        let computer = std::env::var("COMPUTERNAME").ok();
+        locate_text(&path.to_string_lossy(), computer.as_deref())
+    }
+
+    /// True for a path that may be opened to resolve it: a drive path, a relative
+    /// path, or `\\?\C:\…`.
+    pub fn is_local(path: &std::path::Path) -> bool {
+        locate(path) == Location::Local
+    }
+
+    /// A share, device or NT path as text only (`/` to `\`), for display and
+    /// comparison. Not folded with `normalize`: pushing the `C:` of `\??\C:\x` onto a
+    /// path replaces it, which would turn a device path into a drive-relative one.
+    pub fn lexical(path: &std::path::Path) -> PathBuf {
+        PathBuf::from(path.to_string_lossy().replace('/', "\\"))
+    }
+
+    /// Text that names a share, device or NT path somewhere inside it: a word that
+    /// starts with `//host/share`, or holds `\\host\share`, `\\.\`, `\\?\` or `\??\`
+    /// anywhere (`-Path:\\host\x`, `of=\\host\x`). `//c` alone (Git Bash's spelling of
+    /// a `/c` switch) does not count.
+    pub fn mentions_remote(text: &str, computer: Option<&str>) -> Option<(String, Location)> {
+        let starts: Vec<usize> = text
+            .match_indices(r"\\")
+            .map(|(at, _)| at)
+            .chain(text.match_indices(r"\??\").map(|(at, _)| at))
+            .chain(text.starts_with("//").then_some(0))
+            .collect();
+        for start in starts {
+            let candidate = &text[start..];
+            let end = candidate
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+                .unwrap_or(candidate.len());
+            let candidate = &candidate[..end];
+            let location = locate_text(candidate, computer);
+            let named = match &location {
+                Location::Local => false,
+                Location::Device => {
+                    let body = candidate.replace('/', "\\");
+                    [r"\\.\", r"\\?\", r"\??\"]
+                        .iter()
+                        .any(|prefix| body.len() > prefix.len() && body.starts_with(prefix))
+                }
+                // A host and a share, so that `\\d` in a regular expression is not one.
+                Location::Network { .. } | Location::ThisComputer { .. } => {
+                    let body = candidate.replace('/', "\\");
+                    let mut parts = body[2..].split('\\');
+                    parts.next().is_some_and(|host| !host.is_empty())
+                        && parts.next().is_some_and(|share| !share.is_empty())
+                }
+            };
+            if named {
+                return Some((candidate.to_string(), location));
+            }
+        }
+        None
+    }
+
+    /// One path component as Win32 creates it: the `::$DATA` and
+    /// `::$INDEX_ALLOCATION` suffixes (the file or directory itself) and then trailing
+    /// dots and spaces are dropped. `None` when nothing is left, which Win32 reads as
+    /// the parent. A named stream (`file.txt:x`) keeps its `:`; the permission engine
+    /// refuses to write one.
+    pub fn win32_name(name: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+        let text = name.to_string_lossy();
+        let mut text: &str = &text;
+        let lower = text.to_ascii_lowercase();
+        for suffix in ["::$data", "::$index_allocation", ":$i30:$index_allocation"] {
+            if lower.ends_with(suffix) {
+                text = &text[..text.len() - suffix.len()];
+                break;
+            }
+        }
+        let trimmed = text.trim_end_matches(['.', ' ']);
+        (!trimmed.is_empty()).then(|| std::ffi::OsString::from(trimmed))
+    }
+
+    /// A component that may be an 8.3 short name (`CLAUDE~1`): a `~` followed by a
+    /// digit. Only an existing entry has one, so in a part of a path that does not
+    /// exist it cannot be resolved.
+    pub fn looks_short_name(name: &str) -> bool {
+        name.char_indices()
+            .any(|(at, c)| c == '~' && name[at + 1..].starts_with(|d: char| d.is_ascii_digit()))
+    }
+
+    /// Records every path [`super::resolve`] opens, so tests can prove that a share
+    /// is never touched.
+    #[cfg(test)]
+    pub mod probe {
+        use std::{cell::RefCell, path::Path, path::PathBuf};
+
+        thread_local! {
+            static TOUCHED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+        }
+
+        pub fn touched(path: &Path) {
+            TOUCHED.with(|seen| seen.borrow_mut().push(path.to_path_buf()));
+        }
+
+        /// Everything recorded on this thread since the last call.
+        pub fn take() -> Vec<PathBuf> {
+            TOUCHED.with(|seen| std::mem::take(&mut *seen.borrow_mut()))
+        }
+    }
+
     /// Replaces `path` with `temp`. An existing file is replaced with `ReplaceFileW`,
     /// which keeps its security descriptor, attributes and alternate streams (spec
     /// 4.4); a new one is renamed into place.
@@ -309,6 +527,100 @@ pub mod windows {
             assert_eq!(from_shell_path("/d"), PathBuf::from("D:\\"));
             assert_eq!(from_shell_path("/tmp/x"), PathBuf::from("/tmp/x"));
             assert_eq!(from_shell_path("relative"), PathBuf::from("relative"));
+        }
+
+        #[test]
+        fn shares_devices_and_this_computer_are_told_apart_from_text() {
+            let at = |text: &str| locate_text(text, Some("WIN-PC"));
+            for local in [
+                r"C:\Users\a",
+                "relative",
+                r"\rooted",
+                r"\\?\C:\x",
+                r"\\?\d:",
+                "C:/x",
+            ] {
+                assert_eq!(at(local), Location::Local, "{local}");
+            }
+            for (text, host) in [
+                (r"\\evil\share\x", "evil"),
+                ("//evil/share/x", "evil"),
+                (r"\\?\UNC\evil\share", "evil"),
+                (r"\\?\unc\evil\share", "evil"),
+                (r"\\evil@SSL\DavWWWRoot\x", "evil@SSL"),
+                (r"\\evil@SSL@8443\x", "evil@SSL@8443"),
+            ] {
+                assert_eq!(at(text), Location::Network { host: host.into() }, "{text}");
+            }
+            for device in [
+                r"\\.\pipe\x",
+                r"\\.\C:\x",
+                "//./PhysicalDrive0",
+                r"\\?\GLOBALROOT\Device\x",
+                r"\\?\Volume{1}\x",
+                r"\??\UNC\evil\share",
+                r"\??\C:\x",
+                r"\\",
+                r"\\\x",
+            ] {
+                assert_eq!(at(device), Location::Device, "{device}");
+            }
+            assert_eq!(
+                at(r"\\localhost\c$\Users\me\.ssh"),
+                Location::ThisComputer {
+                    local: Some(PathBuf::from(r"C:\Users\me\.ssh"))
+                }
+            );
+            assert_eq!(
+                at(r"\\127.0.0.1\D$"),
+                Location::ThisComputer {
+                    local: Some(PathBuf::from(r"D:\"))
+                }
+            );
+            for this in [
+                r"\\win-pc\share",
+                r"\\LOCALHOST.\x",
+                r"\\[::1]\x",
+                r"\\127.1.2.3\x",
+            ] {
+                assert!(
+                    matches!(at(this), Location::ThisComputer { local: None }),
+                    "{this}"
+                );
+            }
+        }
+
+        #[test]
+        fn remote_names_are_found_inside_words() {
+            let found = |text: &str| mentions_remote(text, None).map(|(name, _)| name);
+            assert_eq!(found(r"\\evil\share\x").as_deref(), Some(r"\\evil\share\x"));
+            assert_eq!(found(r"-Path:\\evil\s").as_deref(), Some(r"\\evil\s"));
+            assert_eq!(found(r"of=\\evil\s\f").as_deref(), Some(r"\\evil\s\f"));
+            assert_eq!(found("//evil/share").as_deref(), Some("//evil/share"));
+            assert_eq!(found(r"\\.\pipe\x").as_deref(), Some(r"\\.\pipe\x"));
+            for plain in ["//c", "https://example.com/x", r"\\d+", r"C:\x", "//"] {
+                assert_eq!(found(plain), None, "{plain}");
+            }
+        }
+
+        #[test]
+        fn win32_drops_trailing_dots_spaces_and_default_streams() {
+            let name = |text: &str| {
+                win32_name(std::ffi::OsStr::new(text)).map(|n| n.to_string_lossy().into_owned())
+            };
+            assert_eq!(name(".ssh.").as_deref(), Some(".ssh"));
+            assert_eq!(name(".claude ").as_deref(), Some(".claude"));
+            assert_eq!(name(".claude. . ").as_deref(), Some(".claude"));
+            assert_eq!(name(".gnupg::$INDEX_ALLOCATION").as_deref(), Some(".gnupg"));
+            assert_eq!(
+                name(".gnupg:$I30:$Index_Allocation").as_deref(),
+                Some(".gnupg")
+            );
+            assert_eq!(name("a.txt::$DATA").as_deref(), Some("a.txt"));
+            assert_eq!(name("file.txt:stream").as_deref(), Some("file.txt:stream"));
+            assert_eq!(name("..."), None);
+            assert!(looks_short_name("CLAUDE~1"));
+            assert!(!looks_short_name("a~b"));
         }
 
         #[test]

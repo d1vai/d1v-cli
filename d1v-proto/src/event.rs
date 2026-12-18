@@ -154,6 +154,12 @@ pub struct Approval {
     /// True when a remote user may not answer and it must be confirmed on this Mac.
     #[serde(default)]
     pub local_only: bool,
+    /// A shell command that will run without a sandbox (Windows, which has none).
+    /// No "always allow" is offered for it (`grant_pattern` is absent), and the app
+    /// should say so. Sent only when true; older daemons and the macOS and Linux
+    /// daemons never send it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsandboxed: bool,
 }
 
 /// Anything other than `Allow*` means the tool does not run.
@@ -251,5 +257,32 @@ mod tests {
                           "type": "rewound", "through_seq": 4});
         assert_eq!(serde_json::to_value(&event).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Event>(wire).unwrap(), event);
+    }
+    /// `unsandboxed` is additive: absent when false (every approval on macOS and
+    /// Linux, so their wire bytes are unchanged), and an approval without it decodes.
+    #[test]
+    fn unsandboxed_is_sent_only_when_true() {
+        let mut approval = Approval {
+            id: "apr_1".into(),
+            call_id: String::new(),
+            tool: "shell".into(),
+            summary: "Run: ls".into(),
+            subject: "ls".into(),
+            diff: None,
+            grant_pattern: Some("ls *".into()),
+            local_only: false,
+            unsandboxed: false,
+        };
+        let old = json!({"id": "apr_1", "call_id": "", "tool": "shell", "summary": "Run: ls",
+                         "subject": "ls", "grant_pattern": "ls *", "local_only": false});
+        assert_eq!(serde_json::to_value(&approval).unwrap(), old);
+        assert_eq!(serde_json::from_value::<Approval>(old).unwrap(), approval);
+        approval.unsandboxed = true;
+        approval.grant_pattern = None;
+        assert_eq!(
+            serde_json::to_value(&approval).unwrap(),
+            json!({"id": "apr_1", "call_id": "", "tool": "shell", "summary": "Run: ls",
+                   "subject": "ls", "local_only": false, "unsandboxed": true})
+        );
     }
 }

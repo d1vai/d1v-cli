@@ -39,8 +39,24 @@ pub enum Removal {
     },
 }
 
+/// Windows: options that keep a repository's own configuration from making the
+/// daemon's git run programs. The agent can write files in the working tree, and on
+/// Windows nothing sandboxes it, so `.git/config` (`core.fsmonitor` runs a program on
+/// every `git status`) and `.git/hooks` (`post-checkout` runs on `worktree add`) are
+/// not trusted. The system-wide config is skipped as well; the user's own
+/// `~/.gitconfig` (write-protected for the agent) still applies.
+#[cfg(windows)]
+const HARDENING: &[&str] = &["-c", "core.fsmonitor=false", "-c", "core.hooksPath=NUL"];
+
 fn git(dir: &Path, args: &[&str]) -> std::result::Result<String, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    #[cfg(windows)]
+    command
+        .args(HARDENING)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    let output = command
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -212,5 +228,55 @@ mod tests {
         assert_eq!(slug("  --修复--  "), "");
         assert_eq!(slug("ses_0193ABC"), "ses-0193abc");
         assert!(slug(&"a".repeat(100)).len() <= MAX_SLUG);
+    }
+
+    /// Windows: a repository whose `.git/config` names an fsmonitor program and whose
+    /// hooks write a marker. The daemon's `git status` and `worktree add` run neither.
+    #[cfg(windows)]
+    #[test]
+    fn the_repository_cannot_make_the_daemons_git_run_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let plain = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{args:?}: {status:?}");
+        };
+        plain(&["init", "-q"]);
+        plain(&["config", "user.email", "t@example.com"]);
+        plain(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        plain(&["add", "a.txt"]);
+        plain(&["commit", "-qm", "a"]);
+        let marker = dir.path().join("ran.txt");
+        let marker_text = marker.to_string_lossy().replace('\\', "/");
+        let hook = format!("#!/bin/sh\necho ran >> \"{marker_text}\"\n");
+        let hooks = repo.join(".git").join("hooks");
+        std::fs::write(hooks.join("post-checkout"), &hook).unwrap();
+        let monitor = dir.path().join("monitor.sh");
+        std::fs::write(&monitor, &hook).unwrap();
+        plain(&[
+            "config",
+            "core.fsmonitor",
+            &monitor.to_string_lossy().replace('\\', "/"),
+        ]);
+        // The trap works: plain git runs the hook.
+        plain(&["checkout", "-q", "-b", "probe"]);
+        assert!(marker.exists(), "the hook did not run for plain git");
+        std::fs::remove_file(&marker).unwrap();
+
+        git(&repo, &["status", "--porcelain"]).unwrap();
+        let worktrees = dir.path().join("worktrees");
+        create(&worktrees, "ses_hardening", Some("t"), &repo, &repo).unwrap();
+        assert!(
+            !marker.exists(),
+            "the daemon's git ran a repository program"
+        );
     }
 }

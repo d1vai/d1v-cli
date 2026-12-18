@@ -1573,6 +1573,7 @@ impl Agent {
             diff: None,
             grant_pattern: Some("*".into()),
             local_only: false,
+            unsandboxed: false,
         };
         let answer = tokio::select! {
             answer = ctx.services.approver.request_with_feedback(
