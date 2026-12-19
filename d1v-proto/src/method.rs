@@ -637,13 +637,43 @@ pub enum ImportSource {
     ClaudeCode,
     /// Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]`.
     Codex,
+    /// OpenCode: the `session`, `message` and `part` tables of `opencode.db`.
+    OpenCode,
+    /// ZCode: the same tables in `~/.zcode/cli/db/db.sqlite`.
+    ZCode,
+    /// Pi: `~/.pi/agent/sessions/<folder>/*.jsonl`.
+    Pi,
+    /// Oh My Pi: `~/.omp/agent/sessions/<folder>/*.jsonl`.
+    OhMyPi,
+    /// Gemini CLI: `~/.gemini/tmp/<project>/chats/session-*.json[l]`.
+    GeminiCli,
+    /// GitHub Copilot CLI: `~/.copilot/session-state/<id>/events.jsonl`.
+    CopilotCli,
 }
 
 impl ImportSource {
+    /// Every source, in the order a client lists them.
+    pub const ALL: [ImportSource; 8] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::OpenCode,
+        Self::GeminiCli,
+        Self::CopilotCli,
+        Self::Pi,
+        Self::OhMyPi,
+        Self::ZCode,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude_code",
             Self::Codex => "codex",
+            Self::OpenCode => "open_code",
+            Self::ZCode => "z_code",
+            Self::Pi => "pi",
+            Self::OhMyPi => "oh_my_pi",
+            Self::GeminiCli => "gemini_cli",
+            Self::CopilotCli => "copilot_cli",
         }
     }
 
@@ -651,6 +681,12 @@ impl ImportSource {
         match self {
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
+            Self::OpenCode => "OpenCode",
+            Self::ZCode => "ZCode",
+            Self::Pi => "Pi",
+            Self::OhMyPi => "Oh My Pi",
+            Self::GeminiCli => "Gemini CLI",
+            Self::CopilotCli => "Copilot CLI",
         }
     }
 }

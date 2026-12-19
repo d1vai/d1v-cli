@@ -848,9 +848,9 @@ impl Rpc {
                 let source = params.source;
                 let lookup = home.clone();
                 let (paths, names) = blocking(move || {
-                    let paths: HashMap<String, PathBuf> = import::find(source, &lookup)
+                    let paths: HashMap<String, import::Found> = import::find(source, &lookup)
                         .into_iter()
-                        .map(|found| (found.source_id, found.path))
+                        .map(|found| (found.source_id.clone(), found))
                         .collect();
                     Ok((paths, import::names(source, &lookup)))
                 })
@@ -907,7 +907,7 @@ impl Rpc {
         params: &SessionsImportParams,
         source_id: &str,
         home: &Path,
-        paths: &HashMap<String, PathBuf>,
+        paths: &HashMap<String, import::Found>,
         names: &HashMap<String, String>,
         records: &HashMap<String, ImportRecord>,
     ) -> Result<ImportOutcome> {
@@ -931,16 +931,14 @@ impl Rpc {
         };
         let after = record.map(|record| record.cursor);
         let name = names.get(source_id).cloned();
-        let read_path = path.clone();
+        let found = path.clone();
         let conversation = blocking(move || {
-            import::read(source, &read_path, import::LIMIT, after, name.as_deref()).map_err(
-                |error| {
-                    CoreError::Other(format!("could not read {}: {error}", read_path.display()))
-                },
-            )
+            import::read(source, &found, import::LIMIT, after, name.as_deref()).map_err(|error| {
+                CoreError::Other(format!("could not read {}: {error}", found.path.display()))
+            })
         })
         .await?;
-        let source_mtime = import::mtime(&path);
+        let source_mtime = path.updated_at();
         let title = conversation
             .title_or_first_message()
             .filter(|title| !title.trim().is_empty())

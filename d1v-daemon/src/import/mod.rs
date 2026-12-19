@@ -14,10 +14,18 @@
 //! - Codex: `~/.codex/sessions/**/rollout-*.jsonl` read from the end, and older
 //!   `rollout-*.jsonl.zst` decompressed from the start; titles from
 //!   `~/.codex/session_index.jsonl`.
+//! - OpenCode and ZCode: SQLite databases (`sqlite_tools`).
+//! - Pi and Oh My Pi: `~/.pi/agent/sessions`, `~/.omp/agent/sessions` (`pi`).
+//! - Gemini CLI: `~/.gemini/tmp/<project>/chats` (`gemini`).
+//! - Copilot CLI: `~/.copilot/session-state` (`copilot`).
 
 pub mod claude_code;
 pub mod codex;
+mod copilot;
+mod gemini;
 mod lines;
+mod pi;
+mod sqlite_tools;
 
 use std::{
     collections::HashMap,
@@ -401,7 +409,36 @@ pub fn mtime(path: &Path) -> Millis {
 #[derive(Debug, Clone)]
 pub struct Found {
     pub source_id: String,
+    /// The file, or the database holding several conversations.
     pub path: PathBuf,
+    /// When the conversation last changed, when the source says (else the file's time).
+    pub updated: Option<Millis>,
+}
+
+impl Found {
+    pub fn updated_at(&self) -> Millis {
+        self.updated.unwrap_or_else(|| mtime(&self.path))
+    }
+}
+
+/// The text of a message `content`: a string, or the text parts of an array.
+pub(crate) fn text_of(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => text.clone(),
+        serde_json::Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| match part {
+                serde_json::Value::String(text) => Some(text.as_str()),
+                serde_json::Value::Object(_) => match part["type"].as_str() {
+                    None | Some("text") => part["text"].as_str(),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    }
 }
 
 /// Conversation files of `source` by id.
@@ -409,28 +446,41 @@ pub fn find(source: ImportSource, home: &Path) -> Vec<Found> {
     match source {
         ImportSource::ClaudeCode => claude_code::find(home),
         ImportSource::Codex => codex::find(home),
+        ImportSource::OpenCode => sqlite_tools::find(&sqlite_tools::open_code_db(home)),
+        ImportSource::ZCode => sqlite_tools::find(&sqlite_tools::zcode_db(home)),
+        ImportSource::Pi => pi::find(&pi::root_pi(home)),
+        ImportSource::OhMyPi => pi::find(&pi::root_omp(home)),
+        ImportSource::GeminiCli => gemini::find(home),
+        ImportSource::CopilotCli => copilot::find(home),
     }
 }
 
 /// Reads a conversation: the last `limit` messages after `after`.
 pub fn read(
     source: ImportSource,
-    path: &Path,
+    found: &Found,
     limit: usize,
     after: Option<Millis>,
     name: Option<&str>,
 ) -> std::io::Result<Conversation> {
+    let path = found.path.as_path();
     match source {
         ImportSource::ClaudeCode => claude_code::read(path, limit, after),
         ImportSource::Codex => codex::read(path, limit, after, name),
+        ImportSource::OpenCode | ImportSource::ZCode => {
+            sqlite_tools::read(path, &found.source_id, limit, after)
+        }
+        ImportSource::Pi | ImportSource::OhMyPi => pi::read(path, limit, after),
+        ImportSource::GeminiCli => gemini::read(path, limit, after),
+        ImportSource::CopilotCli => copilot::read(path, limit, after),
     }
 }
 
 /// Thread names the source keeps apart from its files.
 pub fn names(source: ImportSource, home: &Path) -> HashMap<String, String> {
     match source {
-        ImportSource::ClaudeCode => HashMap::new(),
         ImportSource::Codex => codex::names(home),
+        _ => HashMap::new(),
     }
 }
 
@@ -477,7 +527,7 @@ fn candidate(
     names: &HashMap<String, String>,
     record: Option<&ImportRecord>,
 ) -> Option<ImportCandidate> {
-    let updated_at = mtime(&file.path);
+    let updated_at = file.updated_at();
     let name = names.get(&file.source_id).map(String::as_str);
     let summary = match source {
         ImportSource::ClaudeCode => claude_code::read(&file.path, 0, None).ok()?,
@@ -487,6 +537,16 @@ fn candidate(
                 return None;
             }
             head.title = name.map(str::to_string).or(head.title_or_first_message());
+            head
+        }
+        // The other sources hold small conversations: the first messages give the title
+        // when the source names none.
+        _ => {
+            let mut head = read(source, file, 1, None, None).ok()?;
+            if head.messages.is_empty() && head.title.is_none() {
+                return None;
+            }
+            head.title = head.title.take().or(head.title_or_first_message());
             head
         }
     };
@@ -509,7 +569,7 @@ fn candidate(
         if updated_at <= record.source_mtime {
             return 0;
         }
-        read(source, &file.path, LIMIT, Some(record.cursor), name)
+        read(source, file, LIMIT, Some(record.cursor), name)
             .map_or(0, |conversation| importable(&conversation.messages))
     });
     Some(ImportCandidate {
@@ -632,7 +692,7 @@ mod tests {
             return;
         };
         let home = PathBuf::from(home);
-        for source in [ImportSource::ClaudeCode, ImportSource::Codex] {
+        for source in ImportSource::ALL {
             let started = std::time::Instant::now();
             let candidates = scan(source, &home, &HashMap::new());
             println!(
@@ -657,7 +717,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let conversation = read(
                     source,
-                    &file.path,
+                    file,
                     LIMIT,
                     None,
                     names.get(&file.source_id).map(String::as_str),

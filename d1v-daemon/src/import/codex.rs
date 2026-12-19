@@ -74,6 +74,7 @@ fn walk(dir: &Path, depth: usize, found: &mut Vec<Found>) {
         found.push(Found {
             source_id: stem[stem.len() - 36..].to_string(),
             path,
+            updated: None,
         });
     }
 }

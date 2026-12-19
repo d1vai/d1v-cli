@@ -53,6 +53,7 @@ pub fn find(home: &Path) -> Vec<Found> {
                 found.push(Found {
                     source_id: stem.to_string(),
                     path,
+                    updated: None,
                 });
             }
         }
