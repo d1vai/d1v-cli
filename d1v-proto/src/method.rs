@@ -187,6 +187,23 @@ pub struct EventsSubscribeParams {
     pub session_id: Option<SessionId>,
     #[serde(default)]
     pub after_seq: u64,
+    /// With `after_seq` 0: replay only about this many of the latest events instead of the
+    /// whole log, starting at the beginning of a turn (never in the middle of one). The
+    /// result says where the replay begins; older events come from `events.list` with
+    /// `before_seq`. Ignored when `after_seq` is not 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tail: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EventsSubscribeResult {
+    /// Sequence number of the first event replayed, or the one the next event will have when
+    /// nothing was replayed. A client that had no events yet starts its log there.
+    #[serde(default)]
+    pub from_seq: u64,
+    /// Events of the session exist before `from_seq`.
+    #[serde(default)]
+    pub has_earlier: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -194,6 +211,11 @@ pub struct EventsListParams {
     pub session_id: SessionId,
     #[serde(default)]
     pub after_seq: u64,
+    /// Instead of `after_seq`: the latest events before this sequence number (a page of
+    /// history), oldest first and starting at the beginning of a turn. `has_more` then says
+    /// whether even earlier events exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_seq: Option<u64>,
     /// Capped by the daemon at 500.
     #[serde(default)]
     pub limit: u32,

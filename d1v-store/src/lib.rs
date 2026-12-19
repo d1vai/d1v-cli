@@ -582,6 +582,8 @@ const SQL_EVENTS: &str = "SELECT session_id, seq, at, agent_path, body FROM even
 // Without statistics the planner prefers walking the primary key, which avoids the
 // sort but reads every event of the session (bodies included); the index holds only
 // the tool events, so it is forced.
+const SQL_EVENTS_BEFORE: &str = "SELECT session_id, seq, at, agent_path, body FROM events
+     WHERE session_id = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3";
 const SQL_OPEN_TOOL_CALLS: &str = "SELECT c.turn_id, c.call_id
      FROM events c INDEXED BY events_kind_call
      WHERE c.session_id = ?1 AND c.kind = 'tool_call' AND c.call_id IS NOT NULL
@@ -1234,6 +1236,24 @@ impl EventLog for SqliteStore {
                 .query_map(params![session_id, after_seq as i64, limit], event_row)
                 .map_err(db)?;
             rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
+    }
+
+    fn events_before(&self, session_id: &str, before_seq: u64, limit: u32) -> Result<Vec<Event>> {
+        let before = if before_seq == 0 {
+            i64::MAX
+        } else {
+            before_seq as i64
+        };
+        let limit: i64 = if limit == 0 { -1 } else { limit as i64 };
+        self.read(|conn| {
+            let mut stmt = conn.prepare_cached(SQL_EVENTS_BEFORE).map_err(db)?;
+            let rows = stmt
+                .query_map(params![session_id, before, limit], event_row)
+                .map_err(db)?;
+            let mut events = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)?;
+            events.reverse();
+            Ok(events)
         })
     }
 

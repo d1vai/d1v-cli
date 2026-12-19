@@ -2707,3 +2707,84 @@ async fn rewinds_and_compactions_compose_in_either_order() {
     );
     fx.daemon.shutdown(true).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_session_opens_at_its_latest_turns_and_pages_back_by_turn() {
+    let mut fx = composer_fixture().await;
+    let id = create_session(&mut fx.client, &fx.project, "Long", "ask").await;
+    for index in 0..8 {
+        send_and_finish(&mut fx.client, &id, &format!("question {index}")).await;
+    }
+    let all = all_events(&mut fx.client, &id).await;
+    let is_user = |event: &Value| event["type"] == "message" && event["source"]["kind"] == "user";
+
+    // Without a tail the whole log replays and nothing is earlier.
+    let full = fx
+        .client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(full["from_seq"], 1, "{full}");
+    assert_eq!(full["has_earlier"], false);
+
+    // A tail replays from the start of a turn, never in the middle of one.
+    let want = all.len() / 3;
+    let tail = fx
+        .client
+        .call("events.subscribe", json!({"session_id": id, "tail": want}))
+        .await
+        .unwrap();
+    let from = tail["from_seq"].as_u64().unwrap();
+    assert!(from > 1 && tail["has_earlier"] == true, "{tail}");
+    assert!(
+        is_user(&all[from as usize - 1]),
+        "starts at a user message: {tail}"
+    );
+    assert!(
+        all.len() - (from as usize - 1) <= want,
+        "no more than asked: {tail}"
+    );
+
+    // Pages of history, back to the first event: together exactly the log, in order, each
+    // starting a turn.
+    let mut before = from;
+    let mut pages: Vec<Vec<Value>> = Vec::new();
+    loop {
+        let page = fx
+            .client
+            .call(
+                "events.list",
+                json!({"session_id": id, "before_seq": before, "limit": want}),
+            )
+            .await
+            .unwrap();
+        let events = page["events"].as_array().unwrap().clone();
+        assert!(!events.is_empty(), "{page}");
+        assert!(
+            is_user(&events[0]),
+            "a page starts at a turn: {}",
+            events[0]
+        );
+        assert!(events.last().unwrap()["seq"].as_u64().unwrap() < before);
+        before = events[0]["seq"].as_u64().unwrap();
+        let more = page["has_more"] == true;
+        pages.push(events);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(before, 1, "the last page reaches the start of the log");
+    let mut joined: Vec<Value> = pages.into_iter().rev().flatten().collect();
+    joined.extend(all[from as usize - 1..].iter().cloned());
+    assert_eq!(joined, all);
+
+    // An empty session has nothing to replay.
+    let empty = create_session(&mut fx.client, &fx.project, "Empty", "ask").await;
+    let none = fx
+        .client
+        .call("events.subscribe", json!({"session_id": empty, "tail": 50}))
+        .await
+        .unwrap();
+    assert_eq!(none["from_seq"], 1);
+    assert_eq!(none["has_earlier"], false);
+}

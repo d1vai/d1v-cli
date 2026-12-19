@@ -14,16 +14,16 @@ use d1v_core::{
 use d1v_proto::{
     AccountSetDefaultEnvParams, ApprovalsRespondParams, CommandsExpandParams, CommandsExpandResult,
     CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
-    EventsListParams, EventsListResult, EventsSubscribeParams, FilesSearchParams, GrantsListResult,
-    GrantsRevokeParams, HelloParams, HelloResult, ImportOutcome, ImportScanParams,
-    ImportScanResult, ImportSource, ImportStatus, InboxEntry, InboxItemRef, InboxListResult,
-    MessageSource, Millis, ModelsListParams, PROTOCOL_VERSION, PermissionPreset,
-    ProvidersRegisterParams, ProvidersRemoveParams, ProvidersSaveParams, ProvidersSaveResult,
-    ProvidersTestParams, SessionInfo, SessionRef, SessionState, SessionsCreateParams,
-    SessionsForkParams, SessionsGetResult, SessionsImportParams, SessionsImportResult,
-    SessionsListParams, SessionsListResult, SessionsRewindParams, SessionsSendParams,
-    SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult,
-    TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
+    EventsListParams, EventsListResult, EventsSubscribeParams, EventsSubscribeResult,
+    FilesSearchParams, GrantsListResult, GrantsRevokeParams, HelloParams, HelloResult,
+    ImportOutcome, ImportScanParams, ImportScanResult, ImportSource, ImportStatus, InboxEntry,
+    InboxItemRef, InboxListResult, MessageSource, Millis, ModelsListParams, PROTOCOL_VERSION,
+    PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams, ProvidersSaveParams,
+    ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef, SessionState,
+    SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsImportParams,
+    SessionsImportResult, SessionsListParams, SessionsListResult, SessionsRewindParams,
+    SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams,
+    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -164,6 +164,67 @@ impl Rpc {
         return d1v_core::paths::simplify_verbatim(dir.canonicalize().unwrap_or(dir));
         #[cfg(not(windows))]
         dir.canonicalize().unwrap_or(dir)
+    }
+}
+
+/// Most events a tail is stretched to, looking for the start of a turn.
+const TAIL_CAP: usize = 5_000;
+
+/// The latest `want` events before `before` (0: of the whole log), oldest first, cut so the
+/// first one starts a turn: a user message right after a finished turn, or the first event
+/// of the log. A turn is never split, so the rows built from the events are complete. When
+/// no turn starts inside the window it is stretched backwards, up to [`TAIL_CAP`] events.
+fn tail_events(
+    store: &dyn d1v_core::Store,
+    session_id: &str,
+    before: u64,
+    want: usize,
+) -> Result<Vec<d1v_proto::Event>> {
+    use d1v_proto::EventBody;
+    let starts_turn = |events: &[d1v_proto::Event], index: usize| -> bool {
+        let user = matches!(
+            &events[index].body,
+            EventBody::Message {
+                source: MessageSource::User | MessageSource::RemoteUser,
+                ..
+            }
+        );
+        if !user {
+            return false;
+        }
+        // Back over what can sit between turns (notes, summaries) to the end of the last
+        // turn, or to the start of the log; unknown when the window begins before that.
+        let mut back = index;
+        while let Some(prev) = back.checked_sub(1) {
+            match events[prev].body {
+                EventBody::TurnFinished { .. } => return true,
+                EventBody::Message { .. }
+                | EventBody::Compacted { .. }
+                | EventBody::TaskNote { .. }
+                | EventBody::Rewound { .. } => back = prev,
+                _ => return false,
+            }
+        }
+        events[0].seq == 1
+    };
+    let mut events = store.events_before(session_id, before, want as u32)?;
+    loop {
+        // The earliest turn start inside the window (its first event counts only when it is
+        // the start of the log: the one before it is not known).
+        if let Some(cut) = (0..events.len()).find(|&index| starts_turn(&events, index)) {
+            events.drain(..cut);
+            return Ok(events);
+        }
+        let first = events.first().map_or(0, |event| event.seq);
+        if first <= 1 || events.len() >= TAIL_CAP {
+            return Ok(events);
+        }
+        let mut more = store.events_before(session_id, first, 200)?;
+        if more.is_empty() {
+            return Ok(events);
+        }
+        more.append(&mut events);
+        events = more;
     }
 }
 
@@ -460,13 +521,33 @@ impl Rpc {
                 // Subscribe before replaying: an event appended in between arrives twice
                 // and the client drops the duplicate by sequence number.
                 conn.subscribe(params.session_id.as_deref());
+                let mut result = EventsSubscribeResult {
+                    from_seq: params.after_seq + 1,
+                    has_earlier: false,
+                };
                 if let Some(session_id) = &params.session_id {
                     store.session(session_id)?;
-                    for event in store.events(session_id, params.after_seq, 0)? {
+                    let events = match params.tail.filter(|_| params.after_seq == 0) {
+                        // The latest turns first: a client opening a long session shows the
+                        // end at once and asks for the rest when the reader scrolls up.
+                        Some(tail) => {
+                            let store = store.clone();
+                            let id = session_id.clone();
+                            let events = blocking(move || {
+                                tail_events(&*store, &id, 0, tail.max(1) as usize)
+                            })
+                            .await?;
+                            result.from_seq = events.first().map_or(1, |event| event.seq);
+                            result.has_earlier = result.from_seq > 1;
+                            events
+                        }
+                        None => store.events(session_id, params.after_seq, 0)?,
+                    };
+                    for event in events {
                         conn.notify(notifications::EVENT, &event);
                     }
                 }
-                reply(json!({}))
+                reply(result)
             }
             methods::EVENTS_LIST => {
                 let params: EventsListParams = parse(params)?;
@@ -474,6 +555,16 @@ impl Rpc {
                     0 => EVENTS_PAGE_LIMIT,
                     limit => limit.min(EVENTS_PAGE_LIMIT),
                 };
+                if let Some(before) = params.before_seq {
+                    // A page of history: the latest events before `before`, from the start of
+                    // a turn.
+                    let store = store.clone();
+                    let id = params.session_id.clone();
+                    let events =
+                        blocking(move || tail_events(&*store, &id, before, limit as usize)).await?;
+                    let has_more = events.first().is_some_and(|event| event.seq > 1);
+                    return reply(EventsListResult { events, has_more });
+                }
                 let mut events = store.events(&params.session_id, params.after_seq, limit + 1)?;
                 let has_more = events.len() as u32 > limit;
                 events.truncate(limit as usize);

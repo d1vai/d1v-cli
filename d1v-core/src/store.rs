@@ -120,6 +120,17 @@ pub trait EventLog {
     ) -> Result<Event>;
     /// Events with `seq > after_seq`, oldest first. `limit` 0 means no limit.
     fn events(&self, session_id: &str, after_seq: u64, limit: u32) -> Result<Vec<Event>>;
+    /// Up to `limit` events with `seq < before_seq`, the latest of them, oldest first.
+    /// `before_seq` 0 means from the end of the log.
+    fn events_before(&self, session_id: &str, before_seq: u64, limit: u32) -> Result<Vec<Event>> {
+        let all = self.events(session_id, 0, 0)?;
+        let end = all
+            .iter()
+            .position(|event| before_seq != 0 && event.seq >= before_seq)
+            .unwrap_or(all.len());
+        let start = end.saturating_sub(limit as usize);
+        Ok(all[start..end].to_vec())
+    }
     /// Appends several events with consecutive sequence numbers. Implementations that
     /// can should do it in one transaction.
     fn append_event_batch(
