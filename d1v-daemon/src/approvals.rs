@@ -16,6 +16,26 @@ use tokio::sync::oneshot;
 
 use crate::hub::Hub;
 
+/// What `approvals.respond` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalReply {
+    Answered,
+    /// Resolved before: this answer changed nothing.
+    AlreadyAnswered,
+    /// Never resolved and no longer waiting (the daemon restarted or the turn ended).
+    Expired,
+}
+
+impl ApprovalReply {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::AlreadyAnswered => "already_answered",
+            Self::Expired => "expired",
+        }
+    }
+}
+
 struct Pending {
     session_id: String,
     approval: Approval,
@@ -39,6 +59,27 @@ impl Approvals {
         })
     }
 
+    /// What an answer to an approval that is no longer waiting means, from the session log:
+    /// `Some(AlreadyAnswered)` when it was resolved (a second click, another client was
+    /// first), `Some(Expired)` when it was requested but never resolved (the daemon
+    /// restarted, the turn ended), `None` when this session never asked it.
+    fn gone(&self, session_id: &str, approval_id: &str) -> Option<ApprovalReply> {
+        let events = self.store.events(session_id, 0, 0).ok()?;
+        let mut asked = false;
+        for event in &events {
+            match &event.body {
+                EventBody::ApprovalRequested { approval, .. } if approval.id == approval_id => {
+                    asked = true;
+                }
+                EventBody::ApprovalResolved {
+                    approval_id: id, ..
+                } if id == approval_id => return Some(ApprovalReply::AlreadyAnswered),
+                _ => {}
+            }
+        }
+        asked.then_some(ApprovalReply::Expired)
+    }
+
     /// A client's answer. Remote users cannot answer approvals marked `local_only`.
     /// `feedback` goes with a rejection (spec 7.2): with it the model is told what to do
     /// instead and the turn goes on; without it the turn ends. It is ignored otherwise.
@@ -49,19 +90,24 @@ impl Approvals {
         decision: Decision,
         by: MessageSource,
         feedback: Option<String>,
-    ) -> Result<()> {
+    ) -> Result<ApprovalReply> {
         if !by.can_authorize() {
             return Err(CoreError::Denied(
                 "only the user can answer an approval".into(),
             ));
         }
         let mut pending = self.pending.lock().unwrap();
-        let Some(entry) = pending.get(approval_id) else {
-            return Err(CoreError::NotFound(format!("approval {approval_id}")));
-        };
-        if entry.session_id != session_id {
-            return Err(CoreError::NotFound(format!("approval {approval_id}")));
+        let waiting = pending
+            .get(approval_id)
+            .is_some_and(|entry| entry.session_id == session_id);
+        if !waiting {
+            drop(pending);
+            // Answering twice, or after a restart, is not an error: say what happened.
+            return self
+                .gone(session_id, approval_id)
+                .ok_or_else(|| CoreError::NotFound(format!("approval {approval_id}")));
         }
+        let entry = pending.get(approval_id).expect("checked above");
         if entry.approval.local_only && by == MessageSource::RemoteUser && decision.allows() {
             return Err(CoreError::Denied(
                 "this must be confirmed on the Mac itself".into(),
@@ -72,7 +118,7 @@ impl Approvals {
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty() && decision == Decision::Reject);
         let _ = entry.answer.send((decision, by, feedback));
-        Ok(())
+        Ok(ApprovalReply::Answered)
     }
 
     /// Cancels everything a session is waiting on, when its turn is interrupted.
@@ -191,5 +237,91 @@ impl Approver for Approvals {
             },
         );
         ApprovalAnswer { decision, feedback }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use d1v_core::{NewSession, Paths};
+    use d1v_store::SqliteStore;
+
+    use super::*;
+
+    fn approval(id: &str) -> Approval {
+        Approval {
+            id: id.into(),
+            call_id: "call".into(),
+            tool: "shell".into(),
+            summary: "run".into(),
+            subject: "ls".into(),
+            diff: None,
+            grant_pattern: None,
+            local_only: false,
+            unsandboxed: false,
+        }
+    }
+
+    /// An approval the log says was asked but never resolved (the daemon restarted while
+    /// it waited) is `expired`; one resolved is `already_answered`; a stranger is not found.
+    #[test]
+    fn answers_to_approvals_that_are_gone_say_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&Paths::new(dir.path())).unwrap());
+        let session = store.create_session(NewSession::default()).unwrap();
+        let main = vec!["main".to_string()];
+        for body in [
+            EventBody::ApprovalRequested {
+                turn_id: "t".into(),
+                approval: approval("apr_lost"),
+            },
+            EventBody::ApprovalRequested {
+                turn_id: "t".into(),
+                approval: approval("apr_done"),
+            },
+            EventBody::ApprovalResolved {
+                approval_id: "apr_done".into(),
+                decision: Decision::AllowOnce,
+                by: Some(MessageSource::User),
+                feedback: None,
+            },
+        ] {
+            store.append_event(&session.id, &main, body).unwrap();
+        }
+        let approvals = Approvals::new(store, Hub::new(), Duration::from_secs(1));
+        let respond = |id: &str| {
+            approvals.respond(
+                &session.id,
+                id,
+                Decision::AllowOnce,
+                MessageSource::User,
+                None,
+            )
+        };
+        assert_eq!(respond("apr_lost").unwrap(), ApprovalReply::Expired);
+        assert_eq!(respond("apr_done").unwrap(), ApprovalReply::AlreadyAnswered);
+        // Repeating it changes nothing.
+        assert_eq!(respond("apr_done").unwrap(), ApprovalReply::AlreadyAnswered);
+        assert!(matches!(respond("apr_none"), Err(CoreError::NotFound(_))));
+        // Another session's approval id is not this session's.
+        let other = store_other(&approvals);
+        assert!(
+            approvals
+                .respond(
+                    &other,
+                    "apr_lost",
+                    Decision::AllowOnce,
+                    MessageSource::User,
+                    None
+                )
+                .is_err()
+        );
+    }
+
+    fn store_other(approvals: &Approvals) -> String {
+        approvals
+            .store
+            .create_session(NewSession::default())
+            .unwrap()
+            .id
     }
 }

@@ -481,14 +481,15 @@ impl Rpc {
             }
             methods::APPROVALS_RESPOND => {
                 let params: ApprovalsRespondParams = parse(params)?;
-                self.approvals.respond(
+                let status = self.approvals.respond(
                     &params.session_id,
                     &params.approval_id,
                     params.decision,
                     source_of(conn),
                     params.feedback,
                 )?;
-                reply(json!({}))
+                // Older clients ignore the body; newer ones drop a stale card on `expired`.
+                reply(json!({"status": status.as_str()}))
             }
             methods::TASKS_LIST => {
                 let params: TasksListParams = parse(params)?;

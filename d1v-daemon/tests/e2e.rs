@@ -337,6 +337,26 @@ async fn a_turn_asks_before_running_a_command_and_reports_back() {
     assert_eq!(result["status"], "ok", "{result}");
     let finished = fx.client.event("turn_finished").await;
     assert_eq!(finished["outcome"], "completed");
+    // A second click, or another client answering late, is told so instead of failing;
+    // an id this session never asked is still not found.
+    let again = fx
+        .client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": asked["approval"]["id"], "decision": "allow_once"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["status"], "already_answered", "{again}");
+    let unknown = fx
+        .client
+        .call(
+            "approvals.respond",
+            json!({"session_id": id, "approval_id": "apr_never", "decision": "allow_once"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(unknown["code"], "not_found", "{unknown}");
     assert_eq!(
         std::fs::read_to_string(fx.project.join("out.txt"))
             .unwrap()
