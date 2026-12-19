@@ -771,3 +771,201 @@ async fn models_list_and_the_project_environment() {
     println!("env.status example: {status:#}");
     fx.daemon.shutdown(true).await;
 }
+
+// ---------------------------------------------------------------------------------------
+// Importing conversations from other agents
+
+fn transcript_line(kind: &str, text: &str, at: &str, cwd: &Path) -> String {
+    let message = if kind == "user" {
+        json!({"role": "user", "content": text})
+    } else {
+        json!({"role": "assistant", "model": "m", "content": [{"type": "text", "text": text}]})
+    };
+    format!(
+        "{}\n",
+        json!({"type": kind, "isSidechain": false, "message": message, "timestamp": at,
+               "cwd": cwd.to_string_lossy(), "gitBranch": "main"})
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn imported_conversations_continue_and_import_only_what_is_new() {
+    let model = fake_model(vec![text_reply("Continuing.")]).await;
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let project_dir = d1v_core::paths::simplify_verbatim(project.path().canonicalize().unwrap());
+    let daemon_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        daemon_home.path().join("providers.json"),
+        json!({"default":"fake","profiles":[{"id":"fake","name":"Fake","base_url": model.base(),
+            "protocol":"chat","api_key":"k","models":["fake-model"]}]})
+        .to_string(),
+    )
+    .unwrap();
+    let folder = home.path().join(".claude/projects/-work-app");
+    std::fs::create_dir_all(folder.join("abc/subagents")).unwrap();
+    let file = folder.join("abc.jsonl");
+    let mut lines = String::new();
+    for index in 0..12 {
+        lines.push_str(&transcript_line(
+            "user",
+            &format!("question {index}"),
+            &format!("2026-12-01T10:{index:02}:00Z"),
+            &project_dir,
+        ));
+        lines.push_str(&transcript_line(
+            "assistant",
+            &format!("answer {index}"),
+            &format!("2026-12-01T10:{index:02}:30Z"),
+            &project_dir,
+        ));
+    }
+    lines.push_str(&format!(
+        "{}\n",
+        json!({"type":"custom-title","customTitle":"Build the app","sessionId":"abc"})
+    ));
+    std::fs::write(&file, &lines).unwrap();
+    std::fs::write(folder.join("abc/subagents/agent-1.jsonl"), &lines).unwrap();
+
+    let daemon = Daemon::start(DaemonConfig {
+        paths: Paths::new(daemon_home.path()),
+        default_model: "fake-model".into(),
+        user_home: Some(home.path().to_path_buf()),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut client = Client::connect(&daemon.paths.endpoint()).await;
+
+    let scan = client
+        .call("sessions.import_scan", json!({"source": "claude_code"}))
+        .await
+        .unwrap();
+    let candidates = scan["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "{scan}");
+    assert_eq!(candidates[0]["source_id"], "abc");
+    assert_eq!(candidates[0]["title"], "Build the app");
+    assert!(candidates[0].get("session_id").is_none());
+
+    let imported = client
+        .call(
+            "sessions.import",
+            json!({"source": "claude_code", "source_ids": ["abc", "missing"]}),
+        )
+        .await
+        .unwrap();
+    let results = imported["results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "created", "{imported}");
+    assert_eq!(results[0]["messages"], 20);
+    assert_eq!(results[1]["status"], "failed");
+    let id = results[0]["session_id"].as_str().unwrap().to_string();
+    let session = client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(session["session"]["title"], "Build the app");
+    assert_eq!(
+        session["session"]["cwd"],
+        project_dir.to_string_lossy().as_ref()
+    );
+
+    // The conversation continues: the model sees the imported exchanges.
+    client
+        .call("events.subscribe", json!({"session_id": id}))
+        .await
+        .unwrap();
+    client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "And now?"}),
+        )
+        .await
+        .unwrap();
+    // Subscribing replays the imported turns first: wait for the new one.
+    let mut asked = false;
+    let frames = client
+        .notes_until(|frame| {
+            asked |= frame["params"]["text"] == "And now?";
+            asked && is_event(frame, "turn_finished")
+        })
+        .await;
+    let request = model
+        .requests
+        .lock()
+        .unwrap()
+        .last()
+        .cloned()
+        .unwrap_or_else(|| panic!("no model request; saw {frames:#?}"));
+    let sent = request["messages"].to_string();
+    assert!(
+        sent.contains("question 2") && sent.contains("answer 11"),
+        "{sent}"
+    );
+    assert!(
+        !sent.contains("question 1\""),
+        "only the last 20 messages: {sent}"
+    );
+
+    // Nothing new: unchanged, and the scan says so.
+    let again = client
+        .call(
+            "sessions.import",
+            json!({"source": "claude_code", "source_ids": ["abc"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(again["results"][0]["status"], "unchanged", "{again}");
+
+    // Two new messages at the source: only those are appended, to the same session.
+    let mut more = lines.clone();
+    more.push_str(&transcript_line(
+        "user",
+        "question 12",
+        "2026-12-02T09:00:00Z",
+        &project_dir,
+    ));
+    more.push_str(&transcript_line(
+        "assistant",
+        "answer 12",
+        "2026-12-02T09:00:30Z",
+        &project_dir,
+    ));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    std::fs::write(&file, more).unwrap();
+    let scan = client
+        .call("sessions.import_scan", json!({"source": "claude_code"}))
+        .await
+        .unwrap();
+    assert_eq!(scan["candidates"][0]["session_id"], id.as_str());
+    assert_eq!(scan["candidates"][0]["new_messages"], 2, "{scan}");
+    let update = client
+        .call(
+            "sessions.import",
+            json!({"source": "claude_code", "source_ids": ["abc"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(update["results"][0]["status"], "updated", "{update}");
+    assert_eq!(update["results"][0]["session_id"], id.as_str());
+    assert_eq!(update["results"][0]["messages"], 2);
+    let events = client
+        .call("events.list", json!({"session_id": id}))
+        .await
+        .unwrap();
+    let texts: Vec<String> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "message" && event["source"]["kind"] == "user")
+        .map(|event| event["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|text| text.as_str() == "question 11")
+            .count(),
+        1
+    );
+    assert_eq!(texts.last().map(String::as_str), Some("question 12"));
+    daemon.shutdown(true).await;
+}

@@ -1,22 +1,29 @@
 //! Client → daemon requests.
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use d1v_agent::title::PLACEHOLDER_TITLE;
 use d1v_core::{
-    CoreError, MessageExtras, NewSession, Paths, Result, Services, SessionPatch, TaskFilter, new_id,
+    CoreError, ImportRecord, MessageExtras, NewSession, Paths, Result, Services, SessionPatch,
+    TaskFilter, new_id, now_ms,
 };
 use d1v_proto::{
     AccountSetDefaultEnvParams, ApprovalsRespondParams, CommandsExpandParams, CommandsExpandResult,
     CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
     EventsListParams, EventsListResult, EventsSubscribeParams, FilesSearchParams, GrantsListResult,
-    GrantsRevokeParams, HelloParams, HelloResult, InboxEntry, InboxItemRef, InboxListResult,
-    MessageSource, ModelsListParams, PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams,
-    ProvidersRemoveParams, ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams,
-    SessionInfo, SessionRef, SessionState, SessionsCreateParams, SessionsForkParams,
-    SessionsGetResult, SessionsListParams, SessionsListResult, SessionsRewindParams,
-    SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams,
-    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
+    GrantsRevokeParams, HelloParams, HelloResult, ImportOutcome, ImportScanParams,
+    ImportScanResult, ImportSource, ImportStatus, InboxEntry, InboxItemRef, InboxListResult,
+    MessageSource, Millis, ModelsListParams, PROTOCOL_VERSION, PermissionPreset,
+    ProvidersRegisterParams, ProvidersRemoveParams, ProvidersSaveParams, ProvidersSaveResult,
+    ProvidersTestParams, SessionInfo, SessionRef, SessionState, SessionsCreateParams,
+    SessionsForkParams, SessionsGetResult, SessionsImportParams, SessionsImportResult,
+    SessionsListParams, SessionsListResult, SessionsRewindParams, SessionsSendParams,
+    SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult,
+    TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -27,6 +34,7 @@ use crate::{
     external::Externals,
     files::FileIndex,
     hub::Conn,
+    import,
     models::Models,
     titles::git_meta,
     worktree::{self, Removal},
@@ -134,6 +142,8 @@ const DISPATCHED: &[&str] = &[
     methods::INBOX_LIST,
     methods::INBOX_CANCEL,
     methods::INBOX_PROMOTE,
+    methods::SESSIONS_IMPORT_SCAN,
+    methods::SESSIONS_IMPORT,
 ];
 
 /// The methods this daemon dispatches, sorted, as sent in `hello`.
@@ -722,8 +732,212 @@ impl Rpc {
                 self.control.wake(&params.session_id);
                 reply(InboxEntry::from(item))
             }
+            methods::SESSIONS_IMPORT_SCAN => {
+                let params: ImportScanParams = parse(params)?;
+                let home = self.import_home()?;
+                let records = self.live_imports(params.source)?;
+                let source = params.source;
+                let candidates =
+                    blocking(move || Ok(import::scan(source, &home, &records))).await?;
+                reply(ImportScanResult { candidates })
+            }
+            methods::SESSIONS_IMPORT => {
+                let params: SessionsImportParams = parse(params)?;
+                let home = self.import_home()?;
+                let records = self.live_imports(params.source)?;
+                let source = params.source;
+                let lookup = home.clone();
+                let (paths, names) = blocking(move || {
+                    let paths: HashMap<String, PathBuf> = import::find(source, &lookup)
+                        .into_iter()
+                        .map(|found| (found.source_id, found.path))
+                        .collect();
+                    Ok((paths, import::names(source, &lookup)))
+                })
+                .await?;
+                let mut results = Vec::with_capacity(params.source_ids.len());
+                for source_id in &params.source_ids {
+                    let outcome = self
+                        .import_one(&params, source_id, &home, &paths, &names, &records)
+                        .await
+                        .unwrap_or_else(|error| ImportOutcome {
+                            source_id: source_id.clone(),
+                            status: ImportStatus::Failed,
+                            session_id: None,
+                            messages: 0,
+                            error: Some(error.to_string()),
+                        });
+                    results.push(outcome);
+                }
+                reply(SessionsImportResult { results })
+            }
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
+    }
+}
+
+impl Rpc {
+    /// The home folder other agents keep their conversations in.
+    fn import_home(&self) -> Result<PathBuf> {
+        self.user_home
+            .clone()
+            .ok_or_else(|| CoreError::Invalid("the home folder is unknown".into()))
+    }
+
+    /// Earlier imports from `source` whose session is still there, by source id. An
+    /// archived session counts as gone: importing again starts a new one.
+    fn live_imports(&self, source: ImportSource) -> Result<HashMap<String, ImportRecord>> {
+        let store = &self.services.store;
+        Ok(store
+            .imports(source.as_str())?
+            .into_iter()
+            .filter(|record| {
+                store
+                    .session(&record.session_id)
+                    .is_ok_and(|session| session.state != SessionState::Archived)
+            })
+            .map(|record| (record.source_id.clone(), record))
+            .collect())
+    }
+
+    /// Imports one conversation: a new session, or what is new since the last import
+    /// appended to its session.
+    async fn import_one(
+        &self,
+        params: &SessionsImportParams,
+        source_id: &str,
+        home: &Path,
+        paths: &HashMap<String, PathBuf>,
+        names: &HashMap<String, String>,
+        records: &HashMap<String, ImportRecord>,
+    ) -> Result<ImportOutcome> {
+        let store = self.services.store.clone();
+        let source = params.source;
+        let path = paths.get(source_id).cloned().ok_or_else(|| {
+            CoreError::NotFound(format!("{} conversation {source_id}", source.label()))
+        })?;
+        let record = records.get(source_id);
+        let existing = match record {
+            Some(record) => {
+                let session = store.session(&record.session_id)?;
+                if matches!(session.state, SessionState::Running | SessionState::Waiting) {
+                    return Err(CoreError::Conflict(
+                        "its session is busy; import again when it is idle".into(),
+                    ));
+                }
+                Some(session)
+            }
+            None => None,
+        };
+        let after = record.map(|record| record.cursor);
+        let name = names.get(source_id).cloned();
+        let read_path = path.clone();
+        let conversation = blocking(move || {
+            import::read(source, &read_path, import::LIMIT, after, name.as_deref()).map_err(
+                |error| {
+                    CoreError::Other(format!("could not read {}: {error}", read_path.display()))
+                },
+            )
+        })
+        .await?;
+        let source_mtime = import::mtime(&path);
+        let title = conversation
+            .title_or_first_message()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| format!("{} conversation", source.label()));
+        let count = import::importable(&conversation.messages);
+        let save = |session_id: &str, cursor: Millis| {
+            store.save_import(&ImportRecord {
+                source: source.as_str().to_string(),
+                source_id: source_id.to_string(),
+                session_id: session_id.to_string(),
+                cursor,
+                source_mtime,
+                imported_at: now_ms(),
+            })
+        };
+        if count == 0 {
+            return match (existing, record) {
+                (Some(session), Some(record)) => {
+                    save(&session.id, record.cursor)?;
+                    Ok(ImportOutcome {
+                        source_id: source_id.to_string(),
+                        status: ImportStatus::Unchanged,
+                        session_id: Some(session.id),
+                        messages: 0,
+                        error: None,
+                    })
+                }
+                _ => Err(CoreError::Invalid(
+                    "nothing to import: no messages from the user with a reply".into(),
+                )),
+            };
+        }
+        let note = import::note(source, &title, count, existing.is_some());
+        let (events, cursor, count) = import::events(&conversation.messages, note);
+        let (session, status) = match existing {
+            Some(session) => (session, ImportStatus::Updated),
+            None => {
+                let cwd = conversation
+                    .cwd
+                    .clone()
+                    .filter(|cwd| Path::new(cwd).is_absolute() && Path::new(cwd).is_dir())
+                    .unwrap_or_else(|| home.to_string_lossy().into_owned());
+                let meta = git_meta(Path::new(&cwd));
+                let session = store.create_session(NewSession {
+                    title: title.replace(['\n', '\r'], " "),
+                    title_source: TitleSource::User,
+                    project_root: meta.project_root,
+                    branch: meta.branch.or(conversation.branch.clone()),
+                    cwd,
+                    preset: params.preset,
+                    provider: params.provider.clone(),
+                    model: params
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| self.default_model.clone()),
+                    effort: params.effort,
+                    ..NewSession::default()
+                })?;
+                (session, ImportStatus::Created)
+            }
+        };
+        let id = session.id.clone();
+        let appended = {
+            let store = store.clone();
+            blocking(move || store.append_event_batch(&id, events)).await
+        };
+        let appended = match appended {
+            Ok(appended) => appended,
+            Err(error) => {
+                if status == ImportStatus::Created {
+                    // Do not leave a half-imported session in the list.
+                    let _ = store.update_session(
+                        &session.id,
+                        SessionPatch {
+                            state: Some(SessionState::Archived),
+                            ..SessionPatch::default()
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
+        save(&session.id, cursor)?;
+        if status == ImportStatus::Updated {
+            for event in &appended {
+                self.services.sink.event(event);
+            }
+        }
+        let session = store.session(&session.id)?;
+        self.services.sink.session_changed(&session);
+        Ok(ImportOutcome {
+            source_id: source_id.to_string(),
+            status,
+            session_id: Some(session.id),
+            messages: count,
+            error: None,
+        })
     }
 }
 

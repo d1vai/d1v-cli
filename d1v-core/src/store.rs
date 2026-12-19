@@ -84,6 +84,30 @@ pub trait SessionStore {
     fn worktree_base(&self, _id: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Conversations imported from `source` (`sessions.import`).
+    fn imports(&self, _source: &str) -> Result<Vec<ImportRecord>> {
+        Ok(Vec::new())
+    }
+    /// Inserts or replaces the record of (`source`, `source_id`).
+    fn save_import(&self, _record: &ImportRecord) -> Result<()> {
+        Err(crate::CoreError::Other(
+            "imports are not stored here".into(),
+        ))
+    }
+}
+
+/// A conversation of another agent imported into a session, and how far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportRecord {
+    pub source: String,
+    pub source_id: String,
+    pub session_id: SessionId,
+    /// Time of the last message imported, in the source's clock: a later import takes
+    /// only messages after it.
+    pub cursor: Millis,
+    /// Modification time of the source file when last imported.
+    pub source_mtime: Millis,
+    pub imported_at: Millis,
 }
 
 pub trait EventLog {

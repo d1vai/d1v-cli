@@ -1341,7 +1341,7 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 5);
+    assert_eq!(MIGRATIONS.len(), 6);
     let old = store.session("ses_old").unwrap();
     // Version 4: no effort and no worktree for sessions from before.
     assert_eq!(old.effort, None);
@@ -1533,4 +1533,34 @@ fn composer_session_links_and_batched_events() {
     assert_eq!(stored, events);
     assert_eq!(stored[1].agent_path, sub);
     assert_eq!(store.session(&fork.id).unwrap().last_seq, 2);
+}
+
+#[test]
+fn import_records_are_kept_per_source_and_replaced_by_the_next_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(&Paths::new(dir.path())).unwrap();
+    let record = ImportRecord {
+        source: "claude_code".into(),
+        source_id: "abc".into(),
+        session_id: "ses_1".into(),
+        cursor: 10,
+        source_mtime: 20,
+        imported_at: 30,
+    };
+    store.save_import(&record).unwrap();
+    store
+        .save_import(&ImportRecord {
+            source: "codex".into(),
+            ..record.clone()
+        })
+        .unwrap();
+    let later = ImportRecord {
+        cursor: 11,
+        source_mtime: 21,
+        ..record.clone()
+    };
+    store.save_import(&later).unwrap();
+    assert_eq!(store.imports("claude_code").unwrap(), vec![later]);
+    assert_eq!(store.imports("codex").unwrap().len(), 1);
+    assert!(store.imports("other").unwrap().is_empty());
 }

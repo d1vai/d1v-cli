@@ -56,6 +56,10 @@ pub mod methods {
     pub const INBOX_CANCEL: &str = "inbox.cancel";
     /// Params: [`crate::InboxItemRef`]; result: the [`crate::InboxEntry`], now `steer`.
     pub const INBOX_PROMOTE: &str = "inbox.promote";
+    /// Params: [`crate::ImportScanParams`]; result: [`crate::ImportScanResult`].
+    pub const SESSIONS_IMPORT_SCAN: &str = "sessions.import_scan";
+    /// Params: [`crate::SessionsImportParams`]; result: [`crate::SessionsImportResult`].
+    pub const SESSIONS_IMPORT: &str = "sessions.import";
 }
 
 pub mod notifications {
@@ -601,4 +605,104 @@ mod tests {
             Some(&["hello".to_string(), "sessions.list".to_string()][..])
         );
     }
+}
+
+/// Another coding agent whose local conversations can be imported.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSource {
+    /// Claude Code: `~/.claude/projects/<folder>/<session>.jsonl`.
+    ClaudeCode,
+    /// Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]`.
+    Codex,
+}
+
+impl ImportSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude_code",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportScanParams {
+    pub source: ImportSource,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportScanResult {
+    /// Most recently updated first.
+    pub candidates: Vec<ImportCandidate>,
+}
+
+/// One conversation of the source.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportCandidate {
+    pub source_id: String,
+    pub title: String,
+    /// The folder the conversation worked in, as the source recorded it.
+    pub cwd: String,
+    pub updated_at: crate::Millis,
+    /// The D1V session it was imported into, while that session exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// For an imported conversation: messages added at the source since, at most the
+    /// import limit. 0 when nothing changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_messages: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsImportParams {
+    pub source: ImportSource,
+    pub source_ids: Vec<String>,
+    /// Model settings of the sessions created, as for `sessions.create`.
+    #[serde(default)]
+    pub preset: PermissionPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<Effort>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SessionsImportResult {
+    /// One per requested id, in order.
+    pub results: Vec<ImportOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportStatus {
+    /// A new D1V session.
+    Created,
+    /// New messages appended to the session of an earlier import.
+    Updated,
+    /// Imported before and nothing new since.
+    Unchanged,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ImportOutcome {
+    pub source_id: String,
+    pub status: ImportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    /// Messages written to the session.
+    #[serde(default)]
+    pub messages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }

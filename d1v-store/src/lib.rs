@@ -20,7 +20,7 @@ use std::sync::{LazyLock, Once};
 use std::time::Duration;
 
 use d1v_core::{
-    CoreError, EventLog, GrantStore, Inbox, InboxItem, Journal, JournalEntry, Leases,
+    CoreError, EventLog, GrantStore, ImportRecord, Inbox, InboxItem, Journal, JournalEntry, Leases,
     MessageExtras, NewSession, Paths, Result, SessionPatch, SessionStore, TaskFilter, TaskRecord,
     TaskStore, new_id, now_ms,
 };
@@ -195,6 +195,18 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN side_of TEXT;
     ALTER TABLE sessions ADD COLUMN report_to TEXT;
     ALTER TABLE sessions ADD COLUMN seeded_through INTEGER;
+    "#,
+    // 6: conversations imported from other coding agents (`sessions.import`).
+    r#"
+    CREATE TABLE imports (
+        source       TEXT NOT NULL,
+        source_id    TEXT NOT NULL,
+        session_id   TEXT NOT NULL,
+        cursor       INTEGER NOT NULL,
+        source_mtime INTEGER NOT NULL,
+        imported_at  INTEGER NOT NULL,
+        PRIMARY KEY (source, source_id)
+    ) WITHOUT ROWID;
     "#,
 ];
 
@@ -1082,6 +1094,50 @@ impl SessionStore for SqliteStore {
                 .optional()
                 .map_err(db)?
                 .ok_or_else(|| CoreError::NotFound(format!("session {id}")))
+        })
+    }
+
+    fn imports(&self, source: &str) -> Result<Vec<ImportRecord>> {
+        self.read(|conn| {
+            let mut statement = conn
+                .prepare_cached(
+                    "SELECT source, source_id, session_id, cursor, source_mtime, imported_at
+                     FROM imports WHERE source = ?1",
+                )
+                .map_err(db)?;
+            let rows = statement
+                .query_map([source], |row| {
+                    Ok(ImportRecord {
+                        source: row.get(0)?,
+                        source_id: row.get(1)?,
+                        session_id: row.get(2)?,
+                        cursor: row.get(3)?,
+                        source_mtime: row.get(4)?,
+                        imported_at: row.get(5)?,
+                    })
+                })
+                .map_err(db)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>().map_err(db)
+        })
+    }
+
+    fn save_import(&self, record: &ImportRecord) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO imports
+                     (source, source_id, session_id, cursor, source_mtime, imported_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    record.source,
+                    record.source_id,
+                    record.session_id,
+                    record.cursor,
+                    record.source_mtime,
+                    record.imported_at
+                ],
+            )
+            .map_err(db)?;
+            Ok(())
         })
     }
 }

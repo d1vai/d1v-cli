@@ -27,6 +27,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ignore = "0.4"
 sha2 = "0.10"
+ruzstd = "0.8"
+memchr = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
