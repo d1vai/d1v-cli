@@ -684,6 +684,7 @@ fn entry(id: &str, name: Option<String>) -> ModelEntry {
         id: id.to_string(),
         name,
         supports_effort: supports_effort(id),
+        free: false,
     }
 }
 
@@ -720,6 +721,10 @@ fn pai_picker_models(
                         .get(model.id.as_str())
                         .is_none_or(|public| shown(public))
                 })
+                .map(|mut model| {
+                    model.free = known.get(model.id.as_str()).is_some_and(|m| m.free);
+                    model
+                })
                 .collect()
         }
         (Some(listed), None) => listed,
@@ -727,7 +732,10 @@ fn pai_picker_models(
             let models: Vec<ModelEntry> = public
                 .iter()
                 .filter(|model| shown(model))
-                .map(|model| entry(&model.id, None))
+                .map(|model| ModelEntry {
+                    free: model.free,
+                    ..entry(&model.id, None)
+                })
                 .collect();
             if models.is_empty() {
                 only_model(first)
@@ -1913,6 +1921,7 @@ mod tests {
             id: id.into(),
             chat,
             latest,
+            free: id == "kimi-k2.6",
         };
         let catalog = vec![
             public("claude-opus-4-7", true, false),
@@ -1937,6 +1946,18 @@ mod tests {
         assert_eq!(
             ids(pai_picker_models(listed(), Some(&catalog), "kimi-k2.6")),
             ["claude-opus-5-5", "kimi-k2.6", "@d1v/private-model"]
+        );
+        // The catalog's free models are marked, in both shapes of the list.
+        let free = |models: Vec<ModelEntry>| -> Vec<(String, bool)> {
+            models.into_iter().map(|m| (m.id, m.free)).collect()
+        };
+        assert_eq!(
+            free(pai_picker_models(listed(), Some(&catalog), "kimi-k2.6")),
+            [
+                ("claude-opus-5-5".to_string(), false),
+                ("kimi-k2.6".to_string(), true),
+                ("@d1v/private-model".to_string(), false)
+            ]
         );
         // No catalog: the key's list as it is.
         assert_eq!(pai_picker_models(listed(), None, "").len(), 5);

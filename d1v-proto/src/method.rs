@@ -372,6 +372,9 @@ pub struct ModelEntry {
     /// The model accepts a reasoning effort (`low`, `medium`, `high`).
     #[serde(default)]
     pub supports_effort: bool,
+    /// PAI lists the model as free of charge. Absent (false) for other providers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub free: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

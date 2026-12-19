@@ -127,6 +127,8 @@ pub struct PublicModel {
     pub chat: bool,
     /// The newest of its series (`claude-opus-5-5`, not `claude-opus-4-7`).
     pub latest: bool,
+    /// Listed as free of charge (`"free": true`).
+    pub free: bool,
 }
 
 /// `https://pai.d1v.ai/v1` gives `https://pai.d1v.ai/api/public/models`.
@@ -197,6 +199,7 @@ pub fn parse_public_models(body: &Value) -> Option<Vec<PublicModel>> {
                 id: id.to_string(),
                 chat: text && answers_chat,
                 latest: item.get("latest").and_then(Value::as_bool) != Some(false),
+                free: item.get("free").and_then(Value::as_bool) == Some(true),
             })
         })
         .collect();
@@ -243,6 +246,14 @@ mod tests {
                 ("embed-x", false, true),
                 ("old-catalog-model", true, true),
             ]
+        );
+        let free = parse_public_models(&json!({"data":[
+            {"id":"a","free":true},{"id":"b","free":false},{"id":"c"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            free.iter().map(|m| m.free).collect::<Vec<_>>(),
+            [true, false, false]
         );
         assert!(parse_public_models(&json!({"error":"x"})).is_none());
         assert!(parse_public_models(&json!([{"id":"a"}])).is_none());
