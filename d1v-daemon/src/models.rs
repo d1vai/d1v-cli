@@ -42,7 +42,7 @@ pub const PAI_BASE_URL_ENV: &str = "D1V_PAI_BASE_URL";
 pub const ACCOUNT_DEFAULT_LABEL: &str = "PAI (default project)";
 
 /// How long a `GET {base}/models` may take.
-pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CATALOG_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a fetched model list is reused.
 pub const CATALOG_TTL: Duration = Duration::from_secs(10 * 60);
 
@@ -822,14 +822,17 @@ impl Models {
     }
 
     /// The models the endpoint itself lists, from the cache when fresh; `None` when it
-    /// did not answer with a non-empty list (nothing is cached then).
+    /// did not answer with a non-empty list and had no earlier answer either. On a transient
+    /// failure the last good list is kept rather than falling back to the default model alone.
     async fn listed(&self, base_url: &str, key: &str, api: CatalogApi) -> Option<Vec<ModelEntry>> {
         let cache_key = (base_url.to_string(), key_hash(key), api);
-        if let Some((at, models)) = self.catalog.lock().unwrap().get(&cache_key)
+        let cached = self.catalog.lock().unwrap().get(&cache_key).cloned();
+        if let Some((at, models)) = &cached
             && at.elapsed() < self.catalog_ttl
         {
             return Some(models.clone());
         }
+        let stale = cached.map(|(_, models)| models);
         match list_models(base_url, key, api, CATALOG_TIMEOUT).await {
             Ok(listed) if !listed.is_empty() => {
                 let models: Vec<ModelEntry> = listed
@@ -842,11 +845,11 @@ impl Models {
                     .insert(cache_key, (Instant::now(), models.clone()));
                 Some(models)
             }
-            Ok(_) => None,
+            Ok(_) => stale,
             Err(error) => {
                 // The key is never part of the message.
                 tracing::debug!(base_url, %error, "could not list the endpoint's models");
-                None
+                stale
             }
         }
     }
@@ -1870,6 +1873,37 @@ mod tests {
         Arc::get_mut(&mut short).unwrap().catalog_ttl = Duration::ZERO;
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
         short.catalog(&base, "k", CatalogApi::OpenAi, "").await;
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_last_good_model_list() {
+        let list = r#"{"data":[{"id":"gpt-5"},{"id":"kimi-k2.6","name":"Kimi"}]}"#;
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{list}",
+            list.len()
+        );
+        let fail =
+            "HTTP/1.1 500 Oops\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string();
+        let (base, server) = serve(vec![ok, fail]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut models = Models::new(dir.path().join("providers.json"), "kimi-k2.6".into());
+        Arc::get_mut(&mut models).unwrap().catalog_ttl = Duration::ZERO;
+        let expected = vec![
+            entry("gpt-5", None),
+            entry("kimi-k2.6", Some("Kimi".into())),
+        ];
+        assert_eq!(
+            models.catalog(&base, "k1", CatalogApi::OpenAi, "").await,
+            expected
+        );
+        // The refresh fails: the previous list stays instead of one default model.
+        assert_eq!(
+            models
+                .catalog(&base, "k1", CatalogApi::OpenAi, "kimi-k2.6")
+                .await,
+            expected
+        );
         assert_eq!(server.await.unwrap().len(), 2);
     }
 
