@@ -100,6 +100,179 @@ pub fn side_note(parent: &SessionInfo) -> EventBody {
     ))
 }
 
+/// Finished exchanges a side question's digest keeps, newest last.
+const DIGEST_EXCHANGES: usize = 4;
+/// Longest text of one entry of the digest, in characters.
+const DIGEST_ASK_CHARS: usize = 600;
+const DIGEST_REPLY_CHARS: usize = 1500;
+const DIGEST_SUMMARY_CHARS: usize = 1200;
+/// Tool calls of the running turn the digest names.
+const DIGEST_TOOLS: usize = 6;
+
+fn clip(text: &str, max: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", text[..end].trim_end()),
+        None => text.to_string(),
+    }
+}
+
+/// What a side question (`sessions.side`, `/btw`) starts from: a short digest of where the
+/// parent session stands, as one system note, instead of a copy of its whole history.
+///
+/// Side questions are mostly "where are we?". A copy of the history makes the model read
+/// everything (slow to first token, and costly) to answer from the last few steps. The digest
+/// holds the latest summary if the parent was compacted, the last few finished exchanges
+/// (the user's words and the final replies, no tool output or reasoning), what the running
+/// turn has said and done so far, its step list, and approvals still waiting. The model is
+/// told it may read files when the digest is not enough.
+pub fn side_digest(parent: &SessionInfo, events: &[Event]) -> EventBody {
+    let main = vec![MAIN_AGENT.to_string()];
+    let own = crate::rewind::visible_on(events, &main);
+    let finished: HashSet<&str> = own
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let running = own.iter().rev().find_map(|event| match &event.body {
+        EventBody::TurnStarted { turn_id } if !finished.contains(turn_id.as_str()) => {
+            Some(turn_id.clone())
+        }
+        _ => None,
+    });
+
+    let mut summary = None;
+    let mut todo: Option<&Vec<d1v_proto::TodoItem>> = None;
+    let mut resolved: HashSet<&str> = HashSet::new();
+    let mut asks: Vec<&str> = Vec::new();
+    // Finished exchanges: (what the user asked, the last reply of the turn).
+    let mut exchanges: Vec<(String, String)> = Vec::new();
+    let mut last_reply = String::new();
+    let mut asked = String::new();
+    let mut live_text = String::new();
+    let mut live_tools: Vec<String> = Vec::new();
+    let mut waiting: Vec<String> = Vec::new();
+    for event in &own {
+        match &event.body {
+            EventBody::Compacted { summary: text, .. } => summary = Some(text.as_str()),
+            EventBody::Message {
+                source: MessageSource::User | MessageSource::RemoteUser,
+                text,
+                ..
+            } => {
+                if !asked.is_empty() {
+                    asked.push('\n');
+                }
+                asked.push_str(text);
+                asks.push(text);
+            }
+            EventBody::Todo { items, .. } => todo = Some(items),
+            EventBody::AssistantText { turn_id, text } => {
+                if running.as_deref() == Some(turn_id.as_str()) {
+                    live_text = text.clone();
+                } else {
+                    last_reply = text.clone();
+                }
+            }
+            EventBody::ToolCall {
+                turn_id,
+                name,
+                arguments,
+                ..
+            } if running.as_deref() == Some(turn_id.as_str()) => {
+                let args = clip(&arguments.to_string(), 100);
+                live_tools.push(format!("{name} {args}"));
+            }
+            EventBody::TurnFinished { .. } if !asked.is_empty() || !last_reply.is_empty() => {
+                exchanges.push((std::mem::take(&mut asked), std::mem::take(&mut last_reply)));
+            }
+            EventBody::ApprovalResolved { approval_id, .. } => {
+                resolved.insert(approval_id.as_str());
+            }
+            _ => {}
+        }
+    }
+    for event in &own {
+        if let EventBody::ApprovalRequested { approval, .. } = &event.body
+            && !resolved.contains(approval.id.as_str())
+            && running.is_some()
+        {
+            waiting.push(format!(
+                "{}: {}",
+                approval.tool,
+                clip(&approval.summary, 160)
+            ));
+        }
+    }
+    let _ = asks;
+
+    let mut out = format!(
+        "This is a side conversation about session {} (\"{}\"). The user is asking a quick question on the side; the original session does not see this conversation and is not interrupted. Answer directly and briefly, from the digest below first: it is the latest state of that session. Read files or run read-only commands only when the digest cannot answer. You may not change anything.\n\n<session-digest state=\"{}\">",
+        parent.id,
+        xml_attribute(&parent.title),
+        if running.is_some() { "working" } else { "idle" },
+    );
+    if let Some(text) = summary {
+        out.push_str(&format!(
+            "\nEarlier, summarized:\n{}\n",
+            clip(text, DIGEST_SUMMARY_CHARS)
+        ));
+    }
+    let skip = exchanges.len().saturating_sub(DIGEST_EXCHANGES);
+    for (ask, reply) in exchanges.iter().skip(skip) {
+        if !ask.is_empty() {
+            out.push_str(&format!("\nUser: {}\n", clip(ask, DIGEST_ASK_CHARS)));
+        }
+        if !reply.is_empty() {
+            out.push_str(&format!("Assistant: {}\n", clip(reply, DIGEST_REPLY_CHARS)));
+        }
+    }
+    if running.is_some() {
+        out.push_str("\nThe turn in progress");
+        if !asked.is_empty() {
+            out.push_str(&format!(", started by: {}", clip(&asked, DIGEST_ASK_CHARS)));
+        }
+        out.push_str(":\n");
+        if !live_text.is_empty() {
+            out.push_str(&format!(
+                "Said so far: {}\n",
+                clip(&live_text, DIGEST_REPLY_CHARS)
+            ));
+        }
+        let skip = live_tools.len().saturating_sub(DIGEST_TOOLS);
+        if !live_tools.is_empty() {
+            out.push_str(&format!(
+                "{} tool calls so far; the latest:\n",
+                live_tools.len()
+            ));
+            for call in live_tools.iter().skip(skip) {
+                out.push_str(&format!("- {call}\n"));
+            }
+        }
+        if !waiting.is_empty() {
+            out.push_str("Waiting for the user to approve:\n");
+            for item in &waiting {
+                out.push_str(&format!("- {item}\n"));
+            }
+        }
+    }
+    if let Some(items) = todo.filter(|items| !items.is_empty()) {
+        out.push_str("\nStep list:\n");
+        for item in items {
+            let mark = match item.status {
+                d1v_proto::TodoStatus::Completed => "done",
+                d1v_proto::TodoStatus::InProgress => "in progress",
+                d1v_proto::TodoStatus::Pending => "pending",
+            };
+            out.push_str(&format!("- [{mark}] {}\n", clip(&item.content, 160)));
+        }
+    }
+    out.push_str("</session-digest>");
+    note(out)
+}
+
 /// The system note a linked subtask starts with.
 pub fn report_note(parent: &SessionInfo) -> EventBody {
     note(format!(
@@ -363,5 +536,91 @@ mod tests {
         };
         assert!(text.contains("as a subtask"));
         assert!(text.contains("to: \"ses_src\""));
+    }
+
+    #[test]
+    fn a_side_digest_holds_the_latest_state_and_not_the_whole_history() {
+        let parent: SessionInfo = serde_json::from_value(json!({
+            "id": "ses_p", "title": "Train it", "cwd": "/p", "state": "running",
+            "preset": "ask", "engine": "native", "model": "m", "color": 0, "last_seq": 0,
+            "created_at": 0, "updated_at": 0
+        }))
+        .unwrap();
+        let mut bodies: Vec<(&[&str], EventBody)> = Vec::new();
+        for index in 0..6 {
+            bodies.push((&["main"], user(&format!("old question {index}"))));
+            for body in turn(&format!("t{index}"), &format!("old answer {index}")) {
+                bodies.push((&["main"], body));
+            }
+        }
+        bodies.push((&["main"], user("keep training")));
+        bodies.push((
+            &["main"],
+            EventBody::TurnStarted {
+                turn_id: "live".into(),
+            },
+        ));
+        bodies.push((
+            &["main"],
+            EventBody::Todo {
+                turn_id: "live".into(),
+                items: vec![
+                    d1v_proto::TodoItem {
+                        content: "fit round 2".into(),
+                        status: d1v_proto::TodoStatus::InProgress,
+                    },
+                    d1v_proto::TodoItem {
+                        content: "export".into(),
+                        status: d1v_proto::TodoStatus::Pending,
+                    },
+                ],
+            },
+        ));
+        bodies.push((
+            &["main"],
+            EventBody::ToolCall {
+                turn_id: "live".into(),
+                call_id: "c".into(),
+                name: "shell".into(),
+                arguments: json!({"command": "python train.py"}),
+            },
+        ));
+        bodies.push((
+            &["main"],
+            EventBody::AssistantText {
+                turn_id: "live".into(),
+                text: "Round 2 is at epoch 12.".into(),
+            },
+        ));
+        let events = log(bodies);
+        let EventBody::Message { source, text, .. } = side_digest(&parent, &events) else {
+            panic!()
+        };
+        assert_eq!(source, MessageSource::System);
+        assert!(
+            text.contains("<session-digest state=\"working\">"),
+            "{text}"
+        );
+        // The last four exchanges only, the oldest two are left out.
+        assert!(
+            text.contains("old question 5") && text.contains("old answer 2"),
+            "{text}"
+        );
+        assert!(!text.contains("old question 1"), "{text}");
+        assert!(text.contains("started by: keep training"), "{text}");
+        assert!(text.contains("Round 2 is at epoch 12."), "{text}");
+        assert!(
+            text.contains("shell {\"command\":\"python train.py\"}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("[in progress] fit round 2") && text.contains("[pending] export"),
+            "{text}"
+        );
+        // No tool output or reasoning from before.
+        assert!(
+            !text.contains("contents") && !text.contains("thinking"),
+            "{text}"
+        );
     }
 }

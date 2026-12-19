@@ -1943,8 +1943,8 @@ async fn a_side_question_answers_without_touching_or_waking_the_parent() {
     assert_eq!(side["preset"], "read_only");
     assert_eq!(side["title"], "which number did I give you?");
     assert_eq!(side["cwd"], fx.project.to_string_lossy().as_ref());
-    let seeded = side["seeded_through"].as_u64().unwrap();
-    assert_eq!(seeded as usize, parent_events.len());
+    // No copy of the parent's history: the digest is the only event before the question.
+    assert_eq!(side["seeded_through"].as_u64(), Some(0));
 
     // Its permission mode cannot be widened.
     let widened = fx
@@ -1963,20 +1963,20 @@ async fn a_side_question_answers_without_touching_or_waking_the_parent() {
         })
     })
     .await;
-    // The copy of the parent's history, the note, then the question.
-    assert_eq!(side_events[0]["text"], "remember the number 7");
-    let note = &side_events[seeded as usize];
+    // The digest of the parent's state, then the question.
+    let note = &side_events[0];
     assert_eq!(note["source"]["kind"], "system");
+    let digest = note["text"].as_str().unwrap();
     assert!(
-        note["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("This is a side conversation")
+        digest.starts_with("This is a side conversation"),
+        "{digest}"
     );
-    assert_eq!(
-        side_events[seeded as usize + 1]["text"],
-        "which number did I give you?"
+    assert!(
+        digest.contains("<session-digest state=\"idle\">"),
+        "{digest}"
     );
+    assert!(digest.contains("User: remember the number 7"), "{digest}");
+    assert_eq!(side_events[1]["text"], "which number did I give you?");
 
     // Its request saw the parent's history and no tool that could act on other sessions.
     let requests = fx.model.requests.lock().unwrap().clone();

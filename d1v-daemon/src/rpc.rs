@@ -660,9 +660,16 @@ impl Rpc {
                         "ask side questions about a main session".into(),
                     ));
                 }
-                let note = d1v_agent::fork::side_note(&parent);
+                // Not a copy of the parent's history: a digest of where it stands, so the
+                // model starts from a few hundred tokens and answers "how far are we?" fast.
+                let events = {
+                    let store = store.clone();
+                    let id = parent.id.clone();
+                    blocking(move || store.events(&id, 0, 0)).await?
+                };
+                let note = d1v_agent::fork::side_digest(&parent, &events);
                 let session = self
-                    .seeded_session(
+                    .side_session(
                         &parent,
                         NewSession {
                             title: side_title(&question),
@@ -670,10 +677,11 @@ impl Rpc {
                             title_source: TitleSource::Auto,
                             side_of: Some(parent.id.clone()),
                             preset: PermissionPreset::ReadOnly,
+                            // Short answers do not need long reasoning (only where the parent chose an effort, so models without one are left alone).
+                            effort: parent.effort.map(|_| d1v_proto::Effort::Low),
                             ..NewSession::default()
                         },
                         note,
-                        None,
                     )
                     .await?;
                 store.push_inbox(&session.id, source_of(conn), &question, Delivery::Queue)?;
@@ -943,6 +951,45 @@ impl Rpc {
 }
 
 impl Rpc {
+    /// A side question's session: the parent's folder and model, and `note` (the digest) as
+    /// the only event before the question. `seeded_through: 0` tells clients to hide the note.
+    async fn side_session(
+        &self,
+        parent: &SessionInfo,
+        new: NewSession,
+        note: d1v_proto::EventBody,
+    ) -> Result<SessionInfo> {
+        let store = self.services.store.clone();
+        let meta = git_meta(Path::new(&parent.cwd));
+        let session = store.create_session(NewSession {
+            cwd: parent.cwd.clone(),
+            project_root: parent.project_root.clone().or(meta.project_root),
+            branch: meta.branch.or_else(|| parent.branch.clone()),
+            engine: parent.engine,
+            provider: parent.provider.clone(),
+            model: parent.model.clone(),
+            seeded_through: Some(0),
+            ..new
+        })?;
+        let id = session.id.clone();
+        let appended = {
+            let store = store.clone();
+            blocking(move || store.append_event_batch(&id, vec![(vec!["main".to_string()], note)]))
+                .await
+        };
+        if let Err(error) = appended {
+            let patch = SessionPatch {
+                state: Some(SessionState::Archived),
+                ..SessionPatch::default()
+            };
+            let _ = store.update_session(&session.id, patch);
+            return Err(error);
+        }
+        let session = store.session(&session.id)?;
+        self.services.sink.session_changed(&session);
+        Ok(session)
+    }
+
     /// A session seeded with `source`'s history (see `d1v_agent::fork`): same folder,
     /// provider, model and effort, a copy of the history the model sees, then `note`.
     /// With `through_seq`, only the source's events up to that sequence number count.
