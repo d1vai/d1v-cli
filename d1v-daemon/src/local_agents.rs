@@ -116,8 +116,9 @@ fn valid(id: &str) -> bool {
 }
 
 async fn capture(bin: &Path, args: &[&str]) -> Option<String> {
+    let timeout = if args == ["--help"] { 10 } else { 4 };
     let out = tokio::time::timeout(
-        Duration::from_secs(4),
+        Duration::from_secs(timeout),
         command(bin)
             .args(args)
             .current_dir(std::env::temp_dir())
@@ -141,6 +142,22 @@ fn open_models(raw: &str) -> Vec<String> {
         })
         .map(String::from)
         .collect()
+}
+
+fn codebuddy_models(raw: &str) -> Vec<String> {
+    raw.lines()
+        .find(|line| line.trim_start().starts_with("--model <model>"))
+        .and_then(|line| line.split_once("Currently supported: ("))
+        .and_then(|(_, models)| models.split_once(')'))
+        .map(|(models, _)| {
+            models
+                .split(',')
+                .map(str::trim)
+                .filter(|model| valid(model))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 pub fn config(id: &str) -> PathBuf {
@@ -188,8 +205,7 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 .filter(|v| v["visibility"] != "hide")
                 .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
                 .collect(),
-            // WorkBuddy supplies its default model through its own account settings.
-            "codebuddy" => vec![],
+            "codebuddy" => codebuddy_models(&capture(&bin, &["--help"]).await.unwrap_or_default()),
             "claude" => vec!["sonnet".into(), "opus".into(), "haiku".into()],
             "copilot" => crate::acp::copilot_models(&bin)
                 .await
@@ -299,10 +315,13 @@ impl LlmClient for Cli {
         if !use_acp {
             let check = catalog_for(Some(&self.id));
             let providers = tokio::select! {_=cancel.cancelled()=>return Err(LlmError::Cancelled), list=check=>list};
-            if !providers
-                .iter()
-                .any(|p| p.models.iter().any(|m| m.id == r.model))
-            {
+            let models = providers.iter().flat_map(|provider| &provider.models);
+            let listed = models.clone().any(|model| model.id == r.model);
+            // A missing CodeBuddy help catalogue can be a transient CLI startup timeout.
+            // The model is still a validated argument and CodeBuddy validates its own IDs.
+            let codebuddy_discovery_failed =
+                self.id == "codebuddy" && models.clone().all(|model| model.id == "default");
+            if !listed && !codebuddy_discovery_failed {
                 return Err(LlmError::Unreachable(
                     "The selected agent model is unavailable. Refresh the model list.".into(),
                 ));
@@ -359,8 +378,6 @@ impl LlmClient for Cli {
                     "--setting-sources",
                     "",
                     "--no-session-persistence",
-                    "--agent",
-                    "minimal",
                     "--max-turns",
                     "1",
                 ])
@@ -387,7 +404,11 @@ impl LlmClient for Cli {
                     .kill_on_drop(true)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(if self.id == "codebuddy" {
+                        Stdio::piped()
+                    } else {
+                        Stdio::null()
+                    })
                     .spawn()
                     .map_err(|_| error())?;
                 let mut stdin = child.stdin.take().ok_or_else(error)?;
@@ -396,6 +417,14 @@ impl LlmClient for Cli {
                     child.wait_with_output()
                 )
                 .map_err(|_| error())?;
+                if self.id == "codebuddy"
+                    && [&out.stdout, &out.stderr].into_iter().any(|stream| {
+                        String::from_utf8_lossy(stream)
+                            .contains("Authentication required. Please use /login")
+                    })
+                {
+                    return Err(LlmError::Unreachable("CodeBuddy requires sign-in. Open Sign In to CodeBuddy below the conversation.".into()));
+                }
                 if !out.status.success() {
                     return Err(if self.id == "codebuddy" {
                         LlmError::Unreachable("CodeBuddy could not complete the request. Check the WorkBuddy sign-in or run CodeBuddy and use /login.".into())
@@ -440,7 +469,15 @@ impl LlmClient for Cli {
 
 fn decode(id: &str, raw: &str) -> Result<String, LlmError> {
     if id == "codebuddy" {
-        let payload: Value = serde_json::from_str(raw).map_err(|_| error())?;
+        let data: Value = serde_json::from_str(raw).map_err(|_| error())?;
+        let payload = match data.as_array() {
+            Some(events) => events
+                .iter()
+                .rev()
+                .find(|event| matches!(event["type"].as_str(), Some("result" | "error")))
+                .ok_or_else(error)?,
+            None => &data,
+        };
         if payload["is_error"] == true || payload["type"] == "error" || payload["success"] == false
         {
             return Err(error());
@@ -541,6 +578,17 @@ mod tests {
             "ok"
         );
         assert!(decode("codebuddy", r#"{"is_error":true,"result":"failed"}"#).is_err());
+        assert_eq!(
+            decode("codebuddy", r#"[{"type":"message","role":"user"},{"type":"result","is_error":false,"result":"ok"}]"#).unwrap(),
+            "ok"
+        );
+        assert!(
+            decode(
+                "codebuddy",
+                r#"[{"type":"result","is_error":true,"result":"failed"}]"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

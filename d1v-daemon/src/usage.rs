@@ -210,7 +210,15 @@ pub async fn list() -> Value {
         fetch("copilot", AGENTS[2].1),
         fetch("opencode", "OpenCode Go")
     );
-    json!({"providers":[a,b,c,d]})
+    let mut providers = vec![a, b, c, d];
+    if binary("codebuddy").is_some() {
+        providers.push(json!({
+            "id": "codebuddy", "name": "CodeBuddy · WorkBuddy",
+            "status": "unavailable", "windows": [],
+            "account": "default", "accounts": ["default"]
+        }));
+    }
+    json!({"providers":providers})
 }
 
 #[cfg(test)]

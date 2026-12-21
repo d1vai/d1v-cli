@@ -1,0 +1,15 @@
+[package]
+name = "d1v-run"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Runs one prompt through a d1vd daemon and waits for the turn to end. Benchmark helper."
+
+# Not part of the d1v-cli workspace: it is built on its own for the Terminal-Bench container.
+[workspace]
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+strip = "symbols"

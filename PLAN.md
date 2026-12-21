@@ -692,3 +692,16 @@ The additive `hello.methods` field and dispatch checks are documented in `docs/l
   - [x] Cover text and JSON output, then format, test, and install the CLI.
     - Evidence: focused auth suite passed (9 tests); formatter and diff checks
       passed before release installation.
+
+## Provider usage and sign-in
+
+Show installed CodeBuddy in usage.list with an honest unavailable status and a terminal
+sign-in action. Verify usage JSON, terminal command shapes, and native macOS build.
+- [x] Add installed-provider row without querying an unsupported quota service. Verified with the isolated release daemon and both usage parser tests.
+- [ ] Verify available states and the terminal sign-in handoff. Isolated release daemon returned 10 CodeBuddy choices including Default and surfaced the sign-in error for a real message. Vendor CLI 2.191.3 opened its interactive setup. Account authorization and a successful live model reply remain pending.
+
+## CodeBuddy after authorization
+
+Verify the logged-in standalone CLI's model catalogue and real response through D1V.
+- [x] Handle the standalone CLI's JSON event array and avoid false model rejection when discovery times out. The parser regression test passed.
+- [x] Recheck a named model through the daemon and installed D1V. Both returned a real reply from hy4flash-free after authorization. The notarized local app lists 19 specific choices plus Default.
