@@ -1,3 +1,23 @@
+# Agent comparison benchmark
+
+- Goal: a repeatable, free benchmark of d1vd against Claude Code, Codex, pi and OpenCode
+  (startup, time to first request, fixed request size, peak memory), for optimisation
+  and published comparisons.
+- Background: the plan's resource baseline (`docs/architecture/d1v-mac-local-workbench-plan.md`
+  §8) was never recorded; its fixed-cost target is at most 4k tokens per request.
+- Validators: @session-runtime-qa (d1vd driven over the real socket), @docs-adoption-qa.
+- [x] `bench/agents/`: scripted model server (Chat Completions, Responses, Anthropic
+  Messages), runner with clean homes and process-tree memory, README.
+  - Evidence: `python3 bench/agents/run.py --runs 5` on an M4 / 24 GB, all 60 runs OK, tool
+    scenario confirmed by a tool result in the next request. Medians (text): d1vd 21 ms
+    cold / 2 ms warm, 14.5 MB; Claude Code 181 ms, 123 MB; Codex 704 ms, 125 MB; pi
+    762 ms, 180 MB; OpenCode 891 ms, 433 MB. Main request: d1vd ~6.5k tokens (16 tools,
+    19 KB of definitions), Claude Code ~12.7k, Codex ~9.6k, OpenCode ~5.2k, pi ~1.4k.
+  - Residual: d1vd's fixed request size is above the 4k target. WorkBuddy's CodeBuddy
+    launcher needs its own login and cannot use the scripted model, so it is not compared.
+- [ ] Next: idle and 10-session resource baseline, large-session resume, and the macOS
+  app comparison (launch, footprint, session switch, streaming hitches).
+
 # WorkBuddy CodeBuddy CLI
 
 - Goal: expose the existing CodeBuddy installation in the native D1V session picker.
