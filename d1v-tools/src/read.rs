@@ -36,7 +36,7 @@ fn media_type(extension: &str) -> Option<&'static str> {
     })
 }
 
-const DESCRIPTION: &str = "Read the contents of a file or directory. Each text line is prefixed by its 1-based line number as <line>: <content>. The prefix is for reference and is not part of the file content. Directory entries are returned one per line. Use offset and limit to read large files or directories in sections. Prefer one larger read over many small slices, and use grep to find specific content in large files. PNG, JPEG, GIF and WebP images and PDFs are returned as attachments you can look at, when the model accepts them.";
+const DESCRIPTION: &str = "Read a file, or list a directory. Each text line is prefixed `<line>: ` (the prefix is not file content). Directory entries come one per line. Use offset and limit for large files; prefer one larger read to many small ones. PNG, JPEG, GIF and WebP images and PDFs come back as attachments when the model accepts them.";
 
 const IMAGE_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "heic", "heif",

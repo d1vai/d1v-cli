@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::args;
 
-const DESCRIPTION: &str = "Create and update a todo list for the current session. The user sees it as your working plan.\n\nUse it proactively when a task has 3 or more distinct steps, or when the user gives several tasks or asks for a todo list. Skip it for a single simple task or a purely conversational request. When in doubt, use it.\n\n- Send the full list on every call; it replaces the previous one.\n- Mark items `in_progress` when you start them and `completed` as soon as they're actually done. At most one item may be `in_progress`.\n- Only call it when the list changes.";
+const DESCRIPTION: &str = "Create and update the session todo list, which the user sees as your working plan. Use it for tasks with three or more steps; skip it for a simple or purely conversational request. Send the full list each time; it replaces the previous one. Mark an item in_progress when you start it and completed as soon as it is done; at most one item is in_progress. Call it only when the list changes.";
 
 pub struct TodoTool;
 

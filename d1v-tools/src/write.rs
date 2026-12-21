@@ -14,7 +14,7 @@ use crate::{
     versions::{Guard, guard_message},
 };
 
-const DESCRIPTION: &str = "Writes a file to the local filesystem, overwriting if one exists.\n\nMissing parent directories are created automatically.\n\nUse this tool to create new files or overwrite existing files. For partial changes, use the edit tool instead. An existing file must have been read with the read tool in this session first.";
+const DESCRIPTION: &str = "Write a file, creating it or overwriting it. Missing parent folders are created. For partial changes use edit instead. An existing file must have been read in this session first.";
 
 pub struct WriteTool(pub Arc<Shared>);
 

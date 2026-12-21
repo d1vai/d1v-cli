@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::args;
 
-const DESCRIPTION: &str = "Ask the user a question when you need their decision or information to continue: to choose between approaches, to clarify an ambiguous request, or to confirm something only they can confirm. The question is shown with the options you give; the user can always type their own answer instead. If you recommend a specific option, make it the first option and add \"(Recommended)\" at the end of its label. Calling this tool ends your turn: the user's answer arrives as their next message. Do not ask for permission to run a tool; tools ask for approval themselves.";
+const DESCRIPTION: &str = "Ask the user to decide or clarify when you cannot continue without them: a choice between approaches, an ambiguous request, or something only they can confirm. Give options; the user can always type their own answer. Put a recommended option first and end its label with \"(Recommended)\". Calling this ends your turn; the answer arrives as their next message. Do not ask permission to run a tool: tools ask for approval themselves.";
 
 pub struct QuestionTool;
 

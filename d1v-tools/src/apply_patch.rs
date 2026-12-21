@@ -23,40 +23,23 @@ use crate::{
     versions::guard_message,
 };
 
-const DESCRIPTION: &str = "Create, update, delete, or move UTF-8 text files with one patch; prefer it over multiple edit calls when a change spans several files or separated regions. The patch language is a stripped-down, file-oriented diff format designed to be easy to parse and safe to apply:
+const DESCRIPTION: &str = "Create, update, delete or move UTF-8 text files with one patch; prefer it over several edit calls when a change spans files or separated regions.
 
 *** Begin Patch
-[ one or more file sections ]
+*** Add File: <path>       every following line starts with +
+*** Update File: <path>    optionally followed by *** Move to: <path>; hunks start with @@ (optionally with a context line), then space-prefixed context, - removed and + added lines; *** End of File anchors the last hunk to the file end
+*** Delete File: <path>    moved to the Trash
 *** End Patch
 
-Each operation starts with one of three headers:
-
-*** Add File: <path> - create a new file. Every following line is a + line (the initial contents).
-*** Delete File: <path> - remove an existing file (it is moved to the Trash). Nothing follows.
-*** Update File: <path> - patch an existing file in place (optionally followed by *** Move to: <path> to rename it).
-
-In an update, @@ or @@ <context line> starts a hunk; then space-prefixed context lines, - removed lines and + added lines. *** End of File anchors the last hunk to the end of the file. Hunks must appear in file order.
-
-Example patch:
-
+Example:
 *** Begin Patch
-*** Add File: hello.txt
-+Hello world
 *** Update File: src/app.py
-*** Move to: src/main.py
 @@ def greet():
 -print(\"Hi\")
 +print(\"Hello, world!\")
-*** Delete File: obsolete.txt
 *** End Patch
 
-It is important to remember:
-
-- You must include a header with your intended action (Add/Delete/Update)
-- You must prefix new lines with `+` even when creating a new file
-- Files you update, delete or overwrite must have been read in this session
-- Paths are relative to the session working directory
-- The whole patch is verified before anything is written; if any part fails, no file changes";
+Rules: every operation needs its header; new lines need +; update, delete or overwrite only files read in this session; hunks in file order; paths are relative to the session working directory. The whole patch is verified first: if any part fails, no file changes.";
 
 pub struct ApplyPatchTool(pub Arc<Shared>);
 
@@ -85,7 +68,7 @@ impl Tool for ApplyPatchTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "input": {"type": "string", "description": "Patch text: start with *** Begin Patch and end with *** End Patch. Use *** Add File: path with + lines; *** Update File: path, optionally followed by *** Move to: path, with @@ or @@ context and space-prefixed context, + added, or - removed lines; *** End of File anchors the last hunk to the file end. Use *** Delete File: path to delete. Paths are relative to the Session working directory."}
+                    "input": {"type": "string", "description": "The patch, from *** Begin Patch to *** End Patch; the format is in the description. Paths are relative to the session working directory."}
                 },
                 "required": ["input"],
                 "additionalProperties": false

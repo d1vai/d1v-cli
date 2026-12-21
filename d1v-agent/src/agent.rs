@@ -895,7 +895,7 @@ impl Agent {
                     prompt::context_prompt(&env, self.config.instructions_max_bytes)
                 })
                 .clone();
-            let all_tools = self.descriptors(&run);
+            let all_tools = tools_for_model(&model.model, self.descriptors(&run));
             let system = vec![
                 ChatMessage::System {
                     text: prompt::base_prompt(
@@ -1992,6 +1992,35 @@ fn with_excerpt(message: &str, raw: &str) -> String {
     )
 }
 
+/// Whether a model is OpenAI's family (GPT, o-series, Codex), which is trained on
+/// `apply_patch`. Other models get `edit`. Names may carry a `provider/` prefix.
+fn prefers_apply_patch(model: &str) -> bool {
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    name.starts_with("gpt-")
+        || name.starts_with("o1")
+        || name.starts_with("o3")
+        || name.starts_with("o4")
+        || name.contains("codex")
+}
+
+/// Offers the model one file-editing tool, the one it is used to. Both would cost
+/// tokens and blur the choice. A call to the other still runs: the tool stays registered.
+fn tools_for_model(model: &str, tools: Vec<ToolDescriptor>) -> Vec<ToolDescriptor> {
+    let dropped = if prefers_apply_patch(model) {
+        "edit"
+    } else {
+        "apply_patch"
+    };
+    tools
+        .into_iter()
+        .filter(|tool| tool.name != dropped)
+        .collect()
+}
+
 fn is_exclusive(name: &str, tools: &[ToolDescriptor]) -> bool {
     if EXCLUSIVE_TOOLS.contains(&name) {
         return true;
@@ -2296,6 +2325,36 @@ fn canonical_json(value: &Value) -> String {
 mod unit_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn one_file_editing_tool_per_model_family() {
+        for model in ["gpt-5.5", "openai/gpt-4.1", "o3", "o4-mini", "gpt-5-codex"] {
+            assert!(prefers_apply_patch(model), "{model}");
+        }
+        for model in [
+            "claude-sonnet-5-5",
+            "fake-model",
+            "kimi-k2.6",
+            "gemini-2.5-pro",
+        ] {
+            assert!(!prefers_apply_patch(model), "{model}");
+        }
+        let tool = |name: &str| ToolDescriptor {
+            name: name.into(),
+            description: String::new(),
+            parameters: json!({}),
+            read_only: false,
+        };
+        let names = |model: &str| -> Vec<String> {
+            let tools = vec![tool("read"), tool("edit"), tool("apply_patch")];
+            tools_for_model(model, tools)
+                .into_iter()
+                .map(|t| t.name)
+                .collect()
+        };
+        assert_eq!(names("gpt-5.5"), ["read", "apply_patch"]);
+        assert_eq!(names("claude-sonnet-5-5"), ["read", "edit"]);
+    }
 
     #[test]
     fn argument_parsing() {

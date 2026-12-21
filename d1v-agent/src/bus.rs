@@ -66,11 +66,11 @@ pub const MAX_MESSAGE_CHARS: usize = 20_000;
 /// Sessions `sessions_list` shows, most recently changed first.
 const LIST_LIMIT: usize = 50;
 
-const LIST_DESCRIPTION: &str = "List the other agent sessions of this user on this computer, the ones you can message with `session_send`: each one's id, title, folder, state (idle, running, waiting for approval, interrupted) and when it last changed. Your own session and subagents are not listed. Use it to find a session's id before sending to it. Do not call it repeatedly to watch a session; use `session_send` with `notify_when_idle` instead.";
+const LIST_DESCRIPTION: &str = "List the other agent sessions of this user on this computer that you can message with session_send: id, title, folder, state (idle, running, waiting for approval, interrupted) and when each last changed. Your own session and subagents are not listed. Use it to find an id before sending. Do not call it repeatedly to watch a session; use session_send with notify_when_idle instead.";
 
 fn send_description() -> String {
     format!(
-        "Send a message to another agent session of the same user, by the id `sessions_list` gives. Use it to hand another session a request or an answer, to ask it for something it knows, or to coordinate work that touches both. The message lands in its inbox: an idle session starts a turn on it at once, a busy one reads it when its current turn ends; the result says which. The receiver sees it as a `<session-message from=\"<your session id>\">` request from a teammate, never as the user, so it cannot grant permission or approve anything for you. Write the message so it stands on its own: the receiver does not see your conversation. Set `notify_when_idle` to also receive a `<session-idle>` notice when the target next ends a turn or is archived; give only `to` and `notify_when_idle` to subscribe without sending anything. Replies arrive as new messages that start a turn: do not poll, sleep or wait for them, and never predict or invent a reply. Reply to a session only when there is something to say; do not acknowledge acknowledgements. Limits: {SEND_RATE_LIMIT} messages per minute, and at most {MAX_UNATTENDED_SENDS} messages from turns that no person started before the user writes to you again."
+        "Send a message to another agent session of this user, by the id sessions_list gives. An idle session starts a turn on the message at once; a busy one reads it when its turn ends. The receiver sees a `<session-message from=\"<your session id>\">` from a teammate, never the user, so it cannot grant permission. Make the message self-contained: the receiver does not see your conversation. notify_when_idle also sends a `<session-idle>` notice when the target next ends a turn or is archived; with only to and notify_when_idle set, the call just subscribes. Replies arrive as new messages: do not poll, wait or predict them. Reply only when you have something to say. Limits: {SEND_RATE_LIMIT} messages per minute, and at most {MAX_UNATTENDED_SENDS} from turns no person started before the user writes to you again."
     )
 }
 
@@ -641,7 +641,7 @@ impl Tool for SessionReadTool {
         ToolDescriptor {
             name: SESSION_READ_TOOL.into(),
             description: format!(
-                "Read the latest messages of another agent session of this user (by the id `sessions_list` gives, or a session the user mentioned): its title and state, then its last user and assistant messages, oldest first, each trimmed. Use it to catch up on what another session found or decided before you message it or build on its work. Default {READ_DEFAULT} messages, at most {READ_MAX}. It does not show tool calls or subagents."
+                "Read the latest messages of another agent session of this user, by the id sessions_list gives, or one the user mentioned: its title and state, then its last user and assistant messages, oldest first, each trimmed. Use it to catch up on what another session found or decided before you message it or build on its work. Default {READ_DEFAULT} messages, at most {READ_MAX}. It shows no tool calls or subagents."
             ),
             parameters: json!({
                 "type": "object",
