@@ -65,6 +65,91 @@ a different existing `SKILL.md` is backed up beside it as
 `https://www.d1v.ai/cli-skill.md` URL remains available and redirects to this
 canonical file.
 
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="d1v-cli architecture: clients talk to the d1vd daemon over a Unix socket; inside it the server, agent loop, tools, task supervisor and store meet through shared contracts" src="docs/architecture-light.svg" width="100%">
+</picture>
+
+`d1v-cli` is one Rust workspace. The `d1v` command talks to the d1v.ai cloud. The
+local daemon, `d1vd`, runs coding-agent sessions on your Mac for the D1V app, the
+CLI and the Chrome extension. Clients connect over a Unix socket with JSON-RPC 2.0.
+Every event has a sequence number, so a client that reconnects picks up where it
+left off. The crate-by-crate contract is in
+[docs/local-daemon/ARCHITECTURE.md](docs/local-daemon/ARCHITECTURE.md).
+
+### Design principles
+
+- **The daemon outlives the window.** Sessions and background tasks keep running
+  after the app quits, and the web or iPhone app can watch and take over. When
+  there is nothing to do, the daemon uses 4 MB and no CPU.
+- **One task model.** Everything that keeps running is a task started by the task
+  supervisor, which records where it came from (session, turn, subagent). No tool
+  starts a process on its own. That is why one page can list every background task
+  across all sessions, and why stopping a session leaves no orphan processes.
+- **Log before effect.** A tool call is written to the store before it runs. After a
+  crash, unfinished calls are marked interrupted, the session's history is kept and
+  nothing is replayed by surprise.
+- **Fail closed.** If no one is there to approve a tool call, it does not run. Only
+  the user can grant permission. Messages from other sessions, tool output, files
+  and web pages are data. Deleted files go to the Trash, and undo touches only what
+  the session itself changed.
+- **Small, bounded and paged.** Event queues have limits, task output is read by
+  tail and history by page, so a 50,000-event session resumes in under 0.2 s.
+- **Every request is lean.** The fixed prompt and tool list stay near 4k tokens.
+  Rarely used tools are fetched only when a model asks for them through
+  `more_tools`.
+- **Crates meet through contracts.** The agent loop, tools, task supervisor and store
+  never depend on each other. They share traits in `d1v-core` and wire types in
+  `d1v-proto`, and the daemon puts them together. Each part can be tested alone.
+- **Few ways to extend.** Extensions come through MCP, skills and hooks; there is no
+  plugin marketplace.
+
+## Performance
+
+D1V's local agent, `d1vd`, is a Rust daemon. It was measured beside other coding
+agents on one machine (Apple M4, 24 GB, macOS 27.2, 2026-12-22). Each agent
+talked to the same scripted local model, so the numbers show the agent's own
+overhead, not model latency and not answer quality.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench/agents-dark.svg">
+  <img alt="Time to answer one question, peak memory, fixed request size and long-session resume for d1vd, Claude Code, Codex, pi, OpenCode and CodeBuddy" src="docs/bench/agents-light.svg" width="100%">
+</picture>
+
+| Agent | Answer one question | Peak memory | Tools | Fixed tokens per request |
+|---|---:|---:|---:|---:|
+| **d1vd 0.1.55** | **20 ms** (2 ms when the daemon is already running) | **14–17 MB** | 11 | ~4.0k |
+| Claude Code 2.1.353 | 247 ms | 124–135 MB | 12 | ~12.7k |
+| Codex 0.167.0 | 698 ms | 126–134 MB | 10 | ~9.6k |
+| OpenCode 2.5.1 | 972 ms | 437–439 MB | 12 | ~5.2k |
+| pi 0.79.10 | 733 ms | 179–185 MB | 4 | ~1.4k |
+| CodeBuddy 2.191.3 | 2.7 s | 607 MB | 23 | ~25.8k |
+
+"Fixed tokens" is the system prompt plus tool definitions that each agent sends
+with every request, estimated as bytes / 4. `d1vd` keeps rarely used session and
+task tools behind a small `more_tools` lookup, so they cost nothing until a model
+asks for them. CodeBuddy is the CLI that WorkBuddy is built on. pi's time ranged
+from 0.7 s on a quiet machine to 2.6 s on a busy one.
+
+Other results from the same run:
+
+- Idle daemon: 4.0 MB memory, 0.00% CPU over 120 s. Ten sessions with 20
+  background tasks add 5.9 MB.
+- Resuming a 50,000-event session: `d1vd` reaches the first model request in
+  174 ms at 155 MB. Claude Code takes 1.0 s and 249 MB, Codex 1.0 s and 259 MB,
+  and pi 1.1 s and 395 MB. Their times include process start.
+- Stopping a command that started a child process: only pi left an orphan
+  process behind.
+- `d1vd` survives `kill -9` in the middle of a tool call: the session is marked
+  interrupted, its history is kept and the task is reclaimed. It also refuses a
+  second session that tries to write a file another session holds.
+
+The scripts, method and raw numbers are in [bench/RESULTS.md](bench/RESULTS.md).
+Re-run them with `python3 bench/agents/run.py` and redraw the charts with
+`python3 bench/charts/make_charts.py`.
+
 ## D1V Mobile App
 
 Pair the terminal workflow with [`d1vai_app`](https://github.com/d1vai/d1vai_app),

@@ -58,6 +58,77 @@ Skill 分别写入 `${CODEX_HOME:-~/.codex}/skills/d1v` 和
 时会先在同一目录备份为 `SKILL.md.d1v-backup-<UTC timestamp>`，再替换。旧地址
 `https://www.d1v.ai/cli-skill.md` 保持可用，并会重定向到这份官方文件。
 
+## 架构
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
+  <img alt="d1v-cli 架构：客户端通过 Unix socket 连接 d1vd 守护进程；内部的服务端、Agent 循环、工具、任务监督器和存储通过共享契约协作" src="docs/architecture-light.svg" width="100%">
+</picture>
+
+`d1v-cli` 是一个 Rust 工作区。`d1v` 命令连接 d1v.ai 云端。本地守护进程 `d1vd` 在
+你的 Mac 上为 D1V App、命令行和 Chrome 扩展运行编程 Agent 会话。客户端通过 Unix
+socket 用 JSON-RPC 2.0 连接。每个事件都带序号，客户端断线重连后从断点继续。各 crate
+的约定见 [docs/local-daemon/ARCHITECTURE.md](docs/local-daemon/ARCHITECTURE.md)。
+
+### 设计思想
+
+- **守护进程比窗口活得久。** App 退出后，会话和后台任务继续运行，网页端和 iPhone
+  可以查看和接管。没事做时守护进程只占 4 MB，不用 CPU。
+- **统一的任务模型。** 所有持续运行的东西都是任务监督器启动的任务，并记录来源（会话、
+  回合、子 Agent）。工具不能自己启动进程。所以一个页面能列出所有会话的后台任务，
+  停止会话也不会留下孤儿进程。
+- **先记录，再执行。** 工具调用在运行前先写入存储。崩溃后，未完成的调用被标为中断，
+  会话历史保留，不会意外重放。
+- **默认拒绝。** 没人审批的工具调用不会执行。只有用户本人能授权；其他会话的消息、
+  工具输出、文件和网页内容都只当数据。删除的文件进废纸篓，撤销只动本会话改过的东西。
+- **有上限、分页读。** 事件队列有上限，任务输出只读末尾，历史按页读取，所以 5 万事件
+  的会话不到 0.2 秒就能恢复。
+- **每次请求都精简。** 固定的提示词和工具列表保持在约 4k token。不常用的工具只在
+  模型通过 `more_tools` 要时才发送。
+- **模块之间只靠契约。** Agent 循环、工具、任务监督器和存储互不依赖，只共享
+  `d1v-core` 里的 trait 和 `d1v-proto` 里的协议类型，由守护进程组装。每一块都能单独
+  测试。
+- **扩展口子少。** 只通过 MCP、技能和 hooks 扩展，不做插件市场。
+
+## 性能
+
+D1V 的本地 Agent `d1vd` 是一个 Rust 守护进程。我们在同一台机器上（Apple M4、
+24 GB、macOS 27.2，2026-12-22）把它和其他编程 Agent 放在一起测。所有 Agent 都连
+同一个脚本化的本地模型，所以数字反映的是 Agent 自身的开销，不含模型延迟，也不代表
+回答质量。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/bench/agents-dark.svg">
+  <img alt="d1vd、Claude Code、Codex、pi、OpenCode、CodeBuddy 的回答耗时、峰值内存、每次请求固定体积和长会话恢复对比" src="docs/bench/agents-light.svg" width="100%">
+</picture>
+
+| Agent | 回答一个问题 | 峰值内存 | 工具数 | 每次请求固定 token |
+|---|---:|---:|---:|---:|
+| **d1vd 0.1.55** | **20 ms**（守护进程已在运行时 2 ms） | **14–17 MB** | 11 | 约 4.0k |
+| Claude Code 2.1.353 | 247 ms | 124–135 MB | 12 | 约 12.7k |
+| Codex 0.167.0 | 698 ms | 126–134 MB | 10 | 约 9.6k |
+| OpenCode 2.5.1 | 972 ms | 437–439 MB | 12 | 约 5.2k |
+| pi 0.79.10 | 733 ms | 179–185 MB | 4 | 约 1.4k |
+| CodeBuddy 2.191.3 | 2.7 s | 607 MB | 23 | 约 25.8k |
+
+“固定 token”指每次请求都要带上的系统提示和工具定义，按字节数除以 4 估算。`d1vd`
+把不常用的会话和任务工具放在一个很小的 `more_tools` 查询后面，模型用到时才发送。
+CodeBuddy 是 WorkBuddy 底层的命令行工具。pi 的耗时在机器空闲时约 0.7 秒，繁忙时
+到 2.6 秒。
+
+同一轮测试的其他结果：
+
+- 空闲守护进程：120 秒内 4.0 MB 内存、CPU 0.00%。10 个会话加 20 个后台任务只多用
+  5.9 MB。
+- 恢复 5 万事件的会话：`d1vd` 174 ms 发出第一次模型请求，内存 155 MB。Claude Code
+  1.0 秒、249 MB，Codex 1.0 秒、259 MB，pi 1.1 秒、395 MB，它们的时间包含进程启动。
+- 停止一个会派生子进程的命令：只有 pi 留下了孤儿进程。
+- 工具执行中途 `kill -9` 守护进程，`d1vd` 能恢复：会话标为中断，历史保留，任务被
+  回收。另一个会话想写已被占用的文件时会被拒绝。
+
+脚本、方法和原始数据见 [bench/RESULTS.md](bench/RESULTS.md)。用
+`python3 bench/agents/run.py` 重跑，用 `python3 bench/charts/make_charts.py` 重画图表。
+
 ## D1V 移动端
 
 配合 [`d1vai_app`](https://github.com/d1vai/d1vai_app) 使用 D1V。它是 d1v.ai
