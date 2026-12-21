@@ -96,10 +96,10 @@ impl Tool for SubagentTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "description": {"type": "string", "description": "A short 3-5 word label for the task, shown to the user."},
-                    "prompt": {"type": "string", "description": "The brief for a new subagent, with all the context it needs; or the follow-up message when `id` is given."},
-                    "type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "Which kind of subagent to start (default general)."},
-                    "id": {"type": "string", "description": "Send a follow-up to an existing subagent of this session, running or finished, by the id its start returned. Omit to start a new one."}
+                    "description": {"type": "string", "description": "3-5 word label shown to the user."},
+                    "prompt": {"type": "string", "description": "The brief with all the context it needs; the follow-up message when `id` is given."},
+                    "type": {"type": "string", "enum": ["explore", "general", "plan"], "description": "Kind (default general)."},
+                    "id": {"type": "string", "description": "Follow up with an existing subagent (running or finished) by its id; omit to start a new one."}
                 },
                 "required": ["prompt"],
                 "additionalProperties": false

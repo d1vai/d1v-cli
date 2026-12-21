@@ -15,6 +15,22 @@
     19 KB of definitions), Claude Code ~12.7k, Codex ~9.6k, OpenCode ~5.2k, pi ~1.4k.
   - Residual: d1vd's fixed request size is above the 4k target. WorkBuddy's CodeBuddy
     launcher needs its own login and cannot use the scripted model, so it is not compared.
+- [x] Fixed request size toward the 4k-token target (main agent, first request, bytes
+  measured with `bench/agents` and the dump script).
+  - Done: tool descriptions and a per-model edit tool (07396ef) 26.5 KB; shorter
+    parameter descriptions and system prompt 21.6 KB -> 19.7 KB; the session and task
+    tools (`sessions_list`, `session_send`, `session_read`, `task_output`, `task_stop`)
+    deferred behind `more_tools` (`d1v-agent/src/deferred.rs`) 17.2 KB (11 tools, 11.4 KB
+    of definitions, 5.4 KB of system prompt). A deferred tool is offered from the request
+    after `more_tools` named it or the model called it; it stays registered, so a call
+    that skips the lookup still runs. After a compaction the lookup is forgotten and the
+    tool is hidden again until asked for.
+  - Evidence: `cargo test --workspace` green; new tests
+    `a_deferred_tool_is_offered_after_more_tools_looked_it_up`,
+    `deferred_tools_are_offered_once_looked_up_or_called`,
+    `more_tools_returns_the_definitions_it_holds`, prompt test extended.
+  - Residual: not yet tried with real models (do they call `more_tools` first, or call
+    a hidden tool directly); about 1.2 KB above 16 KB (4k tokens at 4 bytes per token).
 - [ ] Next: idle and 10-session resource baseline, large-session resume, and the macOS
   app comparison (launch, footprint, session switch, streaming hitches).
 

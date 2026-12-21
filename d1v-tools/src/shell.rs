@@ -87,11 +87,11 @@ impl Tool for ShellTool {
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "description": {"type": "string", "description": "Clear, concise description of what this command does in active voice, 5-10 words (shown in the UI)."},
+                    "description": {"type": "string", "description": "What the command does, 5-10 words (shown in the UI)."},
                     "command": {"type": "string", "description": "Shell command string to execute"},
-                    "workdir": {"type": "string", "description": "Working directory to execute the command in. Defaults to the session working directory; a relative path is resolved against it. When possible, avoid changing directories in the command and set the working directory here instead."},
-                    "timeout": {"type": "integer", "minimum": 0, "description": "Optional timeout in milliseconds (default 120000, at most 600000). When it expires, a foreground command moves to the background and the call returns its task id; you are notified when it finishes."},
-                    "run_in_background": {"type": "boolean", "description": "Run the command in the background and return at once; you are notified when it ends. Do not poll for completion."}
+                    "workdir": {"type": "string", "description": "Working directory (default: the session directory). Set it here instead of using `cd`."},
+                    "timeout": {"type": "integer", "minimum": 0, "description": "Timeout in ms (default 120000, max 600000). On expiry the command moves to the background and you are notified when it finishes."},
+                    "run_in_background": {"type": "boolean", "description": "Return at once and run in the background; you are notified when it ends."}
                 },
                 "required": ["command"],
                 "additionalProperties": false

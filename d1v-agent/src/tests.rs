@@ -1772,7 +1772,9 @@ async fn a_session_message_runs_a_turn_in_its_envelope_and_tells_watchers_when_i
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    assert!(names.contains(&"sessions_list") && names.contains(&"session_send"));
+    // The session tools are deferred: named in the prompt, defined once looked up.
+    assert!(names.contains(&"more_tools"));
+    assert!(!names.contains(&"session_send"));
     let system = match &request.messages[0] {
         ChatMessage::System { text } => text.clone(),
         other => panic!("{other:?}"),
@@ -2022,8 +2024,11 @@ async fn a_side_session_gets_no_subagent_or_session_bus_tools() {
             .collect()
     };
     let main = names(0);
-    for tool in ["subagent", "sessions_list", "session_send", "session_read"] {
+    for tool in ["subagent", "more_tools"] {
         assert!(main.iter().any(|name| name == tool), "{main:?}");
+    }
+    for tool in ["sessions_list", "session_send", "session_read"] {
+        assert!(!main.iter().any(|name| name == tool), "{main:?}");
     }
     let side_tools = names(1);
     assert!(side_tools.iter().any(|name| name == "read"));
@@ -2033,6 +2038,59 @@ async fn a_side_session_gets_no_subagent_or_session_bus_tools() {
             "{side_tools:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_deferred_tool_is_offered_after_more_tools_looked_it_up() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "more_tools", r#"{"names":["task_stop"]}"#)]),
+        calls(&[("c2", "task_stop", "{}")]),
+        text("done"),
+    ]));
+    let agent = agent(
+        &harness,
+        registry(vec![
+            probe("read", true, &log),
+            probe("task_stop", false, &log),
+        ]),
+        AgentConfig::default(),
+    );
+    harness.send("stop it");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    let requests = harness.llm.requests();
+    let names = |index: usize| -> Vec<String> {
+        requests[index]
+            .tools
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect()
+    };
+    assert_eq!(names(0), ["more_tools", "read", "subagent", "wrap_up"]);
+    assert_eq!(
+        names(1),
+        ["more_tools", "read", "subagent", "task_stop", "wrap_up"]
+    );
+    let result = requests[1]
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::Tool { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(result.contains("task_stop"), "{result}");
+    // The deferred tool ran.
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|name| name.as_str() == "start:task_stop")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]

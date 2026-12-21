@@ -287,12 +287,14 @@ impl Agent {
             main_tools.register(Arc::new(SessionsListTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionSendTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionReadTool::new(bus.clone())));
-            let side_tools = main_tools.filtered(|tool| {
+            let side_tools = crate::deferred::with_more_tools(main_tools.filtered(|tool| {
                 tool.name != crate::subagent::SUBAGENT_TOOL
                     && tool.name != SESSIONS_LIST_TOOL
                     && tool.name != SESSION_SEND_TOOL
                     && tool.name != SESSION_READ_TOOL
-            });
+            }));
+            let main_tools = crate::deferred::with_more_tools(main_tools);
+            let base_tools = crate::deferred::with_more_tools(base_tools);
             Self {
                 side_tools,
                 media: Mutex::new(VecDeque::new()),
@@ -907,12 +909,6 @@ impl Agent {
                 ChatMessage::System { text: context },
             ];
             let last_step = self.config.max_steps > 0 && step >= self.config.max_steps;
-            let request_tools = if last_step {
-                Vec::new()
-            } else {
-                all_tools.clone()
-            };
-
             let mut history = match self.history(&run, &mut log) {
                 Ok(history) => history,
                 Err(error) => {
@@ -923,6 +919,14 @@ impl Agent {
                     );
                     return result;
                 }
+            };
+
+            // Deferred tools are offered once the model has asked for them.
+            let request_tools = if last_step {
+                Vec::new()
+            } else {
+                let messages = history.messages();
+                crate::deferred::offered(&all_tools, &crate::deferred::unlocked(&messages))
             };
 
             // Compaction check before every request.

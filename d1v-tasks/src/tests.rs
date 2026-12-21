@@ -86,6 +86,7 @@ impl Inbox for FakeStore {
             created_at: now_ms(),
             attachments: Vec::new(),
             mentions: Vec::new(),
+            route: None,
         };
         self.inbox.lock().unwrap().push(item.clone());
         Ok(item)

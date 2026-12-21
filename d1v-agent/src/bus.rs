@@ -711,8 +711,8 @@ impl Tool for SessionSendTool {
                 "type": "object",
                 "properties": {
                     "to": {"type": "string", "description": "The id of the session to message, from sessions_list."},
-                    "message": {"type": "string", "description": "What to send. It must stand on its own: the receiver does not see your conversation. Omit it to only subscribe with notify_when_idle."},
-                    "notify_when_idle": {"type": "boolean", "description": "Also receive a <session-idle> notice once, when the session next ends a turn or is archived (default false)."}
+                    "message": {"type": "string", "description": "What to send; it must stand on its own. Omit to only subscribe with notify_when_idle."},
+                    "notify_when_idle": {"type": "boolean", "description": "Also get one <session-idle> notice when it next ends a turn (default false)."}
                 },
                 "required": ["to"],
                 "additionalProperties": false

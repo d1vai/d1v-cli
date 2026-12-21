@@ -49,7 +49,7 @@ impl Tool for EditTool {
                     "path": {"type": "string", "description": "File to edit"},
                     "oldString": {"type": "string", "description": "Exact text to find and replace"},
                     "newString": {"type": "string", "description": "Text to replace oldString with (must differ from oldString)"},
-                    "replaceAll": {"type": "boolean", "description": "Whether to replace every occurrence of oldString. When false, oldString must match exactly once. Defaults to false."}
+                    "replaceAll": {"type": "boolean", "description": "Replace every occurrence (default: oldString must match exactly once)."}
                 },
                 "required": ["path", "oldString", "newString"],
                 "additionalProperties": false

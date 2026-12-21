@@ -318,9 +318,9 @@ impl Tool for GlobTool {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "description": "Glob pattern to match files against"},
-                    "path": {"type": "string", "description": "Directory to search. Defaults to the current working directory."},
-                    "hidden": {"type": "boolean", "description": "Include hidden files and directories (default: false)."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matching files to return (default: 100)"}
+                    "path": {"type": "string", "description": "Directory to search (default: working directory)."},
+                    "hidden": {"type": "boolean", "description": "Include hidden files (default false)."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Max files (default 100)."}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -443,11 +443,11 @@ impl Tool for GrepTool {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string", "minLength": 1, "description": "Regular expression or literal text to match in file contents."},
-                    "path": {"type": "string", "description": "File or directory to search. Defaults to the current working directory."},
-                    "include": {"type": "string", "description": "Glob pattern to filter files (for example, \"*.js\" or \"*.{ts,tsx}\")"},
-                    "literal": {"type": "boolean", "description": "Treat `pattern` as exact text instead of a regular expression (default: false)."},
-                    "caseSensitive": {"type": "boolean", "description": "Use case-sensitive matching (default: true)."},
-                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum number of matching lines to return (default: 100)"}
+                    "path": {"type": "string", "description": "File or directory to search (default: working directory)."},
+                    "include": {"type": "string", "description": "Glob filter, e.g. \"*.{ts,tsx}\""},
+                    "literal": {"type": "boolean", "description": "Match `pattern` as exact text (default false)."},
+                    "caseSensitive": {"type": "boolean", "description": "Case-sensitive (default true)."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Max lines (default 100)."}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
