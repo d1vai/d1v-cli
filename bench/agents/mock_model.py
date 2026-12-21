@@ -17,7 +17,9 @@ model money. Replies are scripted:
 
 Control endpoints (JSON):
 
-- POST /_bench/reset    {"scenario": "text" | "tool"}  clears the record
+- POST /_bench/reset    {"scenario": "text" | "tool", "command": "...", "tool_args": {...}}
+                        clears the record; `command` replaces `echo bench-ok` in the shell
+                        call and `tool_args` adds fields to it (e.g. run_in_background)
 - GET  /_bench/requests                                 the record so far
 
 Standard library only, so it runs anywhere Python 3.9+ runs.
@@ -36,17 +38,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REPLY_TEXT = "bench-ok: done."
 SHELL_TOOL_NAMES = ("bash", "shell", "exec_command", "run_shell_command", "shell_command")
 BENCH_COMMAND = "echo bench-ok"
+# Extra arguments for the shell call, set per run through /_bench/reset ("tool_args").
+TOOL_ARGS: dict = {}
 
 
 class Record:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.scenario = "text"
+        self.command = BENCH_COMMAND
+        self.extra_args: dict = {}
         self.requests: list[dict] = []
 
-    def reset(self, scenario: str) -> None:
+    def reset(self, scenario: str, command: str | None = None,
+              extra_args: dict | None = None) -> None:
         with self.lock:
             self.scenario = scenario
+            self.command = command or BENCH_COMMAND
+            self.extra_args = extra_args or {}
             self.requests = []
 
     def add(self, entry: dict) -> None:
@@ -146,7 +155,8 @@ def shell_tool(tools: list[dict]) -> tuple[str, dict] | None:
         for key in ("command", "cmd"):
             if key in properties:
                 kind = properties[key].get("type")
-                args[key] = ["bash", "-lc", BENCH_COMMAND] if kind == "array" else BENCH_COMMAND
+                command = RECORD.command
+                args[key] = ["bash", "-lc", command] if kind == "array" else command
                 break
         else:
             continue
@@ -157,6 +167,8 @@ def shell_tool(tools: list[dict]) -> tuple[str, dict] | None:
             kind = (properties.get(key) or {}).get("type")
             args[key] = {"string": "bench", "integer": 10000, "number": 10000,
                          "boolean": False, "array": []}.get(kind, "bench")
+        args.update({k: v for k, v in RECORD.extra_args.items()
+                     if k in properties or not properties})
         return name, args
     return None
 
@@ -370,8 +382,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         raw = self.read_body()
         if path == "/_bench/reset":
-            scenario = (json.loads(raw or b"{}").get("scenario")) or "text"
-            RECORD.reset(scenario)
+            request = json.loads(raw or b"{}")
+            scenario = request.get("scenario") or "text"
+            RECORD.reset(scenario, request.get("command"), request.get("tool_args"))
             self.send_json({"ok": True, "scenario": scenario})
             return
         try:

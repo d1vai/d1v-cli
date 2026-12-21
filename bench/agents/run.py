@@ -265,6 +265,31 @@ class OpenCode(CliAgent):
         return [self.binary, "run", "-m", f"bench/{MODEL}", prompt], env
 
 
+class CodeBuddy(CliAgent):
+    """CodeBuddy CLI (the engine behind WorkBuddy), pointed at the mock through a custom
+    model in a throwaway `models.json`. CODEBUDDY_CONFIG_DIR keeps the user's `~/.codebuddy`
+    (login, sessions, settings) untouched; a dummy CODEBUDDY_API_KEY stands in for the
+    login in print mode, so no real account or backend is used."""
+
+    def __init__(self) -> None:
+        super().__init__("codebuddy", "codebuddy")
+
+    def prepare(self, home, base_url):
+        root = home / ".codebuddy"
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "models.json").write_text(json.dumps({"models": [{
+            "id": MODEL, "name": MODEL, "vendor": "bench", "apiKey": "bench-key",
+            "url": f"{base_url}/v1/chat/completions", "supportsToolCall": True,
+            "maxInputTokens": 128000, "maxOutputTokens": 4096}]}, indent=2))
+
+    def command(self, home, base_url, prompt):
+        env = base_env(home)
+        env.update(CODEBUDDY_CONFIG_DIR=str(home / ".codebuddy"), CODEBUDDY_API_KEY="bench-key",
+                   DISABLE_TELEMETRY="1", DISABLE_AUTOUPDATER="1")
+        return [self.binary, "-p", prompt, "--model", MODEL, "--dangerously-skip-permissions",
+                "--output-format", "json"], env
+
+
 class D1vd:
     """The D1V daemon, driven over its socket the way the app drives it."""
 
@@ -419,9 +444,11 @@ def requests_between(base_url: str, start: float, end: float, slack: float = 0.5
     return [entry for entry in record if start - 0.001 <= entry["t"] <= end + slack]
 
 
-def reset(base_url: str, scenario: str) -> None:
+def reset(base_url: str, scenario: str, command: str | None = None,
+          tool_args: dict | None = None) -> None:
+    body = {"scenario": scenario, "command": command, "tool_args": tool_args or {}}
     request = urllib.request.Request(f"{base_url}/_bench/reset", method="POST",
-                                     data=json.dumps({"scenario": scenario}).encode(),
+                                     data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
     urllib.request.urlopen(request, timeout=10).read()
 
@@ -553,18 +580,82 @@ def make_project(root: Path) -> Path:
     return project
 
 
+def startup_cases(d1vd: str) -> list[tuple[str, list[str]]]:
+    """(label, command) for the startup-only table; cases whose binary is missing are skipped
+    by the caller. `codex native` is the platform binary inside the npm package."""
+    cases = [("d1vd (Rust)", [d1vd, "--version"])]
+    for label, binary in (("claude code", "claude"), ("codex", "codex")):
+        cases.append((label, [binary, "--version"]))
+    codex = shutil.which("codex")
+    if codex:
+        package = Path(os.path.realpath(codex)).parent.parent
+        for native in package.glob("node_modules/@openai/codex-darwin-arm64/vendor/*/bin/codex"):
+            cases.append(("codex native", [str(native), "--version"]))
+            break
+    for label, binary in (("pi", "pi"), ("opencode", "opencode"), ("codebuddy", "codebuddy")):
+        cases.append((label, [binary, "--version"]))
+    return cases
+
+
+def startup_only(runs: int, d1vd: str, out: str | None) -> None:
+    """Cold start of `<agent> --version`: wall time and peak RSS (wait4 rusage) of the
+    process tree it spawned, median over `runs` after one warm-up. Not a model run."""
+    rows = []
+    for name, cmd in startup_cases(d1vd):
+        if shutil.which(cmd[0]) is None and not os.access(cmd[0], os.X_OK):
+            print(f"skip {name}: not installed", flush=True)
+            continue
+        times, peaks = [], []
+        for index in range(runs + 1):
+            started = time.perf_counter()
+            pid = os.posix_spawnp(cmd[0], cmd, os.environ, file_actions=[
+                (os.POSIX_SPAWN_OPEN, 1, os.devnull, os.O_WRONLY, 0),
+                (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0)])
+            _, _, usage = os.wait4(pid, 0)
+            elapsed = (time.perf_counter() - started) * 1000
+            if index:  # the first run is a warm-up
+                times.append(elapsed)
+                peaks.append(usage.ru_maxrss / 1048576)  # bytes on macOS
+        ordered = sorted(times)
+        rows.append({"agent": name, "median_ms": statistics.median(times),
+                     "p90_ms": ordered[max(0, int(len(ordered) * 0.9) - 1)],
+                     "peak_mb": statistics.median(peaks), "runs": runs})
+    lines = ["# Agent startup (`--version`, cold process)", "",
+             f"- Date: {dt.datetime.now().isoformat(timespec='seconds')}",
+             f"- Machine: {machine()}", f"- Runs: {runs} after one warm-up; medians", "",
+             "| Agent | Median ms | p90 ms | Peak RSS MB |", "|---|---|---|---|"]
+    lines += [f"| {r['agent']} | {fmt(r['median_ms'], 1)} | {fmt(r['p90_ms'], 1)} | "
+              f"{fmt(r['peak_mb'], 1)} |" for r in rows]
+    text = "\n".join(lines) + "\n"
+    print(text)
+    if out:
+        folder = Path(out)
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "startup.json").write_text(json.dumps({"machine": machine(), "rows": rows},
+                                                        indent=2))
+        (folder / "startup.md").write_text(text)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compare coding agents against a local "
                                      "scripted model.")
-    parser.add_argument("--agents", default="d1vd,claude,codex,pi,opencode")
+    parser.add_argument("--agents", default="d1vd,claude,codex,pi,opencode,codebuddy")
     parser.add_argument("--scenarios", default="text,tool")
-    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--runs", type=int, default=None, help="measured runs (default 5; "
+                        "10 with --startup-only)")
     parser.add_argument("--d1vd", default=os.environ.get("D1VD_BIN", DEFAULT_D1VD))
     parser.add_argument("--out", default=None, help="results folder (default: a temp folder)")
+    parser.add_argument("--startup-only", action="store_true",
+                        help="only measure cold start of `--version` (median of --runs, default "
+                        "10) for every agent; no mock model, nothing else runs")
     args = parser.parse_args()
+    if args.startup_only:
+        startup_only(args.runs or 10, args.d1vd, args.out)
+        return
 
+    args.runs = args.runs or 5
     catalog = {"d1vd": D1vd(args.d1vd), "claude": ClaudeCode(), "codex": Codex(), "pi": Pi(),
-               "opencode": OpenCode()}
+               "opencode": OpenCode(), "codebuddy": CodeBuddy()}
     wanted = [name.strip() for name in args.agents.split(",") if name.strip()]
     scenarios = [name.strip() for name in args.scenarios.split(",") if name.strip()]
     out = Path(args.out or tempfile.mkdtemp(prefix="agent-bench-"))

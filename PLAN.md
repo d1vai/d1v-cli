@@ -31,8 +31,15 @@
     `more_tools_returns_the_definitions_it_holds`, prompt test extended.
   - Residual: not yet tried with real models (do they call `more_tools` first, or call
     a hidden tool directly); about 1.2 KB above 16 KB (4k tokens at 4 bytes per token).
-- [ ] Next: idle and 10-session resource baseline, large-session resume, and the macOS
-  app comparison (launch, footprint, session switch, streaming hitches).
+- [x] Resource baseline, robustness and desktop comparison harnesses, CodeBuddy added;
+  full run on the installed notarized d1vd 0.1.55 recorded in `bench/RESULTS.md`.
+  - Evidence: `bench/agents/{run,resource_bench,robust}.py`, `bench/desktop/run.py`;
+    idle 4.0 MB / 0.00% CPU, 20 tasks +5.9 MB, 50k-event resume 174 ms and 155 MB, only pi
+    leaves an orphan process, D1V 26 MB install and 1.8 s cold launch.
+  - Residual: `events.subscribe` without `tail` is refused above about 4,000 events
+    (hub queue 4,096); check the app always passes `tail`. Not measured: Terminal-Bench,
+    session-switch latency and streaming smoothness in the apps, energy, cold launch of
+    Claude and ChatGPT.
 
 # WorkBuddy CodeBuddy CLI
 
