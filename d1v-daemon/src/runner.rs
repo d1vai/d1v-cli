@@ -120,12 +120,16 @@ impl Runner {
         let Some(me) = self.me.upgrade() else { return };
         let session_id = session_id.to_string();
         tokio::spawn(async move {
-            me.engine.run_turn(&session_id, cancel).await;
+            let outcome = me.engine.run_turn(&session_id, cancel).await;
             if let Some(hooks) = &me.hooks {
                 hooks.turn_finished(&session_id);
             }
             if let Some(slot) = me.slots.lock().unwrap().get_mut(&session_id) {
                 slot.running = None;
+            }
+            // Do not advance the queue past a rejected model or failed login.
+            if outcome == TurnOutcome::Failed {
+                return;
             }
             // Messages queued during the turn start the next one.
             let pending = me.store.sessions_with_inbox().unwrap_or_default();

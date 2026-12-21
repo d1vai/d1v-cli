@@ -147,6 +147,7 @@ pub trait EventLog {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InboxItem {
+    pub route: Option<(Option<String>, String)>,
     pub id: String,
     pub session_id: SessionId,
     pub source: MessageSource,
@@ -160,13 +161,14 @@ pub struct InboxItem {
 /// What a message carries besides its text.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MessageExtras {
+    pub target: Option<d1v_proto::DefaultModel>,
     pub attachments: Vec<Attachment>,
     pub mentions: Vec<Mention>,
 }
 
 impl MessageExtras {
     pub fn is_empty(&self) -> bool {
-        self.attachments.is_empty() && self.mentions.is_empty()
+        self.target.is_none() && self.attachments.is_empty() && self.mentions.is_empty()
     }
 }
 
@@ -192,6 +194,13 @@ pub trait Inbox {
     /// Removes and returns pending items, oldest first. With `steer_only`, queued
     /// items stay for the next turn.
     fn take_inbox(&self, session_id: &str, steer_only: bool) -> Result<Vec<InboxItem>>;
+    fn take_steer_for(
+        &self,
+        session_id: &str,
+        _route: &(Option<String>, String),
+    ) -> Result<Vec<InboxItem>> {
+        self.take_inbox(session_id, true)
+    }
     /// Sessions that have pending items.
     fn sessions_with_inbox(&self) -> Result<Vec<SessionId>>;
     /// The session's pending items, oldest first, without taking them.

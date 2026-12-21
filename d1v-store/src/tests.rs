@@ -306,6 +306,7 @@ fn pending_inbox_lists_cancels_and_promotes() {
             "second",
             Delivery::Queue,
             MessageExtras {
+                target: None,
                 attachments: Vec::new(),
                 mentions: vec![d1v_proto::Mention::File {
                     path: "src/a.rs".into(),
@@ -1454,6 +1455,7 @@ fn inbox_extras_round_trip_and_old_rows_still_read() {
     assert_eq!(old.side_of, None);
     assert_eq!(old.seeded_through, None);
     let extras = MessageExtras {
+        target: None,
         attachments: vec![Attachment {
             path: "/h/attachments/ses_old/ab.png".into(),
             name: "shot.png".into(),
@@ -1563,4 +1565,55 @@ fn import_records_are_kept_per_source_and_replaced_by_the_next_import() {
     assert_eq!(store.imports("claude_code").unwrap(), vec![later]);
     assert_eq!(store.imports("codex").unwrap().len(), 1);
     assert!(store.imports("other").unwrap().is_empty());
+}
+
+#[test]
+fn queued_model_changes_split_turns() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let s = new_session(&store, "routes");
+    let a = store
+        .push_inbox(&s.id, MessageSource::User, "a", Delivery::Queue)
+        .unwrap();
+    store
+        .update_session(
+            &s.id,
+            SessionPatch {
+                provider: Some(Some("agent:claude".into())),
+                model: Some("opus".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let b = store
+        .push_inbox(&s.id, MessageSource::User, "b", Delivery::Steer)
+        .unwrap();
+    assert!(
+        store
+            .take_steer_for(&s.id, a.route.as_ref().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(store.take_inbox(&s.id, false).unwrap(), vec![a]);
+    assert_eq!(store.take_inbox(&s.id, false).unwrap(), vec![b]);
+}
+
+#[test]
+fn stale_client_does_not_send_to_another_provider() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let s = new_session(&store, "stale");
+    let result = store.push_inbox_with(
+        &s.id,
+        MessageSource::User,
+        "private",
+        Delivery::Queue,
+        MessageExtras {
+            target: Some(d1v_proto::DefaultModel {
+                provider: Some("agent:claude".into()),
+                model: "sonnet".into(),
+            }),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(result, Err(CoreError::Conflict(_))));
+    assert!(store.pending_inbox(&s.id).unwrap().is_empty());
 }

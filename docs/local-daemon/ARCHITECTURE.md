@@ -61,6 +61,59 @@ The list is `DISPATCHED` in `d1v-daemon/src/rpc.rs`; a unit test there reads the
 `Rpc::handle` and fails when the two differ, and the e2e test
 `hello_lists_every_method_the_daemon_answers` calls every listed method.
 
+## Local desktop agents
+
+Open the model menu in a local session. Installed Codex, Claude Code, Copilot
+OpenCode and CodeBuddy CLIs appear alongside PAI and saved profiles. Sign in using each
+product's CLI first. A desktop chat app by itself does not provide a CLI login.
+OpenCode models retain their full provider path, including DeepSeek and OpenRouter.
+On macOS, D1V also finds the light CLI bundled by WorkBuddy at its standard Applications
+location. A standalone CodeBuddy CLI on PATH takes priority. Choose CodeBuddy · WorkBuddy
+and its Default model to use the account's own model setting. The standalone CLI can sign
+in through `/login`. D1V does not extract WorkBuddy credentials or query CodeBuddy quotas.
+Use Settings → Model Providers → Local agent usage to request a new snapshot.
+The D1V wallet remains in Account.
+
+D1V owns the conversation. Each CLI step receives the model-visible text history
+(including earlier tool results) on stdin in a temporary directory. Switching
+providers therefore shares that context with the selected service. This adapter
+supports text only. It replays the conversation for each step and can consume
+more quota than a persistent native session. It does not import external threads.
+The CLI is a trusted local program running as the current user. D1V advertises its
+own tools in the prompt and routes structured tool requests through its usual
+approval checks. CLI output is buffered until completion.
+
+| RPC | Example parameters | Effect |
+| --- | --- | --- |
+| `models.list` | `{"include_agents":true}` | Adds `kind: "agent"` entries to the regular catalogue. No provider profile is created. |
+| `sessions.update` | `{"session_id":"…","provider":"agent:opencode","model":"deepseek/chat"}` | Sets the route for subsequent messages. Use an ID returned by the catalogue. |
+| `sessions.send` | `{"session_id":"…","text":"Continue","target":{"provider":"agent:opencode","model":"deepseek/chat"}}` | Atomically rejects a mismatched selection before enqueue. Older clients may omit target. |
+| `usage.list` | `{}` | Returns providers with id, name, account, accounts, status and windows. Each window contains a label and used percentage. Missing data has an empty list. |
+| `account.switch` | `{"id":"codex","account":"work"}` | Chooses a device-wide CLI home for future launches. Returns a conflict while a matching session is running or waiting. |
+
+The inbox saves the explicit provider and model with each entry. Consecutive
+messages with the same route can be batched. A different route waits for the
+next turn, including when sent as steering. Model changes leave the current
+main loop on its original route. Permission changes still apply immediately.
+Failure pauses automatic queue advancement. Codex and Claude receive explicit
+model flags. Copilot and OpenCode 2 use ACP model selection before the prompt.
+OpenCode 1 uses the run command with the selected provider/model.
+
+The default account uses the CLI environment. To add a separate account, initialize
+a dedicated CLI home under `<daemon root>/accounts/codex/work` using CODEX_HOME,
+or `<daemon root>/accounts/claude/work` using CLAUDE_CONFIG_DIR. Sign in there
+with the corresponding CLI. Refresh usage to see the directory name in settings.
+Use simple directory names such as work or personal. Select default to return
+to the system login. D1V stores the selected name and never copies the token.
+A separate Claude home using only a custom Keychain item may lack usage data.
+
+OpenCode Go usage checks D1V_OPENCODE_GO_KEY in the daemon environment, active
+SQLite credentials, auth.json and OPENCODE_API_KEY, in that order. The first
+matching credential is used. A denied response is shown as denied. There is no
+browser-cookie import or Console balance scraping. Codex and Claude use existing
+OAuth logins. Copilot tries its CLI quota RPC first. Refresh expired credentials
+through the vendor CLI. The app never receives the raw upstream response.
+
 ## Model resolution and the account default project
 
 A session's model endpoint is resolved on every request, in this order:

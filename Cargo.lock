@@ -1096,6 +1096,7 @@ dependencies = [
  "ignore",
  "libc",
  "memchr",
+ "reqwest",
  "rusqlite",
  "ruzstd",
  "serde",

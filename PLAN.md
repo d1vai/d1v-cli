@@ -1,3 +1,34 @@
+# WorkBuddy CodeBuddy CLI
+
+- Goal: expose the existing CodeBuddy installation in the native D1V session picker.
+- Background: WorkBuddy ships only its lite bundle. The raw launcher reports a version
+  but cannot start its full bundle. Its lite launcher handles JSON print mode; the local
+  ACP probe exits without a handshake. Standalone npm installations use normal CLI discovery.
+- Validators: @session-runtime-qa and @cli-json-qa with a fake child and a real logged-out CLI
+  smoke check. The vendor handles its own login in WorkBuddy or through CodeBuddy's `/login`.
+- [x] Discover and route CodeBuddy with D1V-owned tools. The actual daemon lists
+  `agent:codebuddy` and its default model with a Finder-style PATH. Daemon unit tests
+  (60 passed, 1 ignored) and the fake-CLI routing test passed. The WorkBuddy 2.185.0
+  light bundle accepted the print flags and reported missing authentication under an
+  isolated home. Live authenticated generation remains unverified.
+- [x] Notarize and install the updated macOS app. Confirm CodeBuddy · WorkBuddy · Default
+  appears in the installed application's model menu. The macOS suite recorded 732 cases,
+  25 skipped and no failures, and the iOS build passed. Windows uses normal executable
+  and npm shim discovery, with live Windows verification still open.
+
+# Native desktop agent routing and usage
+
+The existing session options select one provider and model. Local CLIs use their
+own login state. See [the RPC examples](docs/local-daemon/ARCHITECTURE.md#local-desktop-agents).
+
+- Previous batch verified model routing and usage over the daemon socket and shipped the
+  notarized macOS build. The four prior agents and their usage results were checked locally.
+- [ ] @auth-state-qa live alternate CLI login and expired token verification,
+  paid generations, and Windows native validation remain open. Windows packaging
+  requires MakePri.exe and cross-checking aws-lc-sys requires Windows C headers.
+  Check the packaged app on Windows with each CLI signed in and signed out.
+  OpenCode Console fallback is not implemented.
+
 # Goal: Windows security review fixes for the local daemon
 
 ## Current Execution
@@ -115,46 +146,9 @@
 
 ---
 
-# Goal: `hello` lists the daemon's methods
+## Completed handshake work
 
-## Current Execution
-
-- Goal: a client learns at connect time which RPC methods this daemon answers, so the
-  apps hide what an older daemon lacks before calling it instead of after a
-  `method_not_found`.
-- Background: contract in `docs/local-daemon/ARCHITECTURE.md` ("Handshake").
-  `PROTOCOL_VERSION` stays 1; the field is additive and optional, old clients ignore it.
-- Selected validators: `@session-runtime-qa`, `@cli-json-qa`.
-- Todo:
-  - [x] `HelloResult.methods: Option<Vec<String>>` in `d1v-proto`, skipped when `None`.
-    - Evidence: `method::tests::hello_methods_are_optional_on_the_wire` (an old reply
-      without it decodes; `None` serializes to the old shape).
-  - [x] `d1vd` fills it from `DISPATCHED` in `d1v-daemon/src/rpc.rs`, sorted.
-    - Evidence: `rpc::tests::dispatched_methods_are_the_arms_of_handle` reads `rpc.rs`
-      and compares the `methods::*` arms of `Rpc::handle` with `DISPATCHED` (checked
-      to fail when an entry is dropped or repeated);
-      `rpc::tests::dispatched_methods_are_sorted_and_unique`;
-      e2e `hello_lists_every_method_the_daemon_answers` calls every listed method and
-      gets no `method_not_found`, while an unknown name gets it.
-  - [x] macOS unchanged.
-    - Evidence: `cargo test --workspace` 846 passed, 0 failed, 1 ignored (the 842 + 1
-      ignored baseline plus the 4 tests above); `cargo tree --target
-      aarch64-apple-darwin` equal to HEAD; no prompt, tool or dependency changes. The
-      app's `LocalHelloResult` decodes with fixed `CodingKeys` and ignores the new key;
-      its `LocalDaemonIntegrationTests` passed (6) against this `d1vd`.
-
-### Validator Handoff
-
-- Result: passed on macOS.
-- Checked: wire shape with and without `methods`, list equals the dispatcher, every
-  listed method dispatched, macOS app handshake against the new daemon.
-- Failed: none.
-- Not checked: the Windows daemon build (no platform code changed).
-- Risk: a method dispatched outside `Rpc::handle`'s `match` (none today) would not be
-  seen by the source check; the e2e test only proves listed methods are dispatched.
-- Plan update: complete.
-
----
+The additive `hello.methods` field and dispatch checks are documented in `docs/local-daemon/ARCHITECTURE.md`.
 
 # Goal: Local daemon (`d1vd`) on Windows
 

@@ -326,6 +326,7 @@ impl Agent {
         // with the parent's turn.
         let round_turn = new_id("turn");
         let run = Run {
+            route: None,
             session_id: ctx.session_id.clone(),
             turn_id: round_turn.clone(),
             path: path.clone(),

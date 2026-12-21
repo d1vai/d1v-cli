@@ -171,6 +171,7 @@ impl Inbox for MemStore {
         extras: d1v_core::MessageExtras,
     ) -> Result<InboxItem> {
         let item = InboxItem {
+            route: None,
             id: new_id("inb"),
             session_id: session_id.to_string(),
             source,

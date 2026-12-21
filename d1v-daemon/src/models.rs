@@ -679,7 +679,7 @@ impl Models {
     }
 }
 
-fn entry(id: &str, name: Option<String>) -> ModelEntry {
+pub(crate) fn entry(id: &str, name: Option<String>) -> ModelEntry {
     ModelEntry {
         id: id.to_string(),
         name,
@@ -1025,6 +1025,13 @@ impl Models {
 #[async_trait]
 impl ModelResolver for Models {
     async fn resolve(&self, session: &SessionInfo) -> Result<ResolvedModel> {
+        if let Some(id) = session
+            .provider
+            .as_deref()
+            .and_then(|p| p.strip_prefix("agent:"))
+        {
+            return crate::local_agents::resolve(id, session);
+        }
         let file = self.load();
         if let Some(id) = &session.provider {
             let profile = file
@@ -1182,7 +1189,7 @@ pub fn responses_unsupported(error: &LlmError) -> bool {
 
 /// Writes `bytes` to `path` with mode 0600: a temporary file in the same directory,
 /// synced, then renamed over the target. Errors name the path, never the content.
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let fail = |error: std::io::Error| {
         CoreError::Other(format!(

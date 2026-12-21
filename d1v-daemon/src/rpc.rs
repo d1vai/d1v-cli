@@ -123,6 +123,8 @@ const DISPATCHED: &[&str] = &[
     methods::GRANTS_LIST,
     methods::GRANTS_REVOKE,
     methods::PROVIDERS_REGISTER,
+    methods::ACCOUNT_SWITCH,
+    methods::USAGE_LIST,
     methods::MODELS_LIST,
     methods::ENV_STATUS,
     methods::ENV_MERGE,
@@ -412,7 +414,7 @@ impl Rpc {
                     SessionState::Running | SessionState::Waiting => params.delivery,
                     _ => Delivery::Queue,
                 };
-                let extras = if params.attachments.is_empty() && params.mentions.is_empty() {
+                let mut extras = if params.attachments.is_empty() && params.mentions.is_empty() {
                     MessageExtras::default()
                 } else {
                     let root = self.paths.root.clone();
@@ -426,10 +428,12 @@ impl Rpc {
                         store.as_ref(),
                     );
                     MessageExtras {
+                        target: None,
                         attachments,
                         mentions,
                     }
                 };
+                extras.target = params.target;
                 let item = store.push_inbox_with(
                     &params.session_id,
                     source_of(conn),
@@ -627,9 +631,28 @@ impl Rpc {
                     .register(conn.id, params.provider, params.tools);
                 reply(json!({}))
             }
+            methods::ACCOUNT_SWITCH => {
+                let target = format!("agent:{}", params["id"].as_str().unwrap_or_default());
+                if store.sessions(false)?.iter().any(|s| {
+                    s.provider.as_deref() == Some(target.as_str())
+                        && matches!(s.state, SessionState::Running | SessionState::Waiting)
+                }) {
+                    return Err(CoreError::Conflict(
+                        "Wait until this agent finishes its turn".into(),
+                    ));
+                }
+                reply(crate::local_agents::switch(params)?)
+            }
+            methods::USAGE_LIST => reply(crate::usage::list().await),
             methods::MODELS_LIST => {
                 let params: ModelsListParams = parse(params)?;
-                reply(self.models.list(params.cwd.as_deref()).await)
+                let list = self.models.list(params.cwd.as_deref());
+                if !params.include_agents {
+                    return reply(list.await);
+                }
+                let (mut result, agents) = tokio::join!(list, crate::local_agents::catalog());
+                result.providers.extend(agents);
+                reply(result)
             }
             methods::ENV_STATUS => {
                 let params: EnvStatusParams = parse(params)?;

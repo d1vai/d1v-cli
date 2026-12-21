@@ -288,6 +288,13 @@ impl Titles {
         assistant: Option<&str>,
     ) -> Option<GeneratedTitle> {
         let session = self.store.session(session_id).ok()?;
+        if session
+            .provider
+            .as_deref()
+            .is_some_and(|p| p.starts_with("agent:"))
+        {
+            return None;
+        }
         let model = match self.models.resolve(&session).await {
             Ok(model) => model,
             Err(error) => {

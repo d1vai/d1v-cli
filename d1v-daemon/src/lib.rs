@@ -1,5 +1,6 @@
 //! The d1v local daemon. See `docs/local-daemon/ARCHITECTURE.md`.
 
+mod acp;
 pub mod approvals;
 pub mod attachments;
 pub mod commands;
@@ -8,12 +9,14 @@ pub mod external;
 pub mod files;
 pub mod hub;
 pub mod import;
+mod local_agents;
 pub mod models;
 pub mod rpc;
 pub mod runner;
 pub mod server;
 mod sys;
 pub mod titles;
+mod usage;
 pub mod worktree;
 
 /// The transport clients use to reach the daemon (`connect`, the endpoint halves).

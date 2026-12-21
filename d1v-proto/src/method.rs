@@ -33,6 +33,8 @@ pub mod methods {
     pub const GRANTS_LIST: &str = "grants.list";
     pub const GRANTS_REVOKE: &str = "grants.revoke";
     pub const PROVIDERS_REGISTER: &str = "providers.register";
+    pub const ACCOUNT_SWITCH: &str = "account.switch";
+    pub const USAGE_LIST: &str = "usage.list";
     pub const MODELS_LIST: &str = "models.list";
     pub const ENV_STATUS: &str = "env.status";
     pub const ENV_MERGE: &str = "env.merge";
@@ -146,6 +148,8 @@ pub struct SessionsGetResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsSendParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<DefaultModel>,
     pub session_id: SessionId,
     /// May be empty when there is at least one attachment.
     #[serde(default)]
@@ -339,6 +343,8 @@ pub struct TasksListResult {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ModelsListParams {
+    #[serde(default)]
+    pub include_agents: bool,
     /// Folder whose project environment (`.env` with a PAI key) is offered; `None` when
     /// no folder is chosen yet.
     #[serde(default)]
@@ -349,6 +355,7 @@ pub struct ModelsListParams {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    Agent,
     /// PAI: the project key in the folder's `.env`, else the account's default project.
     Pai,
     /// A profile in `providers.json`.

@@ -600,7 +600,10 @@ const SQL_PUSH_INBOX: &str = concat!(
 );
 // RETURNING has no ORDER BY; callers sort on the returned seq.
 const SQL_TAKE_INBOX_ALL: &str = concat!(
-    "DELETE FROM inbox WHERE session_id = ?1 RETURNING seq, ",
+    "DELETE FROM inbox WHERE session_id = ?1 AND seq < COALESCE((
+        SELECT min(seq) FROM inbox WHERE session_id=?1 AND coalesce(json_extract(extras,'$.route'),(SELECT json_array(provider,model) FROM sessions WHERE id=?1)) IS NOT
+        (SELECT coalesce(json_extract(extras,'$.route'),(SELECT json_array(provider,model) FROM sessions WHERE id=?1)) FROM inbox WHERE session_id=?1 ORDER BY seq LIMIT 1)
+    ),9223372036854775807) RETURNING seq, ",
     inbox_columns!()
 );
 const SQL_TAKE_INBOX_STEER: &str = concat!(
@@ -1301,6 +1304,8 @@ impl EventLog for SqliteStore {
 /// The `extras` column of an inbox row.
 #[derive(Default, Serialize, serde::Deserialize)]
 struct StoredExtras {
+    #[serde(default)]
+    route: Option<(Option<String>, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     attachments: Vec<d1v_proto::Attachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1316,7 +1321,23 @@ impl Inbox for SqliteStore {
         delivery: Delivery,
         extras: MessageExtras,
     ) -> Result<InboxItem> {
+        let writer = self.writer();
+        let route = writer
+            .query_row(
+                "SELECT provider, model FROM sessions WHERE id=?1",
+                [session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db)?;
+        if let Some(target) = extras.target
+            && (target.provider, target.model) != route
+        {
+            return Err(CoreError::Conflict(
+                "Model selection changed. Confirm the model and send again.".into(),
+            ));
+        }
         let item = InboxItem {
+            route: Some(route),
             id: new_id("inb"),
             session_id: session_id.to_string(),
             source,
@@ -1328,15 +1349,12 @@ impl Inbox for SqliteStore {
         };
         let source = to_json(&item.source)?;
         let delivery = to_text(&item.delivery)?;
-        let extras = if item.attachments.is_empty() && item.mentions.is_empty() {
-            None
-        } else {
-            Some(to_json(&StoredExtras {
-                attachments: item.attachments.clone(),
-                mentions: item.mentions.clone(),
-            })?)
-        };
-        self.writer()
+        let extras = to_json(&StoredExtras {
+            route: item.route.clone(),
+            attachments: item.attachments.clone(),
+            mentions: item.mentions.clone(),
+        })?;
+        writer
             .prepare_cached(SQL_PUSH_INBOX)
             .map_err(db)?
             .execute(params![
@@ -1372,6 +1390,24 @@ impl Inbox for SqliteStore {
         Ok(items.into_iter().map(|(_, item)| item).collect())
     }
 
+    fn take_steer_for(
+        &self,
+        session_id: &str,
+        route: &(Option<String>, String),
+    ) -> Result<Vec<InboxItem>> {
+        let conn = self.writer();
+        let mut stmt=conn.prepare_cached(concat!("DELETE FROM inbox WHERE session_id=?1 AND delivery=?2 AND json_extract(extras,'$.route')=json(?3) RETURNING seq, ",inbox_columns!())).map_err(db)?;
+        let mut items = stmt
+            .query_map(
+                params![session_id, to_text(&Delivery::Steer)?, to_json(route)?],
+                inbox_row,
+            )
+            .map_err(db)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(db)?;
+        items.sort_by_key(|i| i.0);
+        Ok(items.into_iter().map(|i| i.1).collect())
+    }
     fn sessions_with_inbox(&self) -> Result<Vec<SessionId>> {
         self.read(|conn| {
             let mut stmt = conn.prepare_cached(SQL_SESSIONS_WITH_INBOX).map_err(db)?;
@@ -1431,6 +1467,7 @@ fn inbox_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, InboxItem)> {
         None => StoredExtras::default(),
     };
     let item = InboxItem {
+        route: extras.route,
         id: row.get(1)?,
         session_id: row.get(2)?,
         source: json_col(row, 3)?,

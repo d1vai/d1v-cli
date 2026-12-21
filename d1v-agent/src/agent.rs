@@ -155,6 +155,7 @@ pub(crate) enum ExternalAccess {
 /// One running agent loop: the session's main agent or a subagent.
 #[derive(Clone)]
 pub(crate) struct Run {
+    pub route: Option<(Option<String>, String)>,
     pub session_id: String,
     pub turn_id: String,
     pub path: Vec<String>,
@@ -327,6 +328,7 @@ impl Agent {
             return TurnOutcome::Completed;
         }
         let path = vec![MAIN_AGENT.to_string()];
+        let route = items.iter().find_map(|i| i.route.clone());
         for item in items {
             self.append(
                 session_id,
@@ -357,6 +359,7 @@ impl Agent {
         );
 
         let run = Run {
+            route,
             session_id: session_id.to_string(),
             turn_id: turn_id.clone(),
             path: path.clone(),
@@ -489,6 +492,7 @@ impl Agent {
             .map_err(|error| CoreError::Conflict(format!("no model available: {error}")))?;
         let side = session.side_of.is_some();
         let run = Run {
+            route: None,
             session_id: session_id.to_string(),
             turn_id: new_id("compact"),
             path: vec![MAIN_AGENT.to_string()],
@@ -823,7 +827,11 @@ impl Agent {
             step += 1;
 
             if run.is_main() {
-                match self.services.store.take_inbox(&run.session_id, true) {
+                let steering = match &run.route {
+                    Some(route) => self.services.store.take_steer_for(&run.session_id, route),
+                    None => self.services.store.take_inbox(&run.session_id, true),
+                };
+                match steering {
                     Ok(items) => {
                         let took = !items.is_empty();
                         for item in items {
@@ -864,13 +872,16 @@ impl Agent {
                 }
             }
 
-            let session = match self.services.store.session(&run.session_id) {
+            let mut session = match self.services.store.session(&run.session_id) {
                 Ok(session) => session,
                 Err(error) => {
                     self.fail(&run, &mut result, format!("session unavailable: {error}"));
                     return result;
                 }
             };
+            if let Some(route) = &run.route {
+                (session.provider, session.model) = route.clone();
+            }
             let model = match self.services.models.resolve(&session).await {
                 Ok(model) => model,
                 Err(error) => {

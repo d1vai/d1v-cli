@@ -1898,6 +1898,7 @@ async fn a_user_attachment_reaches_the_model_as_a_native_part() {
             "what is this?",
             d1v_proto::Delivery::Queue,
             d1v_core::MessageExtras {
+                target: None,
                 attachments: attachments.clone(),
                 mentions: mentions.clone(),
             },

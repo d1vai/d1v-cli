@@ -466,11 +466,12 @@ async fn worktree_sessions_run_inside_their_worktree_and_archive_safely() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn preset_model_and_effort_changes_apply_inside_a_running_turn() {
+async fn preset_applies_immediately_but_model_switch_waits_for_next_turn() {
     let mut fx = fixture(vec![
         tool_reply("call_p1", "shell", json!({"command": "echo one > one.txt"})),
         tool_reply("call_p2", "shell", json!({"command": "echo two > two.txt"})),
         text_reply("Both written."),
+        text_reply("Next turn."),
     ])
     .await;
     let (session, id) = create_and_subscribe(
@@ -549,8 +550,16 @@ async fn preset_model_and_effort_changes_apply_inside_a_running_turn() {
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["model"], "fake-model");
     assert!(requests[0].get("reasoning_effort").is_none());
-    assert_eq!(requests[1]["model"], "o4-mini");
-    assert_eq!(requests[1]["reasoning_effort"], "high");
+    assert_eq!(requests[1]["model"], "fake-model");
+    assert_eq!(requests[2]["model"], "fake-model");
+    fx.client
+        .call("sessions.send", json!({"session_id":id,"text":"continue"}))
+        .await
+        .unwrap();
+    fx.client.event("turn_finished").await;
+    let requests = fx.model.requests.lock().unwrap().clone();
+    assert_eq!(requests[3]["model"], "o4-mini");
+    assert_eq!(requests[3]["reasoning_effort"], "high");
     fx.daemon.shutdown(true).await;
 }
 

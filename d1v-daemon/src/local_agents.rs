@@ -1,0 +1,564 @@
+//! One non-interactive CLI invocation per step. D1V owns history and tool approvals.
+use d1v_core::{
+    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, LlmClient,
+    LlmError, ResolvedModel, ToolCallRequest,
+};
+use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels, StreamChannel};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc::UnboundedSender};
+
+pub const AGENTS: [(&str, &str); 5] = [
+    ("codex", "Codex · ChatGPT"),
+    ("claude", "Claude Code"),
+    ("copilot", "GitHub Copilot"),
+    ("opencode", "OpenCode"),
+    ("codebuddy", "CodeBuddy · WorkBuddy"),
+];
+
+#[cfg(target_os = "macos")]
+const WORKBUDDY_CLI: &str =
+    "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin";
+
+pub fn binary(id: &str) -> Option<PathBuf> {
+    if !AGENTS.iter().any(|a| a.0 == id) {
+        return None;
+    }
+    let home = d1v_core::home_dir()?;
+    let mut dirs = vec![home.join(".local/bin"), home.join(".opencode/bin")];
+    if cfg!(windows) {
+        dirs.push(home.join("AppData/Roaming/npm"));
+        dirs.push(home.join("AppData/Local/Microsoft/WinGet/Links"));
+    } else {
+        dirs.extend([
+            "/opt/homebrew/bin".into(),
+            "/usr/local/bin".into(),
+            "/Applications/Codex.app/Contents/Resources".into(),
+        ]);
+    }
+    dirs.extend(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute()),
+    );
+    // npm on Windows installs .cmd shims. Arguments are fixed switches or
+    // validated identifiers. Conversation content is always sent over stdin.
+    for dir in dirs {
+        let exe = dir.join(format!("{id}{}", std::env::consts::EXE_SUFFIX));
+        if exe.is_file() {
+            return Some(exe);
+        }
+        #[cfg(windows)]
+        {
+            let shim = dir.join(format!("{id}.cmd"));
+            if shim.is_file() {
+                return Some(shim);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if id == "codebuddy" {
+        let directory = Path::new(WORKBUDDY_CLI);
+        if directory.join("../dist/codebuddy-lite-wb.mjs").is_file() {
+            return ["codebuddy-lowmem", "codebuddy"]
+                .into_iter()
+                .map(|name| directory.join(name))
+                .find(|path| path.is_file());
+        }
+    }
+    None
+}
+
+// Finder-launched apps normally lack Homebrew's node on PATH. npm launchers
+// use /usr/bin/env node even when we spawn the launcher by absolute path.
+pub fn command(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "macos")]
+    if bin.parent() == Some(Path::new(WORKBUDDY_CLI)) {
+        cmd.env("CODEBUDDY_FORCE_LITE_WB_BUNDLE", "1");
+    }
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = std::env::split_paths(&inherited)
+        .filter(|p| p.is_absolute())
+        .collect::<Vec<_>>();
+    if let Some(dir) = bin.parent() {
+        dirs.push(dir.to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    dirs.extend([
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]);
+    if let Ok(path) = std::env::join_paths(dirs) {
+        cmd.env("PATH", path);
+    }
+    cmd
+}
+
+pub fn read(path: impl AsRef<Path>) -> Value {
+    std::fs::read(path)
+        .ok()
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default()
+}
+
+fn valid(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() < 200
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-/:#".contains(&b))
+}
+
+async fn capture(bin: &Path, args: &[&str]) -> Option<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(4),
+        command(bin)
+            .args(args)
+            .current_dir(std::env::temp_dir())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn open_models(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter(|s| {
+            valid(s)
+                && s.split_once('/')
+                    .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+        })
+        .map(String::from)
+        .collect()
+}
+
+pub fn config(id: &str) -> PathBuf {
+    let name = active(id);
+    if name != "default" {
+        return accounts_dir(id).join(name);
+    }
+    let (var, dir) = if id == "codex" {
+        ("CODEX_HOME", ".codex")
+    } else {
+        ("CLAUDE_CONFIG_DIR", ".claude")
+    };
+    std::env::var_os(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| d1v_core::home_dir().unwrap_or_default().join(dir))
+}
+
+pub async fn catalog() -> Vec<ProviderModels> {
+    let (mut providers, claude, copilot, opencode, codebuddy) = tokio::join!(
+        catalog_for(Some("codex")),
+        catalog_for(Some("claude")),
+        catalog_for(Some("copilot")),
+        catalog_for(Some("opencode")),
+        catalog_for(Some("codebuddy"))
+    );
+    providers.extend(claude);
+    providers.extend(copilot);
+    providers.extend(opencode);
+    providers.extend(codebuddy);
+    providers
+}
+
+async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
+    let mut providers = vec![];
+    for (id, name) in AGENTS {
+        if only.is_some_and(|wanted| wanted != id) {
+            continue;
+        }
+        let Some(bin) = binary(id) else { continue };
+        let ids = match id {
+            "codex" => read(config(id).join("models_cache.json"))["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["visibility"] != "hide")
+                .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
+                .collect(),
+            // WorkBuddy supplies its default model through its own account settings.
+            "codebuddy" => vec![],
+            "claude" => vec!["sonnet".into(), "opus".into(), "haiku".into()],
+            "copilot" => crate::acp::copilot_models(&bin)
+                .await
+                .into_iter()
+                .filter(|m| valid(m))
+                .collect(),
+            _ => {
+                let raw = match capture(&bin, &["models"]).await {
+                    Some(s) => s,
+                    None => capture(&bin, &["models", "--verbose"])
+                        .await
+                        .unwrap_or_default(),
+                };
+                open_models(&raw)
+            }
+        };
+        let mut models: Vec<_> = ids
+            .iter()
+            .map(|m| {
+                let mut entry = super::models::entry(m, None);
+                entry.supports_effort = false;
+                entry
+            })
+            .collect();
+        if id != "opencode" {
+            models.insert(
+                0,
+                super::models::entry("default", Some(format!("{name} · Default"))),
+            );
+        }
+        if !models.is_empty() {
+            providers.push(ProviderModels {
+                id: Some(format!("agent:{id}")),
+                name: name.into(),
+                kind: ProviderKind::Agent,
+                available: true,
+                reason: None,
+                protocol: ModelProtocol::Chat,
+                models,
+                account_default: false,
+                base_url: None,
+                requested_protocol: None,
+                pinned_models: vec![],
+                is_default: false,
+            });
+        }
+    }
+    providers
+}
+
+struct Cli {
+    id: String,
+    bin: PathBuf,
+}
+
+pub fn resolve(id: &str, s: &d1v_proto::SessionInfo) -> d1v_core::Result<ResolvedModel> {
+    let bin = binary(id).ok_or_else(|| CoreError::NotFound(format!("Local agent {id}")))?;
+    if !valid(&s.model) || id == "opencode" && open_models(&s.model).is_empty() {
+        return Err(CoreError::Invalid("Select an agent model".into()));
+    }
+    Ok(ResolvedModel {
+        client: Arc::new(Cli { id: id.into(), bin }),
+        model: s.model.clone(),
+        context_window: 128000,
+        max_output_tokens: 8192,
+        profile: format!("agent:{id}"),
+    })
+}
+
+pub(crate) fn error() -> LlmError {
+    LlmError::Unreachable("Local agent failed. Check its login and selected model.".into())
+}
+
+fn prompt(r: &ChatRequest) -> Result<String, LlmError> {
+    let mut lines = vec![];
+    for m in &r.messages {
+        lines.push(match m{
+ ChatMessage::System{text}=>json!({"system":text}),
+ ChatMessage::User{text,images} if images.is_empty()=>json!({"user":text}),
+ ChatMessage::Assistant{text,tool_calls,..}=>json!({"assistant":text,"calls":tool_calls.iter().map(|c|json!([c.id,c.name,c.arguments])).collect::<Vec<_>>()}),
+ ChatMessage::Tool{call_id,content,image:None}=>json!({"result":content,"id":call_id}),
+ _=>return Err(LlmError::Unreachable("Local agents currently accept text only.".into()))
+ });
+    }
+    Ok(format!(
+        "Continue this D1V conversation. Do not use your own tools. For a tool request return ONLY a JSON object with d1v_tool (name) and arguments (object). Otherwise return the answer directly.\nTools: {}\nConversation: {}",
+        json!(r.tools),
+        json!(lines)
+    ))
+}
+
+#[async_trait::async_trait]
+impl LlmClient for Cli {
+    async fn chat(
+        &self,
+        r: ChatRequest,
+        deltas: UnboundedSender<(StreamChannel, String)>,
+        cancel: CancellationToken,
+    ) -> Result<ChatResponse, LlmError> {
+        // Reject stale choices before any conversation text reaches a CLI.
+        let copilot = self.id == "copilot";
+        let use_acp = copilot
+            || (self.id == "opencode"
+                && capture(&self.bin, &["--version"])
+                    .await
+                    .is_some_and(|v| v.trim_start_matches('v').starts_with("2.")));
+        if !use_acp {
+            let check = catalog_for(Some(&self.id));
+            let providers = tokio::select! {_=cancel.cancelled()=>return Err(LlmError::Cancelled), list=check=>list};
+            if !providers
+                .iter()
+                .any(|p| p.models.iter().any(|m| m.id == r.model))
+            {
+                return Err(LlmError::Unreachable(
+                    "The selected agent model is unavailable. Refresh the model list.".into(),
+                ));
+            }
+        }
+        // Keep CLI project-specific hooks and configuration out of the tool loop.
+        let isolated = tempfile::tempdir().map_err(|_| error())?;
+        let mut cmd = command(&self.bin);
+        if matches!(self.id.as_str(), "claude" | "codex") && active(&self.id) != "default" {
+            let dir = config(&self.id);
+            if !dir.is_dir() {
+                return Err(error());
+            }
+            if self.id == "claude" {
+                cmd.env("CLAUDE_CONFIG_DIR", dir)
+                    .env_remove("ANTHROPIC_API_KEY")
+                    .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+                    .env_remove("ANTHROPIC_AUTH_TOKEN");
+            } else {
+                cmd.env("CODEX_HOME", dir)
+                    .env_remove("OPENAI_API_KEY")
+                    .env_remove("CODEX_API_KEY");
+            }
+        }
+        match self.id.as_str() {
+            "codex" => {
+                cmd.args([
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--json",
+                ]);
+            }
+            "claude" => {
+                cmd.args([
+                    "-p",
+                    "--tools",
+                    "",
+                    "--no-session-persistence",
+                    "--output-format",
+                    "json",
+                ]);
+            }
+            "codebuddy" => {
+                cmd.args([
+                    "-p",
+                    "--output-format",
+                    "json",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--setting-sources",
+                    "",
+                    "--no-session-persistence",
+                    "--agent",
+                    "minimal",
+                    "--max-turns",
+                    "1",
+                ])
+                .env_remove("CODEBUDDY_IS_SANDBOX");
+            }
+            _ => {
+                cmd.args(["run", "--format", "json"])
+                    .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
+            }
+        }
+        if r.model != "default" {
+            cmd.args(["--model", &r.model]);
+        }
+        if self.id == "codex" {
+            cmd.arg("-");
+        }
+        let input = prompt(&r)?;
+        let task = async {
+            let mut text = if use_acp {
+                crate::acp::run(&self.bin, isolated.path(), copilot, &r.model, &input).await?
+            } else {
+                let mut child = cmd
+                    .current_dir(isolated.path())
+                    .kill_on_drop(true)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| error())?;
+                let mut stdin = child.stdin.take().ok_or_else(error)?;
+                let (_, out) = tokio::try_join!(
+                    async move { stdin.write_all(input.as_bytes()).await },
+                    child.wait_with_output()
+                )
+                .map_err(|_| error())?;
+                if !out.status.success() {
+                    return Err(if self.id == "codebuddy" {
+                        LlmError::Unreachable("CodeBuddy could not complete the request. Check the WorkBuddy sign-in or run CodeBuddy and use /login.".into())
+                    } else {
+                        error()
+                    });
+                }
+                let raw = String::from_utf8(out.stdout).map_err(|_| error())?;
+                decode(&self.id, &raw)?
+            };
+            let mut tool_calls = vec![];
+            if let Ok(v) = serde_json::from_str::<Value>(&text)
+                && let Some(name) = v["d1v_tool"].as_str()
+                && r.tools.iter().any(|t| t.name == name)
+                && v["arguments"].is_object()
+            {
+                tool_calls.push(ToolCallRequest {
+                    id: d1v_core::new_id("call"),
+                    name: name.into(),
+                    arguments: v["arguments"].to_string(),
+                });
+                text.clear();
+            } else {
+                let _ = deltas.send((StreamChannel::Text, text.clone()));
+            }
+            Ok(ChatResponse {
+                text,
+                reasoning: None,
+                reasoning_meta: Default::default(),
+                finish: if tool_calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                },
+                tool_calls,
+                usage: Default::default(),
+            })
+        };
+        tokio::select! {biased; _=cancel.cancelled()=>Err(LlmError::Cancelled), res=tokio::time::timeout(Duration::from_secs(300),task)=>res.map_err(|_|error())?}
+    }
+}
+
+fn decode(id: &str, raw: &str) -> Result<String, LlmError> {
+    if id == "codebuddy" {
+        let payload: Value = serde_json::from_str(raw).map_err(|_| error())?;
+        if payload["is_error"] == true || payload["type"] == "error" || payload["success"] == false
+        {
+            return Err(error());
+        }
+        return payload["result"]
+            .as_str()
+            .or_else(|| payload["response"].as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(String::from)
+            .ok_or_else(error);
+    }
+    let mut text = String::new();
+    {
+        for line in raw.lines() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event["is_error"] == true
+                || event["type"] == "error"
+                || event["type"] == "turn.failed"
+            {
+                return Err(error());
+            }
+            let part = match id {
+                "codex"
+                    if event["type"] == "item.completed"
+                        && event["item"]["type"] == "agent_message" =>
+                {
+                    &event["item"]["text"]
+                }
+                "claude" => &event["result"],
+                "opencode" if event["type"] == "text" => &event["part"]["text"],
+                _ => continue,
+            };
+            if let Some(s) = part.as_str() {
+                text.push_str(s)
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        Err(error())
+    } else {
+        Ok(text)
+    }
+}
+
+// Only offer preconfigured CLI homes, never accept an RPC-supplied path.
+fn accounts_dir(id: &str) -> PathBuf {
+    d1v_core::Paths::default_root().join("accounts").join(id)
+}
+pub fn accounts(id: &str) -> Vec<String> {
+    let mut names = vec!["default".to_string()];
+    if matches!(id, "codex" | "claude") {
+        for entry in std::fs::read_dir(accounts_dir(id))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "default" && valid(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                names.push(name)
+            }
+        }
+    }
+    names
+}
+pub fn active(id: &str) -> String {
+    if matches!(id, "codex" | "claude") {
+        return read(accounts_dir(id).join(".active"))
+            .as_str()
+            .filter(|s| valid(s) && !s.contains(['/', ':']) && !matches!(*s, "." | ".."))
+            .unwrap_or("default")
+            .into();
+    }
+    "default".into()
+}
+pub fn switch(params: Value) -> d1v_core::Result<Value> {
+    let id = params["id"].as_str().unwrap_or_default();
+    let name = params["account"].as_str().unwrap_or_default();
+    if !matches!(id, "codex" | "claude") || !accounts(id).iter().any(|n| n == name) {
+        return Err(CoreError::Invalid("Unknown CLI account".into()));
+    }
+    super::models::write_private(
+        &accounts_dir(id).join(".active"),
+        json!(name).to_string().as_bytes(),
+    )?;
+    Ok(json!({}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn codebuddy_accepts_final_json_and_rejects_errors() {
+        assert_eq!(decode("codebuddy", r#"{ "result": "ok" }"#).unwrap(), "ok");
+        assert_eq!(
+            decode("codebuddy", "{\n\"response\":\"ok\"\n}").unwrap(),
+            "ok"
+        );
+        assert!(decode("codebuddy", r#"{"is_error":true,"result":"failed"}"#).is_err());
+    }
+
+    #[test]
+    fn routing() {
+        assert_eq!(
+            open_models("deepseek/chat\n{\n  \"key\": 42\n}\n--bad/a\nopenrouter/a/b"),
+            ["deepseek/chat", "openrouter/a/b"]
+        );
+        assert!(binary("../claude").is_none());
+        assert!(switch(json!({"id":"claude","account":"../other"})).is_err());
+        assert!(decode("claude", r#"{"is_error":true,"result":"oops"}"#).is_err());
+        assert_eq!(
+            decode(
+                "codex",
+                r#"{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}"#
+            )
+            .unwrap(),
+            "ok"
+        );
+    }
+}
