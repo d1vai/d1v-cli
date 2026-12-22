@@ -50,6 +50,8 @@ pub fn serve(command: &mut Command, launch: &Launch) -> Box<dyn Dialect> {
         .args(["-p", "--verbose", "--include-partial-messages"])
         .args(["--input-format", "stream-json"])
         .args(["--output-format", "stream-json"])
+        // Says when a message has been taken up, one added to a running turn too.
+        .arg("--replay-user-messages")
         .args(["--permission-prompt-tool", "stdio"]);
 
     let read_only = launch.preset == PermissionPreset::ReadOnly;
@@ -220,6 +222,8 @@ const HELLO: &str = "d1v-initialize";
 
 #[derive(Default)]
 struct Bridge {
+    /// What was added to the running turn and it has not yet said it took up.
+    unread: Vec<Value>,
     session: String,
     cwd: PathBuf,
     preset: PermissionPreset,
@@ -267,10 +271,16 @@ impl Dialect for Bridge {
                     .flatten()
                     .filter_map(block)
                     .collect();
-                out.to_agent
-                    .push(json!({"type":"user","parent_tool_use_id":null,
-                    "message":{"role":"user","content":content}}));
+                self.unread.clear();
+                out.to_agent.push(user_message(content));
             }
+            Some("session/steer") if self.prompt.is_some() => {
+                let parts = params["prompt"].as_array().into_iter().flatten();
+                let message = user_message(parts.filter_map(block).collect());
+                self.unread.push(message["message"]["content"].clone());
+                out.to_agent.push(message);
+            }
+            Some("session/steer") => {}
             // Outside a turn there is nothing to stop.
             Some("session/cancel") if self.prompt.is_some() => {
                 self.cancelled = true;
@@ -330,6 +340,12 @@ impl Dialect for Bridge {
                 self.stream(&frame["event"], &mut out);
             }
             Some("assistant") => self.message(&frame, &mut out),
+            Some("user") if frame["isReplay"] == true => {
+                let content = &frame["message"]["content"];
+                if let Some(taken) = self.unread.iter().position(|sent| sent == content) {
+                    self.unread.remove(taken);
+                }
+            }
             Some("user") => self.results(&frame, &mut out),
             Some("tool_progress") => out.to_client.push(self.update(json!({
                 "sessionUpdate":"tool_call_update","toolCallId":frame["tool_use_id"],
@@ -339,6 +355,10 @@ impl Dialect for Bridge {
         }
         out
     }
+}
+
+fn user_message(content: Vec<Value>) -> Value {
+    json!({"type":"user","parent_tool_use_id":null,"message":{"role":"user","content":content}})
 }
 
 impl Bridge {
@@ -579,6 +599,11 @@ impl Bridge {
         if let Some(id) = self.opening.take() {
             let reason = said.or(frame["errors"][0].as_str());
             out.to_client.push(failure(&id, &error, reason));
+            return;
+        }
+        // A message that came as the turn was ending has a turn of its own coming: it is part
+        // of this one.
+        if !self.unread.is_empty() && !self.cancelled && frame["subtype"] == "success" {
             return;
         }
         let Some(id) = self.prompt.take() else {

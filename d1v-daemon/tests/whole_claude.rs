@@ -47,6 +47,7 @@ while read -r line; do
           part assistant '{"type":"tool_use","id":"t1","name":"Write","input":'"$tool"'}'
           say '{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"Write","input":'"$tool"',"tool_use_id":"t1","permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}]}}'
           read -r answer; printf '%s\n' "$answer" >> "$HOME/answers"
+          if [ -e "$HOME/more" ]; then read -r added; printf '%s\n' "$added" >> "$HOME/frames"; say "${added%\}}"',"isReplay":true}'; fi
           case "$answer" in
             *'"behavior":"allow"'*)
               part user '{"type":"tool_result","tool_use_id":"t1","content":"File created"}' '{"type":"create","filePath":"'"$PWD"'/a.txt","content":"hi\n","originalFile":null}';;
@@ -396,4 +397,24 @@ fn a_kept_process_stops_with_its_session_and_with_the_daemon() {
         .status();
     assert!(stop.unwrap().success());
     gone(&test);
+}
+
+#[test]
+fn what_is_added_to_a_running_turn_reaches_it_once() {
+    let mut test = Fixture::keeping();
+    // The fake waits for one more message before it ends the turn.
+    fs::write(test.home.path().join("more"), "").unwrap();
+    let id = test.session("haiku", "ask");
+    test.send(&id, "write it");
+    let approval = test.wait(&id, "approval_requested", 1)[0]["approval"].clone();
+    let added = json!({"session_id":id,"text":"and hurry","delivery":"steer"});
+    test.call("sessions.send", added);
+    let answer = json!({"session_id":id,"approval_id":approval["id"],"decision":"allow_once"});
+    test.call("approvals.respond", answer);
+    // Recorded once it is on its way to the agent.
+    test.wait(&id, "message", 2);
+    test.wait(&id, "turn_finished", 1);
+    test.send(&id, "and now?");
+    test.wait(&id, "turn_finished", 2);
+    assert_eq!(test.read("frames").matches("and hurry").count(), 1);
 }

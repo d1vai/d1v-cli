@@ -97,6 +97,10 @@ started with is unchanged: folder, permissions, model, account and the tools D1V
 with its session's archive and with the daemon, and a turn that fails or is cancelled drops it. Between turns its
 connection to D1V's tools opens nothing.
 
+A message sent to be read now reaches a running turn of Claude Code (one more line of its input) and
+of Codex (`turn/steer`); one that comes as the turn ends is answered as part of it. The other agents
+take one message a turn and read it in the next.
+
 `<agent id>.json` in the daemon's folder maps sessions to the agents' conversations. After a switch of
 model provider or a rewind the agent is told what it has missed, or a new conversation starts from the
 transcript.

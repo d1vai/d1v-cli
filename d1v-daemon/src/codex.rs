@@ -21,6 +21,7 @@ use d1v_proto::PermissionPreset;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    collections::VecDeque,
     io,
     path::{Path, PathBuf},
 };
@@ -201,6 +202,7 @@ const HOOKS: &str = "d1v-hooks";
 const THREAD: &str = "d1v-thread";
 const TURN: &str = "d1v-turn";
 const STOP: &str = "d1v-stop";
+const STEER: &str = "d1v-steer";
 
 #[derive(Default)]
 struct Bridge {
@@ -223,6 +225,12 @@ struct Bridge {
     /// The request whose turn is running, and Codex's id of the turn.
     prompt: Option<Value>,
     turn: String,
+    /// What was added to the running turn: sent and not yet answered, and waiting for the
+    /// turn to have an id.
+    steering: VecDeque<Value>,
+    waiting: Vec<Value>,
+    /// The end of a turn, held until Codex has answered about what was added.
+    ended: Option<Value>,
     /// Tokens of each conversation, before the turn and now. Subagents have their own.
     tokens: HashMap<String, ([u64; 3], [u64; 3])>,
     /// Questions of Codex, by id: whether each is about the tool of an MCP server.
@@ -238,6 +246,18 @@ struct Bridge {
 
 fn request(id: impl Into<Value>, method: &str, params: Value) -> Value {
     json!({"id":id.into(),"method":method,"params":params})
+}
+
+fn input(prompt: &Value) -> Vec<Value> {
+    let parts = prompt.as_array().into_iter().flatten();
+    parts
+        .map(|part| match (part["data"].as_str(), &part["mimeType"]) {
+            (Some(data), Value::String(kind)) => {
+                json!({"type":"image","url":format!("data:{kind};base64,{data}")})
+            }
+            _ => json!({"type":"text","text":part["text"]}),
+        })
+        .collect()
 }
 
 fn failure(id: &Value, message: &str) -> Value {
@@ -277,6 +297,13 @@ impl Dialect for Bridge {
                 }
                 let params = self.turn(&params["prompt"]);
                 out.to_agent.push(request(TURN, "turn/start", params));
+            }
+            Some("session/steer") if self.prompt.is_some() => {
+                let parts = frame["params"]["prompt"].clone();
+                match self.turn.is_empty() {
+                    true => self.waiting.push(parts),
+                    false => self.steer(parts, &mut out),
+                }
             }
             Some("session/cancel") if self.prompt.is_some() && !self.turn.is_empty() => {
                 let params = json!({"threadId":self.thread,"turnId":self.turn});
@@ -422,16 +449,7 @@ impl Bridge {
     }
 
     fn turn(&self, prompt: &Value) -> Value {
-        let parts = prompt.as_array().into_iter().flatten();
-        let input: Vec<Value> = parts
-            .map(|part| match (part["data"].as_str(), &part["mimeType"]) {
-                (Some(data), Value::String(kind)) => {
-                    json!({"type":"image","url":format!("data:{kind};base64,{data}")})
-                }
-                _ => json!({"type":"text","text":part["text"]}),
-            })
-            .collect();
-        let mut params = json!({"threadId":self.thread,"input":input,
+        let mut params = json!({"threadId":self.thread,"input":input(prompt),
             "approvalPolicy":self.policy(),"approvalsReviewer":"user",
             "sandboxPolicy":self.sandbox()});
         if let Some(model) = &self.model {
@@ -459,6 +477,23 @@ impl Bridge {
         }
         let opening = self.opening["id"].clone();
         let step = id.as_str().unwrap_or_default();
+        if step == STEER {
+            let Some(parts) = self.steering.pop_front() else {
+                return;
+            };
+            if frame.get("error").is_some() && self.prompt.is_some() {
+                // The turn had ended: what was added gets one more, as part of this one.
+                self.ended = None;
+                self.turn.clear();
+                let params = self.turn(&parts);
+                out.to_agent.push(request(TURN, "turn/start", params));
+            } else if self.steering.is_empty()
+                && let Some(turn) = self.ended.take()
+            {
+                out.to_client.extend(self.finished(&turn));
+            }
+            return;
+        }
         if let Some(error) = frame.get("error") {
             match step {
                 ACCOUNT | CONFIG | HOOKS | THREAD => {
@@ -511,7 +546,12 @@ impl Bridge {
                 out.to_client
                     .push(json!({"id":opening,"result":{"sessionId":thread}}));
             }
-            TURN => self.turn = result["turn"]["id"].as_str().unwrap_or_default().into(),
+            TURN => {
+                self.turn = result["turn"]["id"].as_str().unwrap_or_default().into();
+                for parts in std::mem::take(&mut self.waiting) {
+                    self.steer(parts, out);
+                }
+            }
             _ => {}
         }
     }
@@ -717,7 +757,20 @@ impl Bridge {
             .1 = total;
     }
 
+    fn steer(&mut self, parts: Value, out: &mut Frames) {
+        let params = json!({"threadId":self.thread,"expectedTurnId":self.turn,
+            "input":input(&parts)});
+        self.steering.push_back(parts);
+        out.to_agent.push(request(STEER, "turn/steer", params));
+    }
+
     fn finished(&mut self, turn: &Value) -> Option<Value> {
+        if turn["status"] == "completed" && !self.steering.is_empty() {
+            self.ended = Some(turn.clone());
+            return None;
+        }
+        self.steering.clear();
+        self.waiting.clear();
         let id = self.prompt.take()?;
         let stop = match turn["status"].as_str() {
             Some("completed") => "end_turn",

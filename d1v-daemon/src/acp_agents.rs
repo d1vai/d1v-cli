@@ -18,10 +18,12 @@ use crate::{
 use async_trait::async_trait;
 use d1v_core::{
     Approver, CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, EventSink,
-    FinishReason, LlmClient, LlmError, ModelResolver, ResolvedModel, Result, Store, new_id,
+    FinishReason, LlmClient, LlmError, MessageExtras, ModelResolver, ResolvedModel, Result, Store,
+    new_id,
 };
 use d1v_proto::{
-    Approval, Decision, EventBody, PermissionPreset, SessionInfo, StreamChannel, ToolStatus, Usage,
+    Approval, Decision, Delivery, EventBody, PermissionPreset, SessionInfo, StreamChannel,
+    ToolStatus, Usage,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -292,6 +294,7 @@ impl LlmClient for WholeAgent {
             refused: false,
             lending: &lending,
             files: TurnFiles::new(&self.session.cwd),
+            users: vec![],
         };
         LOGGED.lock().unwrap().insert(self.session.id.clone(), 0);
         let users = user_texts(&request.messages);
@@ -392,6 +395,7 @@ impl LlmClient for WholeAgent {
         // Before the turn: one that is stopped or refused is still in the conversation, and
         // must not be asked again with the next message.
         self.save(&process.session, &users);
+        turn.users = users.iter().map(|text| text.to_string()).collect();
         let mut usage = Usage::default();
         let mut resumed_after_refusal = 0;
         loop {
@@ -467,6 +471,8 @@ impl LlmClient for WholeAgent {
     }
 }
 
+/// How often a running turn looks for what the user has added to it.
+const STEER_EVERY: Duration = Duration::from_millis(250);
 /// How long an agent's process waits for the next message.
 const IDLE: Duration = Duration::from_secs(600);
 /// Each holds a few hundred megabytes.
@@ -579,20 +585,23 @@ impl WholeAgent {
         crate::local_agents::read(self.conversations())[&self.session.id].take()
     }
 
-    /// Remembers which conversation holds these messages. After a rewind or a turn by another
-    /// model they no longer match, and a new conversation starts from the transcript.
     fn save(&self, id: &str, users: &[&str]) {
-        let _guard = SAVING.lock().unwrap();
-        let mut all = crate::local_agents::read(self.conversations());
-        if !all.is_object() {
-            all = json!({});
-        }
-        all[&self.session.id] = json!({"id":id,"users":users.len(),"hash":hash(users)});
-        let written =
-            crate::models::write_private(&self.conversations(), all.to_string().as_bytes());
-        if let Err(error) = written {
-            tracing::warn!(%error, "could not remember the agent's conversation");
-        }
+        remember(&self.conversations(), &self.session.id, id, users);
+    }
+}
+
+/// Remembers which conversation holds these messages. After a rewind or a turn by another
+/// model they no longer match, and a new conversation starts from the transcript.
+fn remember(file: &Path, session: &str, id: &str, users: &[&str]) {
+    let _guard = SAVING.lock().unwrap();
+    let mut all = crate::local_agents::read(file.to_owned());
+    if !all.is_object() {
+        all = json!({});
+    }
+    all[session] = json!({"id":id,"users":users.len(),"hash":hash(users)});
+    let written = crate::models::write_private(file, all.to_string().as_bytes());
+    if let Err(error) = written {
+        tracing::warn!(%error, "could not remember the agent's conversation");
     }
 }
 
@@ -820,6 +829,9 @@ struct Process {
     ready: VecDeque<Value>,
     session: String,
     last_id: u64,
+    /// Set while a turn runs that can be added to: [`Process::read`] then also says when to
+    /// look for what the user has added.
+    ticks: Option<tokio::time::Interval>,
 }
 
 impl Process {
@@ -879,6 +891,7 @@ impl Process {
             ready: VecDeque::new(),
             session: String::new(),
             last_id: 0,
+            ticks: None,
         })
     }
 
@@ -922,7 +935,16 @@ impl Process {
             if let Some(frame) = self.ready.pop_front() {
                 return Ok(frame);
             }
-            let line = self.output.next_line().await.map_err(|_| failed())?;
+            let next = self.output.next_line();
+            let line = match &mut self.ticks {
+                Some(ticks) => tokio::select! {
+                    // Reading a line can be given up at any point without losing any of it.
+                    line = next => line,
+                    _ = ticks.tick() => return Ok(json!({"d1v":"tick"})),
+                },
+                None => next.await,
+            }
+            .map_err(|_| failed())?;
             let frame = serde_json::from_str(&line.ok_or_else(failed)?).map_err(|_| failed())?;
             match &mut self.bridge {
                 Some(bridge) => {
@@ -1102,6 +1124,8 @@ struct Turn<'a> {
     refused: bool,
     lending: &'a Lending,
     files: TurnFiles,
+    /// The user messages the agent's conversation holds.
+    users: Vec<String>,
 }
 
 type TurnEnd = (String, Usage, Option<String>);
@@ -1124,9 +1148,16 @@ impl Turn<'_> {
     ) -> std::result::Result<TurnEnd, LlmError> {
         let params = json!({"sessionId":process.session,"prompt":prompt});
         let id = process.request("session/prompt", params).await?;
+        // The others take one message a turn: what is added waits for the next.
+        process.ticks = matches!(self.kind, Kind::Claude | Kind::Codex)
+            .then(|| tokio::time::interval(STEER_EVERY));
         let mut feedback = None;
         loop {
             let frame = process.read().await?;
+            if frame["d1v"] == "tick" {
+                self.steer(process).await?;
+                continue;
+            }
             if frame.get("method").is_none() {
                 if frame["id"] != id {
                     continue;
@@ -1142,6 +1173,7 @@ impl Turn<'_> {
                     cached_tokens: count("cachedReadTokens"),
                 };
                 let stop = result["stopReason"].as_str().unwrap_or_default();
+                process.ticks = None;
                 return Ok((stop.into(), usage, feedback));
             }
             let params = &frame["params"];
@@ -1331,24 +1363,7 @@ impl Turn<'_> {
             self.aliases.insert(id.into(), other.id.clone());
             return;
         }
-        // Lets the deltas sent so far reach clients before the message they belong to.
-        tokio::task::yield_now().await;
-        let reasoning = std::mem::take(&mut self.reasoning);
-        if !reasoning.is_empty() {
-            self.append(EventBody::Reasoning {
-                turn_id: self.turn_id.clone(),
-                text: reasoning,
-                field: None,
-                replay: None,
-            });
-        }
-        let text = std::mem::take(&mut self.text);
-        if !text.trim().is_empty() {
-            self.append(EventBody::AssistantText {
-                turn_id: self.turn_id.clone(),
-                text,
-            });
-        }
+        self.flush().await;
         LOGGED
             .lock()
             .unwrap()
@@ -1418,6 +1433,82 @@ impl Turn<'_> {
             paths.push(d1v_tools::restore::display(&path));
         }
         Some(paths)
+    }
+
+    /// Passes on what the user sent to be read before the turn ends. A message with files or
+    /// mentions is left for the next turn, which is where those are read.
+    async fn steer(&mut self, process: &mut Process) -> std::result::Result<(), LlmError> {
+        let store = &self.host.store;
+        let items = store.take_inbox(&self.session.id, true).unwrap_or_default();
+        if items.is_empty() {
+            return Ok(());
+        }
+        for item in items {
+            // A command of the agent's own starts a turn by itself.
+            if !item.attachments.is_empty()
+                || !item.mentions.is_empty()
+                || item.text.trim_start().starts_with('/')
+            {
+                let extras = MessageExtras {
+                    target: None,
+                    attachments: item.attachments,
+                    mentions: item.mentions,
+                };
+                let _ = store.push_inbox_with(
+                    &self.session.id,
+                    item.source,
+                    &item.text,
+                    Delivery::Queue,
+                    extras,
+                );
+                continue;
+            }
+            self.flush().await;
+            self.users.push(item.text.clone());
+            let parts = json!([{"type":"text","text":item.text}]);
+            self.append(EventBody::Message {
+                source: item.source,
+                text: item.text,
+                attachments: vec![],
+                mentions: vec![],
+            });
+            let params = json!({"sessionId":process.session,"prompt":parts});
+            let steer = json!({"jsonrpc":"2.0","method":"session/steer","params":params});
+            process.write(steer).await?;
+            // It has this one now: the next turn must not tell it again.
+            let users: Vec<&str> = self.users.iter().map(String::as_str).collect();
+            remember(&self.file(), &self.session.id, &process.session, &users);
+        }
+        self.host.sink.inbox_changed(&self.session.id);
+        Ok(())
+    }
+
+    /// Records what has been said up to here, before the step that follows it.
+    async fn flush(&mut self) {
+        // Lets the deltas sent so far reach clients before the message they belong to.
+        tokio::task::yield_now().await;
+        let reasoning = std::mem::take(&mut self.reasoning);
+        if !reasoning.is_empty() {
+            self.append(EventBody::Reasoning {
+                turn_id: self.turn_id.clone(),
+                text: reasoning,
+                field: None,
+                replay: None,
+            });
+        }
+        let text = std::mem::take(&mut self.text);
+        if !text.trim().is_empty() {
+            self.append(EventBody::AssistantText {
+                turn_id: self.turn_id.clone(),
+                text,
+            });
+        }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.host
+            .conversations
+            .join(format!("{}.json", self.kind.id()))
     }
 
     fn logged_id(&self, call: &Value) -> String {
