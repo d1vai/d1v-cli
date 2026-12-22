@@ -793,15 +793,13 @@ mod tests {
     }
 
     fn temp_project(env: &str, d1v_json: Option<&str>) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "d1v-cron-deploy-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        // Not named after the time: macOS counts in microseconds, and two tests that start
+        // together would share a folder.
+        let dir = tempfile::Builder::new()
+            .prefix("d1v-cron-deploy-")
+            .tempdir()
+            .unwrap()
+            .keep();
         std::fs::write(dir.join(".env"), env).unwrap();
         if let Some(content) = d1v_json {
             std::fs::write(dir.join("d1v.json"), content).unwrap();

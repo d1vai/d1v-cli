@@ -2566,16 +2566,11 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let unique = format!(
-            "d1v-cli-workspace-test-{name}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        let path = std::env::temp_dir().join(unique);
-        fs::create_dir_all(&path).unwrap();
-        path
+        tempfile::Builder::new()
+            .prefix(&format!("d1v-cli-workspace-test-{name}-"))
+            .tempdir()
+            .unwrap()
+            .keep()
     }
 
     #[test]
