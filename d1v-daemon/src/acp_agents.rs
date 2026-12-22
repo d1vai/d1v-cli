@@ -594,7 +594,7 @@ impl WholeAgent {
 /// model they no longer match, and a new conversation starts from the transcript.
 fn remember(file: &Path, session: &str, id: &str, users: &[&str]) {
     let _guard = SAVING.lock().unwrap();
-    let mut all = crate::local_agents::read(file.to_owned());
+    let mut all = crate::local_agents::read(file);
     if !all.is_object() {
         all = json!({});
     }

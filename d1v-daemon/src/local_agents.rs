@@ -401,7 +401,7 @@ async fn ask_models(id: &str, bin: &Path) -> Listed {
             .filter(|v| v["visibility"] != "hide")
             .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
             .collect(),
-        "codebuddy" => codebuddy_models(&capture(&bin, &["--help"]).await.unwrap_or_default()),
+        "codebuddy" => codebuddy_models(&capture(bin, &["--help"]).await.unwrap_or_default()),
         // Claude Code names them with their versions; its aliases do when it cannot be asked.
         "claude" => match crate::acp_agents::offer(id).await {
             crate::acp_agents::Offer::Models(mut models) => {
@@ -412,7 +412,7 @@ async fn ask_models(id: &str, bin: &Path) -> Listed {
             _ => vec!["sonnet".into(), "opus".into(), "haiku".into()],
         },
         "antigravity" => {
-            let raw = capture(&bin, &["models"]).await.unwrap_or_default();
+            let raw = capture(bin, &["models"]).await.unwrap_or_default();
             let models = antigravity_models(&raw);
             names.extend(models.iter().cloned());
             models.into_iter().map(|(id, _)| id).collect()
@@ -431,9 +431,9 @@ async fn ask_models(id: &str, bin: &Path) -> Listed {
             .filter(|m| valid(m))
             .collect(),
         _ => {
-            let raw = match capture(&bin, &["models"]).await {
+            let raw = match capture(bin, &["models"]).await {
                 Some(s) => s,
-                None => capture(&bin, &["models", "--verbose"])
+                None => capture(bin, &["models", "--verbose"])
                     .await
                     .unwrap_or_default(),
             };
