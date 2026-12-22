@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Attachment, Mention, MessageSource, Millis, SessionId, TaskId, TurnId};
+use crate::{
+    Attachment, FileRestoreReport, Mention, MessageSource, Millis, SessionId, TaskId, TurnId,
+};
 
 /// A durable, replayable entry in a session's append-only log. `seq` starts at 1 and
 /// has no gaps within a session.
@@ -107,6 +109,19 @@ pub enum EventBody {
     /// after `through_seq` and keeps going. Clients that do not know the kind ignore it.
     Rewound {
         through_seq: u64,
+    },
+    /// Files this session changed went back to how they were right after event
+    /// `through_seq` (`sessions.rewind` with `restore`). The conversation is not affected
+    /// by this event; when it was rewound too, a `Rewound` event comes just before. It is
+    /// written after the files, so `report` says what really happened.
+    FilesRestored {
+        /// Also the turn id of the restore's entries in the file journal.
+        restore_id: String,
+        through_seq: u64,
+        /// The conversation was rewound in the same step.
+        #[serde(default)]
+        conversation: bool,
+        report: FileRestoreReport,
     },
     /// A background task started by this session changed state.
     TaskNote {

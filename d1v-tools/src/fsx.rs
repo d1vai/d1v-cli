@@ -136,6 +136,17 @@ pub fn version_token(path: &Path) -> Option<String> {
 /// is published with a hard link, so a file someone else created meanwhile is never
 /// replaced (`AlreadyExists`).
 pub fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<()> {
+    atomic_write_with_mode(path, bytes, create_new, None)
+}
+
+/// [`atomic_write`]; a file that does not exist yet gets the permission bits `mode`
+/// (Unix) before it appears under its name.
+pub fn atomic_write_with_mode(
+    path: &Path,
+    bytes: &[u8],
+    create_new: bool,
+    mode: Option<u32>,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
@@ -161,13 +172,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<(
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        let _ = mode;
         // Windows: `ReplaceFileW` below carries the old file's attributes and security
         // descriptor over; copying its read-only flag onto the temp file would only make
         // the replace fail.
         #[cfg(not(windows))]
         match fs::metadata(path) {
             Ok(meta) => fs::set_permissions(&temp, meta.permissions())?,
-            Err(_) => set_new_file_mode(&temp)?,
+            Err(_) => set_new_file_mode(&temp, mode)?,
         }
         if create_new {
             fs::hard_link(&temp, path)?;
@@ -190,14 +203,28 @@ pub fn atomic_write(path: &Path, bytes: &[u8], create_new: bool) -> io::Result<(
 }
 
 #[cfg(unix)]
-fn set_new_file_mode(path: &Path) -> io::Result<()> {
+fn set_new_file_mode(path: &Path, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))
+    fs::set_permissions(path, fs::Permissions::from_mode(mode.unwrap_or(0o644)))
 }
 
 #[cfg(not(any(unix, windows)))]
-fn set_new_file_mode(_path: &Path) -> io::Result<()> {
+fn set_new_file_mode(_path: &Path, _mode: Option<u32>) -> io::Result<()> {
     Ok(())
+}
+
+/// The Unix permission bits of `meta`; `None` elsewhere.
+pub fn mode_of(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 /// The user's Trash: `~/.Trash` on macOS, `$XDG_DATA_HOME/Trash/files` elsewhere,

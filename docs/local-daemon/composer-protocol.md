@@ -13,7 +13,7 @@ compact).
 Types: `d1v-proto/src/composer.rs`. Handlers: `d1v-daemon/src/rpc.rs`,
 `attachments.rs`, `files.rs`, `commands.rs`. Seeding of forks and side sessions:
 `d1v-agent/src/fork.rs`. `session_read`: `d1v-agent/src/bus.rs`. Rewinds:
-`d1v-agent/src/rewind.rs`.
+`d1v-agent/src/rewind.rs`; their files: `d1v-tools/src/restore.rs`, `d1v-daemon/src/restore.rs`.
 
 ## 1. `sessions.send` gains attachments and mentions
 
@@ -324,11 +324,61 @@ right after an earlier event. The log stays append-only; nothing is deleted or r
   compaction, or a subagent of the session still working `conflict`. The check and the
   append hold the session's runner slot, so no turn starts in between; a message sent
   meanwhile starts its turn right after. Pending inbox items are left as they are.
-- Files are not touched: only the conversation goes back. The file journal records
-  only what the edit tools (`edit`, `write`, `apply_patch`) changed, per turn and path,
-  not what shell commands, background tasks or the user did, and a rewind point inside a
-  turn cannot be told apart in it; restoring files from it would be partial, so it is
-  not offered. The journal is unchanged, so a later "restore files" can build on it.
+- Without `restore` (or with `"conversation"`) files are not touched.
+
+### Files: `restore`, `sessions.rewind_preview` and `files_restored`
+
+```jsonc
+// sessions.rewind params: `restore` is "conversation" (default), "files" or "both"
+{"session_id": "ses_…", "through_seq": 41, "restore": "both"}
+// result: the first event appended (`rewound`, or `files_restored` for "files") plus `files`
+{"session_id": "ses_…", "seq": 57, …, "type": "rewound", "through_seq": 41, "files": { /* report */ }}
+
+// sessions.rewind_preview params / result; writes nothing
+{"session_id": "ses_…", "through_seq": 41}
+{"through_seq": 41, "conversation": true, "files": {
+  "files": [{"path": "/repo/a.rs", "action": "restore"}],      // restore | delete | recreate
+  "skipped": [{"path": "/repo/b.rs", "reason": "changed_since"}],
+  "shell_commands": 2, "background_tasks": 0, "other_tools": 0}}
+
+// the event a restore appends
+{…, "type": "files_restored", "restore_id": "…", "through_seq": 41, "conversation": true, "report": { }}
+```
+
+- Only the user can start it: it is an RPC, not a tool. A daemon without
+  `sessions.rewind_preview` answers `method_not_found` and ignores `restore`, so a client
+  must not offer files before a preview has answered.
+- What is restored: files this session (its subagents included) changed with `edit`,
+  `write` or `apply_patch` after the point, as the file journal has them. The state at the
+  point is the content before the first change after it. Files have one history in real
+  time: a change counts even when a rewind has since hidden the turn that made it.
+- What is not: changes by shell commands, background tasks and other tools (MCP) have no
+  record. The report counts how many of them ran after the point. Files that sessions
+  linked to this one changed belong to those sessions.
+- A file is left alone and listed in `skipped` when its content is not what this session
+  last wrote (`changed_since`), when something else changed it between the session's edits
+  (`changed_between`), when a stored content is missing or damaged (`content_missing`),
+  when it is outside the session's folder (`outside_root`), behind a symbolic link
+  (`symlink`), not a regular file (`not_a_file`), being changed by another session
+  (`in_use`), or when reading or writing it failed (`failed`, with `message`). A file that
+  is already as it was is not listed.
+- A point inside a turn: the journal keeps one entry per turn and path. A file the turn
+  changed only after the point is restored, one it changed only before is not touched, one
+  it changed on both sides (or where that is unknown) is skipped as `split_turn`.
+- Created files go to the Trash. A deleted file is written again with the permission bits
+  it had (0644 when they were not recorded); any other file keeps its current bits.
+  Folders the session created stay.
+- Order: the plan is stored, then each file is checked again, journaled and written
+  atomically, then the events are appended in one transaction and the plan is removed. A
+  daemon that died in between finishes the plan when it starts, before any turn. If the
+  log has grown past the plan, the conversation part is dropped, so no newer message is
+  hidden.
+- A restore is journaled like any change. To undo one, rewind `files` to the `seq` of its
+  `files_restored` event minus 1.
+- `"files"` with nothing to restore is `invalid_params`; `"both"` then rewinds the
+  conversation only and appends `files_restored` just when files were skipped. All refusals above apply.
+- The model is told, by a system note in its history, when files no longer match the
+  conversation it sees.
 
 ## Built-in slash commands (app side, for reference)
 

@@ -809,6 +809,7 @@ pub fn kind(event: &Event) -> &'static str {
         EventBody::Todo { .. } => "todo",
         EventBody::Compacted { .. } => "compacted",
         EventBody::Rewound { .. } => "rewound",
+        EventBody::FilesRestored { .. } => "files_restored",
         EventBody::TaskNote { .. } => "task_note",
         EventBody::TurnFinished { .. } => "turn_finished",
         EventBody::Error { .. } => "error",

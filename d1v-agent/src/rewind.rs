@@ -56,6 +56,23 @@ pub fn has_rewinds(events: &[Event]) -> bool {
         .any(|event| matches!(event.body, EventBody::Rewound { .. }))
 }
 
+/// Whether a rewind of the conversation to `through_seq` has anything to undo. The note
+/// that files were restored is not something to undo.
+pub fn anything_after(events: &[Event], through_seq: u64) -> bool {
+    visible(events)
+        .iter()
+        .rev()
+        .take_while(|event| event.seq > through_seq)
+        .any(|event| !matches!(event.body, EventBody::FilesRestored { .. }))
+}
+
+/// The refusal when [`anything_after`] is false.
+pub fn nothing_after(through_seq: u64) -> d1v_core::CoreError {
+    d1v_core::CoreError::Invalid(format!(
+        "nothing to rewind: nothing after {through_seq} is in effect"
+    ))
+}
+
 /// What a rewind to `through_seq` left open, given the log *before* the rewind: turns,
 /// tool calls and approvals in effect at `through_seq` whose end is in the part that is
 /// now rewound. Returns the events that close them, to append right after the `Rewound`

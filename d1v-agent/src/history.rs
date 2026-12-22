@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use d1v_core::{ChatMessage, ImagePart, ReasoningMeta, ToolCallRequest};
-use d1v_proto::{Attachment, AttachmentKind, Event, EventBody, Mention, MessageSource};
+use d1v_proto::{
+    Attachment, AttachmentKind, Event, EventBody, FileRestoreReport, Mention, MessageSource,
+};
 use serde_json::Value;
 
 /// DSH `TOOL_OUTCOME_UNKNOWN`: a call was recorded but no result was.
@@ -186,6 +188,24 @@ impl History {
                         arguments: arguments_text(arguments),
                     });
                 }
+                EventBody::FilesRestored {
+                    conversation,
+                    report,
+                    ..
+                } => {
+                    if let Some(note) = restore_note(*conversation, report) {
+                        builder.flush();
+                        builder.entries.push(Entry {
+                            first_seq: event.seq,
+                            message: ChatMessage::user(render_message(
+                                &MessageSource::System,
+                                &note,
+                                false,
+                            )),
+                            media: Vec::new(),
+                        });
+                    }
+                }
                 EventBody::ToolResult { .. }
                 | EventBody::TurnStarted { .. }
                 | EventBody::TurnFinished { .. }
@@ -342,6 +362,46 @@ pub fn render_message(source: &MessageSource, text: &str, from_parent: bool) -> 
             session_envelope(session_id, title.as_deref(), text)
         }
     }
+}
+
+/// Paths a restore note names per list; the rest are counted.
+const RESTORE_NOTE_PATHS: usize = 40;
+
+/// What the model reads about files the user took back. With the conversation rewound
+/// too, the files are as the history says, so only the exceptions are worth a note.
+fn restore_note(conversation: bool, report: &FileRestoreReport) -> Option<String> {
+    if conversation && report.skipped.is_empty() && !report.has_unrecorded() {
+        return None;
+    }
+    let list = |paths: Vec<&str>| {
+        let more = paths.len().saturating_sub(RESTORE_NOTE_PATHS);
+        let mut text = paths[..paths.len() - more].join(", ");
+        if more > 0 {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    };
+    let mut text = String::from(if conversation {
+        "The user took the conversation and the files back to this point."
+    } else {
+        "The user took files back to an earlier point of this session; the conversation stays. Edits described above may no longer be on disk."
+    });
+    if !conversation && !report.files.is_empty() {
+        let paths = report.files.iter().map(|file| file.path.as_str());
+        text.push_str(&format!(" Taken back: {}.", list(paths.collect())));
+    }
+    if !report.skipped.is_empty() {
+        let paths = report.skipped.iter().map(|file| file.path.as_str());
+        text.push_str(&format!(
+            " Left as they were, possibly with later changes: {}.",
+            list(paths.collect())
+        ));
+    }
+    if report.has_unrecorded() {
+        text.push_str(" Changes made by commands run after that point were not taken back.");
+    }
+    text.push_str(" Read a file again before relying on its content.");
+    Some(text)
 }
 
 /// What the model reads after the text of a message with attachments or mentions: an
@@ -790,6 +850,53 @@ mod tests {
         assert_eq!(texts(&events), ["first", "one", "second, edited"]);
         events.push(event(11, &["main"], EventBody::Rewound { through_seq: 0 }));
         assert!(texts(&events).is_empty());
+    }
+
+    #[test]
+    fn restored_files_are_noted_when_the_history_no_longer_matches_them() {
+        use d1v_proto::{FileRestore, FileRestoreAction, FileSkip, FileSkipReason};
+        let mut report = FileRestoreReport {
+            files: vec![FileRestore {
+                path: "/p/a".into(),
+                action: FileRestoreAction::Restore,
+            }],
+            ..FileRestoreReport::default()
+        };
+        let texts = |conversation: bool, report: &FileRestoreReport| -> Vec<String> {
+            let log = [event(
+                1,
+                &["main"],
+                EventBody::FilesRestored {
+                    restore_id: "restore_1".into(),
+                    through_seq: 0,
+                    conversation,
+                    report: report.clone(),
+                },
+            )];
+            History::build(&log, &["main".into()])
+                .messages()
+                .into_iter()
+                .map(|message| match message {
+                    ChatMessage::User { text, .. } => text,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let files_only = texts(false, &report);
+        assert!(files_only[0].starts_with(SYSTEM_PREFIX), "{files_only:?}");
+        assert!(files_only[0].contains("Taken back: /p/a."));
+        assert!(!files_only[0].contains("commands"));
+        // Conversation and files agree again: nothing to say.
+        assert!(texts(true, &report).is_empty());
+        report.skipped.push(FileSkip {
+            path: "/p/b".into(),
+            reason: FileSkipReason::ChangedSince,
+            message: None,
+        });
+        report.shell_commands = 1;
+        let both = texts(true, &report);
+        assert!(both[0].contains("Left as they were, possibly with later changes: /p/b."));
+        assert!(both[0].contains("commands run after that point were not taken back"));
     }
 
     #[test]

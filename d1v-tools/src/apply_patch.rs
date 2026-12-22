@@ -344,12 +344,7 @@ impl ApplyPatchTool {
             }
         }
 
-        let trash = self
-            .0
-            .config
-            .trash_dir
-            .clone()
-            .unwrap_or_else(|| fsx::default_trash_dir(&self.0.config.home));
+        let trash = self.0.config.trash();
         let mut done: Vec<String> = Vec::new();
         let mut warnings = String::new();
         for (path, before, after) in &writes {

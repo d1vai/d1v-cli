@@ -533,7 +533,8 @@ impl Agent {
     /// `sessions.rewind`: the conversation goes back to the state right after event
     /// `through_seq` (see [`crate::rewind`]). Appends a `Rewound` event, then whatever
     /// closes the turns, tool calls and approvals the rewind left open, and returns the
-    /// `Rewound` event. Only the conversation changes: files on disk stay as they are.
+    /// `Rewound` event. Only the conversation changes; the daemon restores files
+    /// (`d1v-daemon/src/restore.rs`).
     ///
     /// The caller keeps turns from starting meanwhile (the runner holds the session's
     /// slot). Refused for side and subagent sessions (`invalid`), archived, running or
@@ -541,6 +542,28 @@ impl Agent {
     /// point at or beyond the end of the log or with nothing in effect after it
     /// (`invalid`). Pending inbox items stay where they are.
     pub fn rewind(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<Event> {
+        let (_, events) = self.check_rewind(session_id, through_seq)?;
+        if !crate::rewind::anything_after(&events, through_seq) {
+            return Err(crate::rewind::nothing_after(through_seq));
+        }
+        let closing = crate::rewind::closing_events(&events, through_seq);
+        let store = &self.services.store;
+        let main = vec![MAIN_AGENT.to_string()];
+        let rewound = store.append_event(session_id, &main, EventBody::Rewound { through_seq })?;
+        self.services.sink.event(&rewound);
+        for (path, body) in closing {
+            self.append(session_id, &path, body);
+        }
+        Ok(rewound)
+    }
+
+    /// The refusals every kind of rewind shares (see [`Agent::rewind`]), except that
+    /// something must be in effect after the point. Returns the session and its log.
+    pub fn check_rewind(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+    ) -> d1v_core::Result<(SessionInfo, Vec<Event>)> {
         let store = &self.services.store;
         let session = store.session(session_id)?;
         if session.side_of.is_some() || session.parent_id.is_some() {
@@ -581,22 +604,7 @@ impl Agent {
             ));
         }
         let events = store.events(session_id, 0, 0)?;
-        if crate::rewind::visible(&events)
-            .last()
-            .is_none_or(|event| event.seq <= through_seq)
-        {
-            return Err(CoreError::Invalid(format!(
-                "nothing to rewind: nothing after {through_seq} is in effect"
-            )));
-        }
-        let closing = crate::rewind::closing_events(&events, through_seq);
-        let main = vec![MAIN_AGENT.to_string()];
-        let rewound = store.append_event(session_id, &main, EventBody::Rewound { through_seq })?;
-        self.services.sink.event(&rewound);
-        for (path, body) in closing {
-            self.append(session_id, &path, body);
-        }
-        Ok(rewound)
+        Ok((session, events))
     }
 
     /// The session was archived: sessions waiting for it to go idle are told it will

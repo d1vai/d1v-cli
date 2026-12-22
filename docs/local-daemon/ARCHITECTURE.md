@@ -244,7 +244,12 @@ Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash co
 - A rewind appends `Rewound { through_seq }`; the log stays append-only. Everything
   that derives state from the log reads it through `d1v_agent::rewind::visible` /
   `visible_on` (one pass, a binary-searched tail cut per rewind). `sessions.rewind`
-  holds the runner slot like compaction. Files on disk are not restored.
+  holds the runner slot like compaction. With `restore: "files"` or `"both"` it also
+  takes back what the edit tools wrote (`d1v-tools/src/restore.rs` plans and applies one
+  file, `d1v-daemon/src/restore.rs` orders and logs it): the plan is stored in
+  `file_restores` first, every file is checked against the last content the session
+  wrote and journaled again, and an unfinished plan is completed at the next start.
+  Changes by shell commands have no record and stay.
 
 ## Windows
 

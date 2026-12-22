@@ -52,6 +52,10 @@ pub mod methods {
     pub const SESSIONS_COMPACT: &str = "sessions.compact";
     /// Params: [`crate::SessionsRewindParams`]; result: the `rewound` [`crate::Event`].
     pub const SESSIONS_REWIND: &str = "sessions.rewind";
+    /// What a rewind would do to files, without doing it.
+    /// Params: [`crate::SessionsRewindPreviewParams`]; result:
+    /// [`crate::SessionsRewindPreviewResult`].
+    pub const SESSIONS_REWIND_PREVIEW: &str = "sessions.rewind_preview";
     /// Params: [`crate::SessionRef`]; result: [`crate::InboxListResult`].
     pub const INBOX_LIST: &str = "inbox.list";
     /// Params: [`crate::InboxItemRef`]; result: the removed [`crate::InboxEntry`].

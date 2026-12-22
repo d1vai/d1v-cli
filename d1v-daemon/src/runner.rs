@@ -8,7 +8,9 @@ use std::{
 
 use async_trait::async_trait;
 use d1v_core::{CancellationToken, EventSink, SessionPatch, SessionWaker, Store};
-use d1v_proto::{Event, EventBody, SessionState, TurnOutcome};
+use d1v_proto::{
+    Event, EventBody, SessionState, SessionsRewindPreviewResult, SessionsRewindResult, TurnOutcome,
+};
 
 use crate::rpc::SessionControl;
 
@@ -39,6 +41,26 @@ pub trait TurnEngine: Send + Sync {
     fn rewind(&self, _session_id: &str, _through_seq: u64) -> d1v_core::Result<Event> {
         Err(d1v_core::CoreError::Unavailable(
             "rewinding is not supported here".into(),
+        ))
+    }
+    /// [`SessionControl::rewind_files`], with the session's slot held.
+    fn rewind_files(
+        &self,
+        _session_id: &str,
+        _through_seq: u64,
+        _conversation: bool,
+    ) -> d1v_core::Result<SessionsRewindResult> {
+        Err(d1v_core::CoreError::Unavailable(
+            "restoring files is not supported here".into(),
+        ))
+    }
+    fn rewind_preview(
+        &self,
+        _session_id: &str,
+        _through_seq: u64,
+    ) -> d1v_core::Result<SessionsRewindPreviewResult> {
+        Err(d1v_core::CoreError::Unavailable(
+            "restoring files is not supported here".into(),
         ))
     }
 }
@@ -225,6 +247,29 @@ impl SessionControl for Runner {
         self.rewind_session(session_id, through_seq)
     }
 
+    fn rewind_files(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+        conversation: bool,
+    ) -> d1v_core::Result<SessionsRewindResult> {
+        self.holding_slot(session_id, || {
+            self.engine
+                .rewind_files(session_id, through_seq, conversation)
+        })
+    }
+
+    fn rewind_preview(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+    ) -> d1v_core::Result<SessionsRewindPreviewResult> {
+        if self.is_running(session_id) {
+            return Err(mid_turn());
+        }
+        self.engine.rewind_preview(session_id, through_seq)
+    }
+
     fn compact(&self, session_id: &str) -> crate::rpc::BoxFuture<d1v_core::Result<bool>> {
         let me = self.me.upgrade();
         let session_id = session_id.to_string();
@@ -274,17 +319,23 @@ impl Runner {
     /// the log is rewound; refused when a turn (or a compaction) has the slot. A message
     /// sent meanwhile waits and starts a turn right after.
     pub fn rewind_session(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<Event> {
+        self.holding_slot(session_id, || self.engine.rewind(session_id, through_seq))
+    }
+
+    fn holding_slot<T>(
+        &self,
+        session_id: &str,
+        work: impl FnOnce() -> d1v_core::Result<T>,
+    ) -> d1v_core::Result<T> {
         {
             let mut slots = self.slots.lock().unwrap();
             let slot = slots.entry(session_id.to_string()).or_default();
             if slot.running.is_some() {
-                return Err(d1v_core::CoreError::Conflict(
-                    "the session is in the middle of a turn; rewind it when the turn ends".into(),
-                ));
+                return Err(mid_turn());
             }
             slot.running = Some(CancellationToken::new());
         }
-        let result = self.engine.rewind(session_id, through_seq);
+        let result = work();
         if let Some(slot) = self.slots.lock().unwrap().get_mut(session_id) {
             slot.running = None;
         }
@@ -299,6 +350,12 @@ impl Runner {
         }
         result
     }
+}
+
+fn mid_turn() -> d1v_core::CoreError {
+    d1v_core::CoreError::Conflict(
+        "the session is in the middle of a turn; rewind it when the turn ends".into(),
+    )
 }
 
 /// Wakes from tasks and other sessions: never from a person.
