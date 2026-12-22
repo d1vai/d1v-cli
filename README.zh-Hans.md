@@ -1,31 +1,67 @@
-<div align="center">
+<h1 align="center">d1v-cli</h1>
 
-# d1v-cli
+<p align="center">
+  <a href="https://github.com/d1vai/d1v-cli/stargazers"><img src="https://img.shields.io/github/stars/d1vai/d1v-cli?style=flat&label=%E2%98%85&color=08C" alt="GitHub stars" /></a>
+  <a href="https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml"><img src="https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/d1vai/d1v-cli/releases"><img src="https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag" alt="Release" /></a>
+  <a href="https://crates.io/crates/d1v-cli"><img src="https://img.shields.io/crates/v/d1v-cli" alt="crates.io" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/d1vai/d1v-cli" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-4493F8?style=flat" alt="macOS, Windows and Linux" />
+  <a href="https://x.com/d1v_lab"><img src="https://img.shields.io/badge/X-000000?logo=x&logoColor=white" alt="Follow d1v on X" /></a>
+  <a href="https://www.linkedin.com/company/d1v"><img src="https://img.shields.io/badge/LinkedIn-0A66C2?logo=linkedin&logoColor=white" alt="d1v on LinkedIn" /></a>
+  <a href="#社群"><img src="https://img.shields.io/badge/WeChat-07C160?logo=wechat&logoColor=white" alt="d1v WeChat group" /></a>
+</p>
 
-**`d1vd` 是用 Rust 写的本地编程 Agent 守护进程：关掉窗口会话照常运行，什么模型都能接。同一仓库里的 `d1v` 命令行还能把项目部署到 [d1v.ai](https://www.d1v.ai)。**
+<p align="center">
+  <sub><a href="README.md">English</a> · <a href="README.zh-Hans.md">简体中文</a></sub>
+</p>
 
-[![CI](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg)](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml)
-[![Release](https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag)](https://github.com/d1vai/d1v-cli/releases)
-[![crates.io](https://img.shields.io/crates/v/d1v-cli)](https://crates.io/crates/d1v-cli)
-[![License](https://img.shields.io/github/license/d1vai/d1v-cli)](LICENSE)
+<h2 align="center">关掉窗口也能继续干活的本地编程 Agent。</h2>
 
-**[English](README.md)** | **[简体中文](README.zh-Hans.md)**
+<p align="center">
+  <code>d1vd</code> 是用 Rust 写的开源编程 Agent 守护进程。会话和它的后台任务跑在守护进程里，不依赖窗口，
+  进程崩溃也不丢历史。可以用自己的 API key、本地模型，或者你已经在用的 Codex 和 Claude Code。
+  需要时，同一个 <code>d1v</code> 命令还能把项目部署到 <a href="https://www.d1v.ai">d1v.ai</a>。
+</p>
 
-[性能](#性能) · [上手](#三步上手) · [本地模型](#ollama-和-lm-studio无需登录) · [设计](#设计) · [命令参考](docs/commands.zh-Hans.md)
+<h3 align="center"><a href="#三步上手"><ins>开始使用</ins></a> &nbsp;·&nbsp; <a href="docs/headless.md"><ins>无头模式</ins></a> &nbsp;·&nbsp; <a href="docs/commands.zh-Hans.md"><ins>命令参考</ins></a></h3>
 
-</div>
+```sh
+curl -fsSL https://d1v.ai/install/d1v-cli.sh | bash
+git diff | d1v agent run -p "Review this change" --provider agent:claude --model sonnet
+```
 
-守护进程支持 macOS、Windows 和 Linux。“什么模型都能接”指的是：只要接口兼容 OpenAI Chat
-Completions、OpenAI Responses 或 Anthropic Messages，云端的、自己机器上的都行。
-[D1V 桌面应用](https://github.com/d1vai/d1vai_app)（Mac 和 Windows）是它的图形界面，安装包里
-已经带上了守护进程。
+## 功能
+
+- **会话不依赖窗口。** 关掉应用或终端，Agent 继续工作。桌面应用、命令行和 Chrome 扩展连的是同一个
+  守护进程，断线重连后从断点接着看。
+- **崩溃不丢历史。** 每次工具调用都先记下来再执行。被 `kill -9` 之后，会话标为中断，历史保留，
+  不会偷偷重放。
+- **模型自己选。** 兼容 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages 的接口，
+  不用登录的 Ollama 和 LM Studio，或者把本机装好的编程 Agent 命令行当作模型。
+- **占用很轻。** Agent 自身的开销很小：在[我们的测试](#性能)里约 15 MB 内存、每次请求约 4k 固定
+  token。真正要等的仍然是模型的响应时间。
+- **MCP、回退和无头模式。** 支持 stdio 和 Streamable HTTP 的 MCP 服务器，回退时能恢复会话改过的
+  文件，还能一次性运行给脚本和 CI 用。
+- **默认安全。** 需要批准的操作没人批准就不执行。在任何权限模式下，都不能往 `~/.ssh` 这类受保护目录
+  里写文件，删除的文件进废纸篓。
+- **不需要账号。** 本地 Agent 不用登录 d1v.ai。
+
+## 支持的模型和 Agent
+
+<p align="center">
+  <kbd>Claude Code</kbd> &nbsp; <kbd>Codex</kbd> &nbsp; <kbd>GitHub Copilot</kbd> &nbsp; <kbd>OpenCode</kbd> &nbsp; <kbd>CodeBuddy</kbd> &nbsp;
+  <kbd>Ollama</kbd> &nbsp; <kbd>LM Studio</kbd> &nbsp; <kbd>vLLM</kbd> &nbsp; <kbd>+ 任何兼容 OpenAI 或 Anthropic 的接口</kbd>
+</p>
 
 ## 性能
 
-在同一台机器上测得（Apple M4、24 GB、macOS 27.2，2026-12-22）。所有 Agent 都连同一个脚本化的
-本地模型，所以数字反映的是 Agent 自身的开销，不含模型延迟，也不代表回答质量。
+这些数字是 Agent 自身的开销，不是你拿到答案要等多久。所有 Agent 都连同一个立即回复的脚本化
+本地模型，所以不含模型延迟，也不代表回答质量。实际使用时，大部分时间花在模型响应上，通常要几秒。
+自身开销的差别主要体现在：脚本里跑大量短任务时、笔记本上的内存占用，以及恢复长会话的速度。
+测试机器：Apple M4、24 GB、macOS 27.2，2026-12-22。
 
-| Agent | 回答一个问题 | 峰值内存 | 工具数 | 每次请求固定 token |
+| Agent | 每个问题的自身开销（不含模型时间） | 峰值内存 | 工具数 | 每次请求固定 token |
 |---|---:|---:|---:|---:|
 | **d1vd 0.1.55** | **20 ms**（守护进程已在运行时 2 ms） | **14–17 MB** | 11 | 约 4.0k |
 | Claude Code 2.1.353 | 247 ms | 124–135 MB | 12 | 约 12.7k |
@@ -184,11 +220,39 @@ flowchart TB
 整个项目是一个 Rust 工作区。客户端用 JSON-RPC 2.0 和守护进程通信，走 Unix socket，Windows 上走命名
 管道。各 crate 的约定见 [docs/local-daemon/ARCHITECTURE.md](docs/local-daemon/ARCHITECTURE.md)。
 
+## 社群
+
+- **X：** 关注 [@d1v_lab](https://x.com/d1v_lab)，获取版本发布和动态。
+- **LinkedIn：** [d1v](https://www.linkedin.com/company/d1v)
+- **Pinterest：** [d1vlab](https://www.pinterest.com/d1vlab/)
+- **微信：** 扫码加入微信群或关注公众号。群满或二维码过期时，可以添加小助手微信 `d1v_lab`。
+
+<table>
+  <tr>
+    <td align="center"><img src="https://qr-shelf.agentic-soci-0677.chatgpt.site/img/231f2442-19e9-4b11-8477-943e229b5f40.png" alt="d1v 微信群二维码" width="180" /><br /><sub>微信群</sub></td>
+    <td align="center"><img src="https://qr-shelf.agentic-soci-0677.chatgpt.site/img/10a33537-82a3-4da6-ba87-be2787ebb03f.png" alt="d1v 公众号二维码" width="180" /><br /><sub>公众号</sub></td>
+  </tr>
+</table>
+
+- **问题和建议：** 提到 [Issues](https://github.com/d1vai/d1v-cli/issues)。
+- **支持我们：** 点一个 [Star](https://github.com/d1vai/d1v-cli)，能让更多人看到这个项目。
+
 ## 参与贡献
 
-需要 Rust 1.95 或更高版本。提交 PR 前请运行 `cargo fmt --all` 和 `cargo test --workspace`，并阅读
-[AGENTS.md](AGENTS.md) 里的工作规则。构建和调试说明见[命令参考](docs/commands.zh-Hans.md#开发)。
-问题请提到 [Issues](https://github.com/d1vai/d1v-cli/issues)。
+欢迎提交 PR。构建、测试和提交流程见 [CONTRIBUTING.zh-Hans.md](CONTRIBUTING.zh-Hans.md)。
+
+<a href="https://github.com/d1vai/d1v-cli/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=d1vai/d1v-cli" alt="d1v-cli 的贡献者" />
+</a>
+
+## Star 增长
+
+<a href="https://star-history.com/#d1vai/d1v-cli&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=d1vai/d1v-cli&type=Date&theme=dark" />
+    <img alt="d1vai/d1v-cli 的 Star 增长曲线" src="https://api.star-history.com/svg?repos=d1vai/d1v-cli&type=Date" width="100%" />
+  </picture>
+</a>
 
 ## 许可证
 

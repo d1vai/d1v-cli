@@ -1,32 +1,73 @@
-<div align="center">
+<h1 align="center">d1v-cli</h1>
 
-# d1v-cli
+<p align="center">
+  <a href="https://github.com/d1vai/d1v-cli/stargazers"><img src="https://img.shields.io/github/stars/d1vai/d1v-cli?style=flat&label=%E2%98%85&color=08C" alt="GitHub stars" /></a>
+  <a href="https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml"><img src="https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/d1vai/d1v-cli/releases"><img src="https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag" alt="Release" /></a>
+  <a href="https://crates.io/crates/d1v-cli"><img src="https://img.shields.io/crates/v/d1v-cli" alt="crates.io" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/d1vai/d1v-cli" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-4493F8?style=flat" alt="macOS, Windows and Linux" />
+  <a href="https://x.com/d1v_lab"><img src="https://img.shields.io/badge/X-000000?logo=x&logoColor=white" alt="Follow d1v on X" /></a>
+  <a href="https://www.linkedin.com/company/d1v"><img src="https://img.shields.io/badge/LinkedIn-0A66C2?logo=linkedin&logoColor=white" alt="d1v on LinkedIn" /></a>
+  <a href="#community"><img src="https://img.shields.io/badge/WeChat-07C160?logo=wechat&logoColor=white" alt="d1v WeChat group" /></a>
+</p>
 
-**`d1vd`, a local coding-agent daemon in Rust whose sessions outlive the window and which works with any model, plus the `d1v` CLI that deploys to [d1v.ai](https://www.d1v.ai).**
+<p align="center">
+  <sub><a href="README.md">English</a> · <a href="README.zh-Hans.md">简体中文</a></sub>
+</p>
 
-[![CI](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg)](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml)
-[![Release](https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag)](https://github.com/d1vai/d1v-cli/releases)
-[![crates.io](https://img.shields.io/crates/v/d1v-cli)](https://crates.io/crates/d1v-cli)
-[![License](https://img.shields.io/github/license/d1vai/d1v-cli)](LICENSE)
+<h2 align="center">A local coding agent that keeps working after you close the window.</h2>
 
-**[English](README.md)** | **[简体中文](README.zh-Hans.md)**
+<p align="center">
+  <code>d1vd</code> is an open-source coding-agent daemon in Rust. Sessions and their background
+  tasks live in the daemon, not in a window, and survive a crash. Use your own API key, a local
+  model, or the Codex and Claude Code you already have. The same <code>d1v</code> command deploys
+  to <a href="https://www.d1v.ai">d1v.ai</a> when you want it to.
+</p>
 
-[Performance](#performance) · [Start](#start-in-three-steps) · [Local models](#ollama-and-lm-studio-no-login) · [Design](#design) · [Command reference](docs/commands.md)
+<h3 align="center"><a href="#start-in-three-steps"><ins>Get started</ins></a> &nbsp;·&nbsp; <a href="docs/headless.md"><ins>Headless mode</ins></a> &nbsp;·&nbsp; <a href="docs/commands.md"><ins>Command reference</ins></a></h3>
 
-</div>
+```sh
+curl -fsSL https://d1v.ai/install/d1v-cli.sh | bash
+git diff | d1v agent run -p "Review this change" --provider agent:claude --model sonnet
+```
 
-The daemon runs on macOS, Windows and Linux. "Any model" means any endpoint that speaks
-OpenAI Chat Completions, OpenAI Responses or Anthropic Messages, hosted or on your own
-machine. The [D1V desktop app](https://github.com/d1vai/d1vai_app) for Mac and Windows is
-its graphical client and ships with the daemon inside.
+## Features
+
+- **Sessions outlive the window.** Close the app or the terminal and the agent keeps working.
+  The desktop app, the CLI and the Chrome extension all connect to the same daemon, and a
+  client that reconnects picks up where it left off.
+- **Crash-safe history.** Every tool call is written down before it runs. After `kill -9`, the
+  session is marked interrupted, its history is kept and nothing is replayed.
+- **Bring your own model.** Any endpoint that speaks OpenAI Chat Completions, OpenAI Responses
+  or Anthropic Messages, Ollama and LM Studio with no login, or an installed coding-agent CLI
+  used as the model.
+- **Light on your machine.** The agent itself adds little: about 15 MB of memory and 4k fixed
+  tokens per request in [our benchmark](#performance). Your model's response time is still
+  what you wait for.
+- **MCP, rewind and headless runs.** MCP servers over stdio and Streamable HTTP, rewind that
+  restores the files the session edited, and one-shot runs for scripts and CI.
+- **Safe by default.** Nothing that needs approval runs without it. Writes to protected folders
+  such as `~/.ssh` are refused under every permission mode, and deleted files go to the Trash.
+- **No account needed.** The local agent works without a d1v.ai login.
+
+## Supported models and agents
+
+<p align="center">
+  <kbd>Claude Code</kbd> &nbsp; <kbd>Codex</kbd> &nbsp; <kbd>GitHub Copilot</kbd> &nbsp; <kbd>OpenCode</kbd> &nbsp; <kbd>CodeBuddy</kbd> &nbsp;
+  <kbd>Ollama</kbd> &nbsp; <kbd>LM Studio</kbd> &nbsp; <kbd>vLLM</kbd> &nbsp; <kbd>+ any OpenAI or Anthropic compatible endpoint</kbd>
+</p>
 
 ## Performance
 
-Measured on one machine (Apple M4, 24 GB, macOS 27.2, 2026-12-22). Every agent talked to
-the same scripted local model, so the numbers show the agent's own overhead, not model
-latency and not answer quality.
+These numbers are the agent's own overhead, not how fast you get an answer. Every agent
+talked to the same scripted local model that replies at once, so model latency and answer
+quality are left out. In real use the model's response, usually several seconds, is most of
+the wait. The overhead matters for scripts that run many short prompts, for memory on a
+laptop, and for resuming long sessions. Measured on one machine (Apple M4, 24 GB, macOS 27.2,
+2026-12-22).
 
-| Agent | Answer one question | Peak memory | Tools | Fixed tokens per request |
+| Agent | Overhead per question, model time excluded | Peak memory | Tools | Fixed tokens per request |
 |---|---:|---:|---:|---:|
 | **d1vd 0.1.55** | **20 ms** (2 ms when the daemon is already running) | **14–17 MB** | 11 | ~4.0k |
 | Claude Code 2.1.353 | 247 ms | 124–135 MB | 12 | ~12.7k |
@@ -198,12 +239,41 @@ This is one Rust workspace. Clients talk to the daemon in JSON-RPC 2.0 over a Un
 or a named pipe on Windows. The crate-by-crate contract is in
 [docs/local-daemon/ARCHITECTURE.md](docs/local-daemon/ARCHITECTURE.md).
 
+## Community
+
+- **X:** follow [@d1v_lab](https://x.com/d1v_lab) for releases and updates.
+- **LinkedIn:** [d1v](https://www.linkedin.com/company/d1v)
+- **Pinterest:** [d1vlab](https://www.pinterest.com/d1vlab/)
+- **WeChat:** scan to join the WeChat group or follow the official account. If the group is
+  full or the code has expired, add our assistant on WeChat: `d1v_lab`.
+
+<table>
+  <tr>
+    <td align="center"><img src="https://qr-shelf.agentic-soci-0677.chatgpt.site/img/231f2442-19e9-4b11-8477-943e229b5f40.png" alt="QR code for the d1v WeChat group" width="180" /><br /><sub>WeChat group</sub></td>
+    <td align="center"><img src="https://qr-shelf.agentic-soci-0677.chatgpt.site/img/10a33537-82a3-4da6-ba87-be2787ebb03f.png" alt="QR code for the d1v WeChat official account" width="180" /><br /><sub>Official account</sub></td>
+  </tr>
+</table>
+
+- **Bugs and ideas:** open an [issue](https://github.com/d1vai/d1v-cli/issues).
+- **Show support:** a [star](https://github.com/d1vai/d1v-cli) helps other people find the project.
+
 ## Contributing
 
-You need Rust 1.95 or later. Run `cargo fmt --all` and `cargo test --workspace` before you
-open a pull request, and read [AGENTS.md](AGENTS.md) for the working rules. Build and
-debugging notes are in the [command reference](docs/commands.md#development). Report bugs in
-[Issues](https://github.com/d1vai/d1v-cli/issues).
+Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test
+and open one.
+
+<a href="https://github.com/d1vai/d1v-cli/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=d1vai/d1v-cli" alt="Contributors to d1v-cli" />
+</a>
+
+## Star history
+
+<a href="https://star-history.com/#d1vai/d1v-cli&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=d1vai/d1v-cli&type=Date&theme=dark" />
+    <img alt="Star history chart for d1vai/d1v-cli" src="https://api.star-history.com/svg?repos=d1vai/d1v-cli&type=Date" width="100%" />
+  </picture>
+</a>
 
 ## Licence
 
