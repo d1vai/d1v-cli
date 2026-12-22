@@ -44,6 +44,9 @@ cargo binstall d1v-cli
 cargo install --locked d1v-cli
 ```
 
+If Homebrew refuses to load the formula from an untrusted tap, run
+`brew trust --formula d1vai/tap/d1v` and install again.
+
 After install:
 
 ```sh
