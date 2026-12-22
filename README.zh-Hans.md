@@ -55,8 +55,8 @@ WorkBuddy 底层的命令行工具。
 ## 三步上手
 
 1. **安装应用。** 下载 D1V：
-   [Apple 芯片](https://github.com/d1vai/d1vai_app/releases/download/v2.0.2/D1V-AppleSilicon.dmg)、
-   [Intel Mac](https://github.com/d1vai/d1vai_app/releases/download/v2.0.2/D1V-Intel.dmg) 或
+   [Apple 芯片](https://github.com/d1vai/d1vai_app/releases/download/v2.0.3/D1V-AppleSilicon.dmg)、
+   [Intel Mac](https://github.com/d1vai/d1vai_app/releases/download/v2.0.3/D1V-Intel.dmg) 或
    [Windows](https://github.com/d1vai/d1vai_app/releases/tag/windows-v2.0.1)（未签名预览版）。
 2. **选模型。** 点“不登录，使用本地工作台”，然后在“设置 > 模型服务商”里添加：可以填自己的 API key，
    也可以连本地服务。

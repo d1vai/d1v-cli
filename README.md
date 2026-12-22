@@ -59,8 +59,8 @@ Method, scripts and raw numbers: [bench/RESULTS.md](bench/RESULTS.md). Task comp
 ## Start in three steps
 
 1. **Install the app.** Download D1V for
-   [Apple silicon](https://github.com/d1vai/d1vai_app/releases/download/v2.0.2/D1V-AppleSilicon.dmg),
-   [Intel Macs](https://github.com/d1vai/d1vai_app/releases/download/v2.0.2/D1V-Intel.dmg) or
+   [Apple silicon](https://github.com/d1vai/d1vai_app/releases/download/v2.0.3/D1V-AppleSilicon.dmg),
+   [Intel Macs](https://github.com/d1vai/d1vai_app/releases/download/v2.0.3/D1V-Intel.dmg) or
    [Windows](https://github.com/d1vai/d1vai_app/releases/tag/windows-v2.0.1) (unsigned preview).
 2. **Choose a model.** Pick "Use Local Workbench Without an Account", then add a provider
    in Settings > Model Providers: your own API key, or a local server.
