@@ -107,12 +107,27 @@ impl Fixture {
         }
     }
 
+    /// As the daemon runs: a session's process waits for its next message.
+    fn keeping() -> Self {
+        let mut test = Self::new();
+        let _ = test.daemon.kill();
+        let _ = test.daemon.wait();
+        (test.daemon, test.path) = Self::start_keeping(test.home.path(), "600");
+        test.socket = Self::connect(&test.path);
+        test
+    }
+
     fn start(home: &Path) -> (Child, PathBuf) {
+        Self::start_keeping(home, "0")
+    }
+
+    fn start_keeping(home: &Path, idle: &str) -> (Child, PathBuf) {
         let root = home.join("local");
         let daemon = Command::new(env!("CARGO_BIN_EXE_d1vd"))
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
+            .env("D1V_AGENT_IDLE_SECS", idle)
             .env("D1V_LOCAL_HOME", &root)
             // As when the daemon was started from a Claude Code session.
             .env("CLAUDECODE", "1")
@@ -314,4 +329,71 @@ fn a_missing_sign_in_and_a_stop_are_understood() {
         assert!(start.elapsed() < Duration::from_secs(5));
         sleep(Duration::from_millis(30));
     }
+}
+
+#[test]
+fn the_next_message_goes_to_the_same_process_while_nothing_has_changed() {
+    let mut test = Fixture::keeping();
+    let id = test.session("haiku", "ask");
+    for turn in 1..=2 {
+        test.send(&id, "hello");
+        test.wait(&id, "turn_finished", turn);
+    }
+    assert_eq!(test.read("args").lines().count(), 1);
+    // Another model or other permissions need another process, which goes on with the talk.
+    for (turn, change) in [json!({"model":"sonnet"}), json!({"preset":"read_only"})]
+        .into_iter()
+        .enumerate()
+    {
+        let mut params = change;
+        params["session_id"] = id.clone();
+        test.call("sessions.update", params);
+        test.send(&id, "hello");
+        test.wait(&id, "turn_finished", turn + 3);
+        assert_eq!(test.read("args").lines().count(), turn + 2);
+        assert!(test.args().contains("--resume "));
+    }
+}
+
+#[test]
+fn a_kept_process_stops_with_its_session_and_with_the_daemon() {
+    let running = |test: &Fixture| {
+        let found = Command::new("pgrep")
+            // However the path to it is spelled, the folder's own name is in it.
+            .args([
+                "-f",
+                &format!(
+                    "{}/.local/bin/claude",
+                    test.home.path().file_name().unwrap().to_string_lossy()
+                ),
+            ])
+            .output()
+            .unwrap();
+        !found.stdout.is_empty()
+    };
+    let gone = |test: &Fixture| {
+        let start = Instant::now();
+        while running(test) {
+            assert!(start.elapsed() < Duration::from_secs(10), "still running");
+            sleep(Duration::from_millis(50));
+        }
+    };
+    let mut test = Fixture::keeping();
+    let id = test.session("haiku", "ask");
+    test.send(&id, "hello");
+    test.wait(&id, "turn_finished", 1);
+    assert!(running(&test));
+    test.wait(&id, "assistant_text", 1);
+    test.call("sessions.archive", json!({"session_id":id}));
+    gone(&test);
+
+    let id = test.session("haiku", "ask");
+    test.send(&id, "hello");
+    test.wait(&id, "turn_finished", 1);
+    assert!(running(&test), "the second is not kept");
+    let stop = Command::new("kill")
+        .arg(test.daemon.id().to_string())
+        .status();
+    assert!(stop.unwrap().success());
+    gone(&test);
 }

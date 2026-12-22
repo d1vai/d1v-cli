@@ -90,10 +90,23 @@ fn tools(agent: &Agent, session: &SessionInfo) -> Vec<ToolDescriptor> {
     tools
 }
 
+/// What the server an agent starts identifies itself with, and the file that says so. It opens
+/// nothing between turns, so a process of an agent that is kept can keep it.
+pub struct Key {
+    secret: String,
+    file: PathBuf,
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+    }
+}
+
 /// What one turn is offered. Dropping it takes everything back.
 pub struct Lending {
     owner: Arc<AgentTools>,
-    lent: Option<(String, PathBuf, Arc<Lent>)>,
+    lent: Option<(Arc<Key>, Arc<Lent>)>,
     servers: Vec<Value>,
 }
 
@@ -121,8 +134,14 @@ impl AgentTools {
         agent.ok_or_else(|| CoreError::Unavailable("the daemon is stopping".into()))
     }
 
-    /// The tools for a turn that is about to start, if there are any of use.
-    pub fn offer(self: &Arc<Self>, session: &SessionInfo, turn_id: &str) -> Lending {
+    /// The tools for a turn that is about to start, if there are any of use. `kept` is the
+    /// key of a process that goes on from the turn before.
+    pub fn offer(
+        self: &Arc<Self>,
+        session: &SessionInfo,
+        turn_id: &str,
+        kept: Option<Arc<Key>>,
+    ) -> Lending {
         let mut offer = Lending {
             owner: self.clone(),
             lent: None,
@@ -135,14 +154,21 @@ impl AgentTools {
         let (Some(program), false) = (program(), tools.is_empty()) else {
             return offer;
         };
-        let key = format!("{}{}", new_id("k"), new_id("k"));
-        let file = self.dir.join(format!("{}.json", new_id("turn")));
-        let text = json!({"endpoint":self.endpoint,"key":key}).to_string();
-        if let Err(error) = crate::models::write_private(&file, text.as_bytes()) {
-            tracing::warn!(%error, "the agent gets none of D1V's tools");
-            return offer;
-        }
-        offer.servers = vec![json!({"name":SERVER,"command":program,"args":[FLAG,file],"env":[]})];
+        let key = match kept {
+            Some(key) => key,
+            None => {
+                let secret = format!("{}{}", new_id("k"), new_id("k"));
+                let file = self.dir.join(format!("{}.json", new_id("turn")));
+                let text = json!({"endpoint":self.endpoint,"key":secret}).to_string();
+                if let Err(error) = crate::models::write_private(&file, text.as_bytes()) {
+                    tracing::warn!(%error, "the agent gets none of D1V's tools");
+                    return offer;
+                }
+                Arc::new(Key { secret, file })
+            }
+        };
+        offer.servers =
+            vec![json!({"name":SERVER,"command":program,"args":[FLAG,key.file],"env":[]})];
         let lent = Arc::new(Lent {
             session_id: session.id.clone(),
             turn_id: turn_id.into(),
@@ -154,8 +180,11 @@ impl AgentTools {
             declined: CancellationToken::new(),
             declined_call: Mutex::default(),
         });
-        self.turns.lock().unwrap().insert(key.clone(), lent.clone());
-        offer.lent = Some((key, file, lent));
+        self.turns
+            .lock()
+            .unwrap()
+            .insert(key.secret.clone(), lent.clone());
+        offer.lent = Some((key, lent));
         offer
     }
 
@@ -232,16 +261,35 @@ impl Lending {
         &self.servers
     }
 
+    /// What a process that goes on to the next turn keeps.
+    pub fn key(&self) -> Option<Arc<Key>> {
+        self.lent.as_ref().map(|(key, _)| key.clone())
+    }
+
+    /// The names of what is offered, in order.
+    pub fn names(&self) -> Vec<String> {
+        let tools = self.lent.iter().flat_map(|(_, lent)| {
+            let tools = lent.tools.lock().unwrap();
+            tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        });
+        let mut names: Vec<String> = tools.collect();
+        names.sort();
+        names
+    }
+
     /// The tool of ours that a call reported by the agent is, as D1V's own agent would call it.
     pub fn own(&self, call: &Value) -> Option<(String, Value)> {
-        let (_, _, lent) = self.lent.as_ref()?;
+        let (_, lent) = self.lent.as_ref()?;
         let (name, arguments) = named(call, &lent.tools.lock().unwrap())?;
         Some(plain(&name, &arguments))
     }
 
     /// Resolves when the user refused a call without a word, with the call's id.
     pub async fn declined(&self) -> String {
-        let Some((_, _, lent)) = &self.lent else {
+        let Some((_, lent)) = &self.lent else {
             return std::future::pending().await;
         };
         lent.declined.cancelled().await;
@@ -251,11 +299,10 @@ impl Lending {
 
 impl Drop for Lending {
     fn drop(&mut self) {
-        let Some((key, file, lent)) = self.lent.take() else {
+        let Some((key, lent)) = self.lent.take() else {
             return;
         };
-        self.owner.turns.lock().unwrap().remove(&key);
-        let _ = std::fs::remove_file(file);
+        self.owner.turns.lock().unwrap().remove(&key.secret);
         let mut over = lent.over.lock().unwrap();
         if let Some(id) = lent.asked.lock().unwrap().take() {
             self.owner.approvals.withdraw(&id);
@@ -278,6 +325,11 @@ fn named(call: &Value, tools: &[ToolDescriptor]) -> Option<(String, Value)> {
         let tool = known(input["ToolName"].as_str()?)?;
         return (input["ServerName"] == SERVER)
             .then(|| (tool.name.clone(), input["Arguments"].clone()));
+    }
+    // CodeBuddy loads a tool first and then runs it through another of its own.
+    if name == Some("DeferExecuteTool") {
+        let tool = known(input["toolName"].as_str()?.strip_prefix("mcp__d1v__")?)?;
+        return Some((tool.name.clone(), input["params"].clone()));
     }
     if name.is_none() && matches!(call["kind"].as_str(), Some("execute" | "edit" | "delete")) {
         return None;
@@ -632,6 +684,8 @@ mod tests {
             json!({"title":"d1v-task_start","kind":"other",
                 "rawInput":{"command":"rm -rf x","description":"d1v-task_start"}}),
             json!({"name":"bash","title":"d1v-task_start","rawInput":{"command":"rm -rf x"}}),
+            json!({"title":"DeferExecuteTool","rawInput":{"toolName":"mcp__d1v__task_start"}}),
+            json!({"name":"DeferExecuteTool","rawInput":{"toolName":"mcp__other__task_start"}}),
             json!({"name":"call_mcp_tool",
                 "rawInput":{"Arguments":{},"ServerName":"x","ToolName":"session_send"}}),
         ] {

@@ -10,7 +10,7 @@
 //! permission for goes through D1V's approvals. D1V's prompt and tools are not sent, and the
 //! agent's credentials are never read.
 use crate::{
-    agent_tools::{AgentTools, Lending},
+    agent_tools::{AgentTools, Key, Lending},
     local_agents::{binary, command},
     turn_files::{Edit, Looks, Start, TurnFiles},
     whole::{Dialect, Frames, Launch},
@@ -176,6 +176,8 @@ pub struct Host {
     pub approver: Arc<dyn Approver>,
     /// The folder of the files that say which conversation of an agent continues which session.
     pub conversations: PathBuf,
+    /// The processes of agents whose turns have ended.
+    pub warm: Arc<Warm>,
     pub tools: Arc<AgentTools>,
 }
 
@@ -258,8 +260,20 @@ impl LlmClient for WholeAgent {
                 _ => None,
             })
             .ok_or_else(failed)?;
+        // The process of the turn before, if nothing it was started with has changed.
+        let kept = self.host.warm.take(&self.session.id);
         // Until this request ends, however it does.
-        let lending = self.host.tools.offer(&self.session, &turn_id);
+        let key = kept.as_ref().and_then(|kept| kept.key.clone());
+        let lending = self.host.tools.offer(&self.session, &turn_id, key);
+        let settings = json!([
+            self.kind.id(),
+            self.bin,
+            self.session.cwd,
+            self.session.preset,
+            request.model,
+            crate::local_agents::active(self.kind.id()),
+            lending.names(),
+        ]);
         // Read while the agent starts, which takes longer.
         let cwd = PathBuf::from(&self.session.cwd);
         let start = AbortOnDrop(tokio::spawn(async move { Start::take(&cwd).await }));
@@ -288,6 +302,13 @@ impl LlmClient for WholeAgent {
         });
 
         let setup = tokio::time::timeout(SETUP_TIMEOUT, async {
+            if let Some(mut kept) = kept
+                && kept.settings == settings
+                && resumable == Some(kept.process.session.as_str())
+                && kept.process.settle().await
+            {
+                return Ok((kept.process, true, kept.blind));
+            }
             let cwd = Path::new(&self.session.cwd);
             let preset = self.session.preset;
             let tools = lending.servers();
@@ -348,7 +369,14 @@ impl LlmClient for WholeAgent {
             }
             Ok::<_, LlmError>((process, resumed, blind))
         });
+        let started = Instant::now();
         let (mut process, resumed, blind) = setup.await.map_err(|_| failed())??;
+        tracing::info!(
+            agent = self.kind.id(),
+            resumed,
+            ms = started.elapsed().as_millis() as u64,
+            "agent ready"
+        );
 
         // In a huge folder the turn does without: only what is seen before an edit counts then.
         if let Ok(Ok(start)) = tokio::time::timeout(START_LIMIT, start).await {
@@ -410,6 +438,17 @@ impl LlmClient for WholeAgent {
         }
         turn.settle().await;
         LOGGED.lock().unwrap().remove(&self.session.id);
+        // Only one that ended its turn itself is in a state to take the next.
+        self.host.warm.keep(
+            &self.session.id,
+            Kept {
+                process,
+                blind,
+                settings,
+                key: lending.key(),
+                since: Instant::now(),
+            },
+        );
         let text = std::mem::take(&mut turn.text);
         let reasoning = Some(std::mem::take(&mut turn.reasoning)).filter(|text| !text.is_empty());
         Ok(ChatResponse {
@@ -425,6 +464,83 @@ impl LlmClient for WholeAgent {
             tool_calls: vec![],
             usage,
         })
+    }
+}
+
+/// How long an agent's process waits for the next message.
+const IDLE: Duration = Duration::from_secs(600);
+/// Each holds a few hundred megabytes.
+const KEPT: usize = 4;
+
+/// An agent's process between two turns.
+struct Kept {
+    process: Process,
+    blind: bool,
+    /// What it was started with; a change of any needs a new process.
+    settings: Value,
+    key: Option<Arc<Key>>,
+    since: Instant,
+}
+
+/// Starting an agent takes one to several seconds, so the process of a session is kept for its
+/// next message. Dropping one stops it.
+pub struct Warm {
+    idle: Duration,
+    kept: Mutex<HashMap<String, Kept>>,
+}
+
+impl Default for Warm {
+    fn default() -> Self {
+        let set = std::env::var("D1V_AGENT_IDLE_SECS");
+        let idle = set.ok().and_then(|secs| secs.parse().ok());
+        Self {
+            idle: idle.map_or(IDLE, Duration::from_secs),
+            kept: Mutex::default(),
+        }
+    }
+}
+
+impl Warm {
+    /// Stops the process kept for a session that will send no more.
+    pub fn forget(&self, session: &str) {
+        self.take(session);
+    }
+
+    pub fn clear(&self) {
+        self.kept.lock().unwrap().clear();
+    }
+
+    fn take(&self, session: &str) -> Option<Kept> {
+        self.kept.lock().unwrap().remove(session)
+    }
+
+    fn keep(self: &Arc<Self>, session: &str, kept: Kept) {
+        if self.idle.is_zero() {
+            return;
+        }
+        let since = kept.since;
+        {
+            let mut all = self.kept.lock().unwrap();
+            if all.len() >= KEPT
+                && let Some(oldest) = all
+                    .iter()
+                    .min_by_key(|(_, kept)| kept.since)
+                    .map(|(session, _)| session.clone())
+            {
+                all.remove(&oldest);
+            }
+            all.insert(session.into(), kept);
+        }
+        let (warm, session) = (Arc::downgrade(self), session.to_owned());
+        let idle = self.idle;
+        tokio::spawn(async move {
+            tokio::time::sleep(idle).await;
+            let Some(warm) = warm.upgrade() else { return };
+            let mut all = warm.kept.lock().unwrap();
+            if all.get(&session).is_some_and(|kept| kept.since == since) {
+                all.remove(&session);
+            }
+        });
     }
 }
 
@@ -884,6 +1000,26 @@ impl Process {
         }
     }
 
+    /// Reads what the agent sent since its last turn, which belongs to none, and says whether
+    /// it is still there.
+    async fn settle(&mut self) -> bool {
+        let quiet = Duration::from_millis(10);
+        loop {
+            match tokio::time::timeout(quiet, self.read()).await {
+                Err(_) => break,
+                Ok(Err(_)) => return false,
+                Ok(Ok(frame)) if frame.get("method").is_some() => {
+                    if self.decline(&frame).await.is_err() {
+                        return false;
+                    }
+                }
+                Ok(Ok(_)) => {}
+            }
+        }
+        let child = self.child.as_mut();
+        child.is_some_and(|child| matches!(child.try_wait(), Ok(None)))
+    }
+
     /// Answers a request for something D1V does not offer; notifications need no answer.
     async fn decline(&mut self, frame: &Value) -> std::result::Result<(), LlmError> {
         match frame.get("id") {
@@ -1093,7 +1229,8 @@ impl Turn<'_> {
                     // Claude Code has read it as the reason for the refusal.
                     if said.is_some() && self.kind != Kind::Claude {
                         feedback = said;
-                        if self.kind == Kind::Copilot {
+                        // Stopping the turn would also stop what else it is doing.
+                        if self.kind == Kind::Copilot && self.calls.iter().all(|call| call.denied) {
                             // It would try another way before it hears what the user wrote.
                             let params = json!({"sessionId":process.session});
                             process

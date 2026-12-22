@@ -70,6 +70,7 @@ fn another_agent_goes_on_with_the_conversation() {
         .env_clear()
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
+        .env("D1V_AGENT_IDLE_SECS", "0")
         .env("D1V_LOCAL_HOME", &root)
         .stdout(Stdio::null())
         .spawn()

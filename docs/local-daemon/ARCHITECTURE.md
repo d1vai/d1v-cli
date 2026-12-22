@@ -90,6 +90,13 @@ Harness (`dsh --profile acp`) and MiniMax Code (`mcode acp`) are in `acp_agents.
 terms allow a third-party interface around the unmodified CLI over this protocol, and forbid using it
 as a bare model behind another agent's loop.
 
+Starting an agent takes one to several seconds, so its process is kept after a turn that ended by
+itself, and the next message of the session goes to it (`Warm` in `acp_agents.rs`). It is kept for ten
+minutes (`D1V_AGENT_IDLE_SECS`, `0` turns this off), at most four at a time, and only while what it was
+started with is unchanged: folder, permissions, model, account and the tools D1V lends it. It stops
+with its session's archive and with the daemon, and a turn that fails or is cancelled drops it. Between turns its
+connection to D1V's tools opens nothing.
+
 `<agent id>.json` in the daemon's folder maps sessions to the agents' conversations. After a switch of
 model provider or a rewind the agent is told what it has missed, or a new conversation starts from the
 transcript.
@@ -101,8 +108,8 @@ changed between releases, so check it on disk, not by what the agent says, when 
   also lets some file commands through. Read-only leaves only reading tools and turns off hooks,
   subagents and the user's MCP servers. Rules and hooks in the user's own settings apply without a
   question. Those of a project only in a folder the user has told Claude Code to trust, since `-p` does
-  not ask; its `CLAUDE.md` is passed on either way. Background tasks and schedules are off: the
-  process ends with the turn.
+  not ask; its `CLAUDE.md` is passed on either way. Background tasks and schedules are off: nothing
+  may run or ask between turns.
 - Codex: approval policy and sandbox are sent with every thread and turn. Except in full access, the
   user's rules (`~/.codex/rules`), MCP servers set to `approve` and permission hooks are set aside, as
   they would let commands run outside the sandbox without a question. A turn is refused where that

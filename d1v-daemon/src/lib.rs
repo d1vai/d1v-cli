@@ -99,7 +99,7 @@ impl Default for DaemonConfig {
     }
 }
 
-struct AgentEngine(Arc<Agent>, Arc<Restorer>);
+struct AgentEngine(Arc<Agent>, Arc<Restorer>, Arc<acp_agents::Warm>);
 
 #[async_trait]
 impl TurnEngine for AgentEngine {
@@ -113,6 +113,7 @@ impl TurnEngine for AgentEngine {
 
     fn session_archived(&self, session_id: &str) {
         self.0.session_archived(session_id);
+        self.2.forget(session_id);
     }
 
     fn watch_idle(&self, subscriber: &str, target: &str) {
@@ -167,6 +168,7 @@ pub struct Daemon {
     supervisor: Arc<Supervisor>,
     server: tokio::task::JoinHandle<()>,
     _lock: std::fs::File,
+    warm: Arc<acp_agents::Warm>,
 }
 
 impl Daemon {
@@ -205,6 +207,7 @@ impl Daemon {
             titles: titles.clone(),
         });
         let agent_tools = agent_tools::AgentTools::new(&paths, store.clone(), approvals.clone());
+        let warm = Arc::<acp_agents::Warm>::default();
         let services = Services {
             store: store.clone(),
             sink: sink.clone(),
@@ -217,6 +220,7 @@ impl Daemon {
                     sink,
                     approver: approvals.clone(),
                     conversations: paths.root.clone(),
+                    warm: warm.clone(),
                     tools: agent_tools.clone(),
                 },
             }),
@@ -255,7 +259,7 @@ impl Daemon {
         let runner = Runner::new(
             store.clone(),
             hub.clone(),
-            Arc::new(AgentEngine(agent, restorer)),
+            Arc::new(AgentEngine(agent, restorer, warm.clone())),
             Some(titles),
         );
         let _ = waker.0.set(Arc::downgrade(&runner));
@@ -283,6 +287,7 @@ impl Daemon {
             stop,
             runner,
             supervisor,
+            warm,
             server,
             _lock: lock,
         })
@@ -295,6 +300,7 @@ impl Daemon {
     pub async fn shutdown(self, stop_tasks: bool) {
         let stop_tasks = stop_tasks || !d1v_tasks::TASKS_OUTLIVE_DAEMON;
         self.runner.interrupt_all();
+        self.warm.clear();
         self.stop.cancel();
         let _ = self.server.await;
         self.supervisor.shutdown(stop_tasks).await;

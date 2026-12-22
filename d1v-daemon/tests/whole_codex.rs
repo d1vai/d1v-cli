@@ -148,6 +148,7 @@ impl Daemon {
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
+            .env("D1V_AGENT_IDLE_SECS", "0")
             .env("D1V_LOCAL_HOME", &root)
             .stdout(Stdio::null())
             .spawn()
@@ -389,7 +390,9 @@ fn every_preset_is_kept() {
     assert_eq!(of(&done, "tool_result")[0]["status"], "ok");
     let start = daemon.sent("thread/start");
     assert_eq!(start["sandbox"], "danger-full-access");
-    assert_eq!(start["config"], json!({}));
+    // Nothing of the user's is set aside: all that is added is D1V's own tools.
+    let added = start["config"].as_object().unwrap();
+    assert!(added.keys().all(|key| key == "mcp_servers"), "{added:?}");
 }
 
 #[test]

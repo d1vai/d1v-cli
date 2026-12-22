@@ -166,6 +166,7 @@ impl Daemon {
             .env_clear()
             .env("HOME", folder.path())
             .env("PATH", "/usr/bin:/bin")
+            .env("D1V_AGENT_IDLE_SECS", "0")
             .env("D1V_LOCAL_HOME", folder.path().join("local"))
             // What would let everything through.
             .env("COPILOT_ALLOW_ALL", "true")

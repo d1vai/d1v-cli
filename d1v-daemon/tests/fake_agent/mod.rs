@@ -94,6 +94,7 @@ impl World {
             .env_clear()
             .env("HOME", &home)
             .env("PATH", "/usr/bin:/bin")
+            .env("D1V_AGENT_IDLE_SECS", "0")
             .env("D1V_LOCAL_HOME", home.join("local"))
             .stdout(Stdio::null())
             .stderr(fs::File::create(home.join("log")).unwrap())

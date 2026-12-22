@@ -59,7 +59,7 @@ pub fn plain(name: &str, arguments: &Value) -> (String, Value) {
 fn task_start() -> ToolDescriptor {
     ToolDescriptor {
         name: TASK_START_TOOL.into(),
-        description: "Start a shell command as a background task of D1V and return its task id. Use it for dev servers, watchers and long jobs that must go on after your turn: a command you start in the background with your own shell tool ends with your turn. The user sees the task in D1V, and you are told in a new message when it ends. Read its output with task_output, stop it with task_stop. Do not poll.".into(),
+        description: "Start a shell command as a background task of D1V and return its task id. Use it for dev servers, watchers and long jobs that must go on after your turn: a command you start in the background with your own shell tool does not outlive you. The user sees the task in D1V, and you are told in a new message when it ends. Read its output with task_output, stop it with task_stop. Do not poll.".into(),
         parameters: json!({
             "type": "object",
             "properties": {
