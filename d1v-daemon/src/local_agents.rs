@@ -13,13 +13,15 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc::UnboundedSender};
 
-pub const AGENTS: [(&str, &str); 6] = [
+pub const AGENTS: [(&str, &str); 8] = [
     ("codex", "Codex · ChatGPT"),
     ("claude", "Claude Code"),
     ("copilot", "GitHub Copilot"),
     ("opencode", "OpenCode"),
     ("codebuddy", "CodeBuddy · WorkBuddy"),
     ("antigravity", "Google Antigravity"),
+    ("dsh", "DeepSeek Harness"),
+    ("mcode", "MiniMax Code"),
 ];
 
 #[cfg(target_os = "macos")]
@@ -37,6 +39,7 @@ pub fn binary(id: &str) -> Option<PathBuf> {
         home.join(".local/bin"),
         home.join(".opencode/bin"),
         home.join(".gemini/bin"),
+        home.join(".minimax-code/bin"),
     ];
     if cfg!(windows) {
         dirs.push(home.join("AppData/Roaming/npm"));
@@ -52,6 +55,14 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     if id == "codex" {
         dirs.extend(codex_app_dirs(&home));
+    }
+    // The desktop app brings its command along and does not put it on PATH.
+    #[cfg(target_os = "macos")]
+    if id == "dsh" {
+        dirs.extend(
+            [PathBuf::from("/Applications"), home.join("Applications")]
+                .map(|root| root.join("DeepSeek Harness.app/Contents/Resources/runtime/cli/bin")),
+        );
     }
     // npm on Windows installs .cmd shims. Arguments are fixed switches or
     // validated identifiers. Conversation content is always sent over stdin.
@@ -308,19 +319,23 @@ pub fn config(id: &str) -> PathBuf {
 }
 
 pub async fn catalog() -> Vec<ProviderModels> {
-    let (mut providers, claude, copilot, opencode, codebuddy, antigravity) = tokio::join!(
+    let (mut providers, claude, copilot, opencode, codebuddy, antigravity, dsh, mcode) = tokio::join!(
         catalog_for(Some("codex")),
         catalog_for(Some("claude")),
         catalog_for(Some("copilot")),
         catalog_for(Some("opencode")),
         catalog_for(Some("codebuddy")),
-        catalog_for(Some("antigravity"))
+        catalog_for(Some("antigravity")),
+        catalog_for(Some("dsh")),
+        catalog_for(Some("mcode"))
     );
     providers.extend(claude);
     providers.extend(copilot);
     providers.extend(opencode);
     providers.extend(codebuddy);
     providers.extend(antigravity);
+    providers.extend(dsh);
+    providers.extend(mcode);
     providers
 }
 
@@ -348,6 +363,14 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 names.extend(models.iter().cloned());
                 models.into_iter().map(|(id, _)| id).collect()
             }
+            "dsh" | "mcode" => match crate::acp_agents::offer(id).await {
+                crate::acp_agents::Offer::Models(mut models) => {
+                    models.retain(|(id, _)| valid(id));
+                    names.extend(models.iter().cloned());
+                    models.into_iter().map(|(id, _)| id).collect()
+                }
+                _ => vec![],
+            },
             "copilot" => crate::acp::copilot_models(&bin)
                 .await
                 .into_iter()
@@ -371,7 +394,8 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 entry
             })
             .collect();
-        if id != "opencode" {
+        // The default of DeepSeek Harness is a route that may have no key.
+        if !matches!(id, "opencode" | "dsh") {
             models.insert(
                 0,
                 super::models::entry("default", Some(format!("{name} · Default"))),
@@ -403,11 +427,12 @@ struct Cli {
 }
 
 pub fn resolve(id: &str, s: &d1v_proto::SessionInfo) -> d1v_core::Result<ResolvedModel> {
-    // Antigravity only runs whole turns of its own (see `antigravity`), never as a bare model.
-    if id == "antigravity" {
-        return Err(CoreError::Unavailable(
-            "Antigravity cannot be used as a bare model".into(),
-        ));
+    // Some only run whole turns of their own (see `acp_agents`), never as a bare model.
+    if let Some(agent) = crate::acp_agents::Kind::of(id) {
+        return Err(CoreError::Unavailable(format!(
+            "{} cannot be used as a bare model",
+            agent.name()
+        )));
     }
     let bin = binary(id).ok_or_else(|| CoreError::NotFound(format!("Local agent {id}")))?;
     if !valid(&s.model) || id == "opencode" && open_models(&s.model).is_empty() {

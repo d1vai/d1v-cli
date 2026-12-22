@@ -1,4 +1,5 @@
 //! Credentials and raw provider responses never cross the daemon boundary.
+use crate::acp_agents::Offer;
 use crate::local_agents::{AGENTS, accounts, active, binary, command, config, read};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -667,6 +668,33 @@ async fn antigravity() -> Value {
     row
 }
 
+/// Agents that offer no way to read their limits: only whether they are there and signed in.
+async fn signed_in(id: &str, name: &str) -> Value {
+    let status = if binary(id).is_none() {
+        "not_installed"
+    } else if id == "dsh" && !deepseek_key(&d1v_core::home_dir().unwrap_or_default()) {
+        "no_credentials"
+    } else {
+        match crate::acp_agents::offer(id).await {
+            Offer::Models(_) => "signed_in",
+            Offer::SignedOut => "no_credentials",
+            Offer::Unknown => "unavailable",
+        }
+    };
+    json!({
+        "id": id, "name": name, "status": status, "windows": [],
+        "account": "default", "accounts": ["default"]
+    })
+}
+
+/// DeepSeek Harness lists a model before there is a key for it, so look whether any is kept.
+/// What the file says is not read.
+fn deepseek_key(home: &std::path::Path) -> bool {
+    let root = std::env::var_os("DSH_HOME").map_or_else(|| home.join(".dsh"), Into::into);
+    std::env::var_os("DEEPSEEK_API_KEY").is_some()
+        || std::fs::metadata(root.join(".credentials.yaml")).is_ok_and(|file| file.len() > 4)
+}
+
 /// Each group of models has its own weekly limit and, on paid plans, a 5-hour one.
 fn antigravity_windows(answer: &Value) -> Vec<Value> {
     let groups = answer["command"]["data"]["groups"].as_array();
@@ -702,15 +730,17 @@ fn antigravity_windows(answer: &Value) -> Vec<Value> {
 }
 
 pub async fn list() -> Value {
-    let (a, b, c, d, e, f) = tokio::join!(
+    let (a, b, c, d, e, f, g, h) = tokio::join!(
         codex(),
         fetch("claude", AGENTS[1].1),
         fetch("copilot", AGENTS[2].1),
         opencode(),
         codebuddy(),
-        antigravity()
+        antigravity(),
+        signed_in("dsh", AGENTS[6].1),
+        signed_in("mcode", AGENTS[7].1)
     );
-    let mut providers = [a, b, c, d, e, f];
+    let mut providers = [a, b, c, d, e, f, g, h];
     for row in &mut providers {
         let id = row["id"].as_str().unwrap_or_default();
         if let Some(dir) = crate::local_agents::command_dir(id) {

@@ -842,10 +842,12 @@ impl Rpc {
                 if session.state == SessionState::Archived {
                     return Err(CoreError::Conflict("the session is archived".into()));
                 }
-                if session.provider.as_deref() == Some(crate::antigravity::PROVIDER) {
-                    return Err(CoreError::Conflict(
-                        "nothing to compact: Antigravity compacts its own conversation".into(),
-                    ));
+                let agent = crate::acp_agents::Kind::of_provider(session.provider.as_deref());
+                if let Some(agent) = agent {
+                    return Err(CoreError::Conflict(format!(
+                        "nothing to compact: {} compacts its own conversation",
+                        agent.name()
+                    )));
                 }
                 if !self.control.compact(&params.session_id).await? {
                     return Err(CoreError::Conflict(

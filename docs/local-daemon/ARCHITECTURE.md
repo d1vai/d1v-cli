@@ -83,17 +83,29 @@ The CLI is a trusted local program running as the current user. D1V advertises i
 own tools in the prompt and routes structured tool requests through its usual
 approval checks. CLI output is buffered until completion.
 
-Google Antigravity (`agent:antigravity`, the `agy` CLI) is the exception. Google's terms allow a
-third-party interface around the unmodified CLI over the Agent Client Protocol, and forbid using
-it as a bare model behind another agent's loop or using its credentials in other software. So one
-step is one whole `agy acp` turn (`d1v-daemon/src/antigravity.rs`): it works in the session's
-folder with its own tools and keeps its own conversation, which `antigravity.json` in the daemon's
-folder maps to the session. D1V's prompt and tools are not sent. Its tool calls are logged as
-`shell`, `edit`, `write` and `read` calls, and what it asks permission for becomes an approval
-under the session's preset (read-only refuses changes, full access allows them). Permission rules
-set in Antigravity itself come first. It is not used for titles or compaction, and files it
-changes are not in the file journal, so a rewind does not restore them. Do not route it through
-`local_agents::Cli`.
+Three agents are the exception and run as the complete agents they are, over the Agent Client
+Protocol (`d1v-daemon/src/acp_agents.rs`): Google Antigravity (`agent:antigravity`, `agy acp`),
+DeepSeek Harness (`agent:dsh`, `dsh --profile acp`) and MiniMax Code (`agent:mcode`, `mcode acp`).
+Google's terms allow a third-party interface around the unmodified CLI over this protocol, and
+forbid using it as a bare model behind another agent's loop or using its credentials in other
+software; the other two offer the protocol for programs that drive them. So one step is one whole
+turn of the agent: it works in the session's folder with its own tools and keeps its own
+conversation, which `<agent id>.json` in the daemon's folder maps to the session. D1V's prompt and
+tools are not sent. Its tool calls are logged as `shell`, `edit`, `write` and `read` calls, and what
+it asks permission for becomes an approval under the session's preset (read-only refuses changes,
+full access allows them). Permission rules set in the agent itself come first. These agents are not
+used for titles or compaction, and files they change are not in the file journal, so a rewind does
+not restore them. Do not route them through `local_agents::Cli`.
+
+- DeepSeek Harness decides by its sandbox what needs permission, set by `DSH_PERMISSION_MODE` when it
+  starts: `read-only` for the ask and read-only presets, `workspace-write` for accept-edits (changes
+  and commands inside the folder run without a question), `danger-full-access` for full access. Every
+  new session of it is written to disk, so the model list is read with a patch that puts the sessions
+  in a temporary folder. The desktop app brings `dsh` along; it is found there too.
+- MiniMax Code has one permission setting for all its sessions. D1V does not change it, and refuses to
+  start a session that should ask while that setting asks nothing. Questions with several answers
+  arrive as requests for permission and are declined, never answered for the user.
+- Neither has a way to read its limits, so `usage.list` only says whether it is signed in.
 
 | RPC | Example parameters | Effect |
 | --- | --- | --- |

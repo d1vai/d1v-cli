@@ -1,7 +1,7 @@
 //! The d1v local daemon. See `docs/local-daemon/ARCHITECTURE.md`.
 
 mod acp;
-mod antigravity;
+mod acp_agents;
 pub mod approvals;
 pub mod attachments;
 pub mod commands;
@@ -97,7 +97,7 @@ impl TurnEngine for AgentEngine {
     }
 
     fn live_text(&self, session_id: &str) -> String {
-        antigravity::unlogged(session_id, self.0.live_text(session_id))
+        acp_agents::unlogged(session_id, self.0.live_text(session_id))
     }
 
     fn session_archived(&self, session_id: &str) {
@@ -198,13 +198,13 @@ impl Daemon {
             sink: sink.clone(),
             approver: approvals.clone(),
             tasks: supervisor.clone(),
-            models: Arc::new(antigravity::Routes {
+            models: Arc::new(acp_agents::Routes {
                 models: models.clone(),
-                host: antigravity::Host {
+                host: acp_agents::Host {
                     store: store.clone(),
                     sink,
                     approver: approvals.clone(),
-                    conversations: paths.root.join("antigravity.json"),
+                    conversations: paths.root.clone(),
                 },
             }),
             external: externals.clone(),

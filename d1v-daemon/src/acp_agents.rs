@@ -1,11 +1,13 @@
-//! Google Antigravity, run as the complete agent it is.
+//! Agents that run as the complete agents they are, over the Agent Client Protocol: Google
+//! Antigravity, DeepSeek Harness and MiniMax Code.
 //!
-//! Google's terms allow a third-party interface around the unmodified `agy` through its Agent
-//! Client Protocol, and forbid using it as a bare model behind another agent's loop or using
-//! its credentials directly. So, unlike the other CLIs, one D1V step is one whole Antigravity
-//! turn: it works in the session's folder with its own tools, D1V records what it does as the
-//! usual steps, and what it asks permission for goes through D1V's approvals. D1V's prompt and
-//! tools are not sent, and its credentials are never read.
+//! Google's terms allow a third-party interface around the unmodified `agy` through this
+//! protocol, and forbid using it as a bare model behind another agent's loop or using its
+//! credentials directly. The other two offer the protocol for programs that drive them. So,
+//! unlike the other CLIs, one D1V step is one whole turn of the agent: it works in the session's
+//! folder with its own tools, D1V records what it does as the usual steps, and what it asks
+//! permission for goes through D1V's approvals. D1V's prompt and tools are not sent, and the
+//! agent's credentials are never read.
 use crate::local_agents::{binary, command};
 use async_trait::async_trait;
 use d1v_core::{
@@ -22,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -30,8 +32,85 @@ use tokio::{
     sync::mpsc::UnboundedSender,
 };
 
-pub const PROVIDER: &str = "agent:antigravity";
-const ID: &str = "antigravity";
+/// One of these agents: its id in [`crate::local_agents::AGENTS`] and what differs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    Antigravity,
+    DeepSeek,
+    MiniMax,
+}
+
+impl Kind {
+    pub fn of(id: &str) -> Option<Self> {
+        match id {
+            "antigravity" => Some(Self::Antigravity),
+            "dsh" => Some(Self::DeepSeek),
+            "mcode" => Some(Self::MiniMax),
+            _ => None,
+        }
+    }
+
+    /// The agent a session's provider stands for.
+    pub fn of_provider(provider: Option<&str>) -> Option<Self> {
+        Self::of(provider?.strip_prefix("agent:")?)
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::DeepSeek => "dsh",
+            Self::MiniMax => "mcode",
+        }
+    }
+
+    /// As messages call it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::DeepSeek => "DeepSeek Harness",
+            Self::MiniMax => "MiniMax Code",
+        }
+    }
+
+    fn arguments(self) -> &'static [&'static str] {
+        match self {
+            Self::DeepSeek => &["--profile", "acp"],
+            _ => &["acp"],
+        }
+    }
+
+    fn failed(self) -> LlmError {
+        LlmError::Unreachable(format!(
+            "{} could not complete the request. Check its sign-in and the selected model.",
+            self.name()
+        ))
+    }
+
+    /// A refusal in our words: what the provider wrote stays in the daemon.
+    fn refused(self, error: &Value) -> LlmError {
+        let message = error["message"].as_str().unwrap_or_default().to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
+        let name = self.name();
+        if error["code"] == -32000 || has(&["authentication", "sign in", "no api key"]) {
+            LlmError::Unreachable(format!(
+                "{name} requires sign-in. Open Settings, Model Providers to sign in."
+            ))
+        } else if has(&["insufficient balance"]) {
+            LlmError::Unreachable(format!(
+                "The balance of the {name} account is used up. Top it up with the provider."
+            ))
+        } else if has(&["quota", "exhausted", "429"]) {
+            LlmError::Unreachable(match self {
+                Self::Antigravity => {
+                    "Antigravity's quota is used up. Model usage shows how much is left.".into()
+                }
+                _ => format!("{name}'s quota is used up. Try again later."),
+            })
+        } else {
+            self.failed()
+        }
+    }
+}
 /// What one tool reported, as kept in the log.
 const OUTPUT_LIMIT: usize = 30_000;
 /// Starting, opening a conversation and changing its settings; a turn itself has no limit.
@@ -54,11 +133,11 @@ pub struct Host {
     pub store: Arc<dyn Store>,
     pub sink: Arc<dyn EventSink>,
     pub approver: Arc<dyn Approver>,
-    /// Which Antigravity conversation continues which session.
+    /// The folder of the files that say which conversation of an agent continues which session.
     pub conversations: PathBuf,
 }
 
-/// The daemon's model routes, with Antigravity sessions sent to [`Host`].
+/// The daemon's model routes, with sessions of these agents sent to [`Host`].
 pub struct Routes {
     pub models: Arc<dyn ModelResolver>,
     pub host: Host,
@@ -67,33 +146,36 @@ pub struct Routes {
 #[async_trait]
 impl ModelResolver for Routes {
     async fn resolve(&self, session: &SessionInfo) -> Result<ResolvedModel> {
-        if session.provider.as_deref() != Some(PROVIDER) {
+        let Some(kind) = Kind::of_provider(session.provider.as_deref()) else {
             return self.models.resolve(session).await;
-        }
-        let bin = binary(ID).ok_or_else(|| CoreError::NotFound("Antigravity CLI".into()))?;
+        };
+        let bin =
+            binary(kind.id()).ok_or_else(|| CoreError::NotFound(format!("{} CLI", kind.name())))?;
         Ok(ResolvedModel {
-            client: Arc::new(Antigravity {
+            client: Arc::new(WholeAgent {
+                kind,
                 bin,
                 session: session.clone(),
                 host: self.host.clone(),
             }),
             model: session.model.clone(),
-            // Unknown to D1V on purpose: Antigravity compacts its own conversation.
+            // Unknown to D1V on purpose: the agent compacts its own conversation.
             context_window: 0,
             max_output_tokens: 8192,
-            profile: PROVIDER.into(),
+            profile: format!("agent:{}", kind.id()),
         })
     }
 }
 
-struct Antigravity {
+struct WholeAgent {
+    kind: Kind,
     bin: PathBuf,
     session: SessionInfo,
     host: Host,
 }
 
 #[async_trait]
-impl LlmClient for Antigravity {
+impl LlmClient for WholeAgent {
     async fn chat(
         &self,
         request: ChatRequest,
@@ -101,6 +183,7 @@ impl LlmClient for Antigravity {
         _cancel: CancellationToken,
     ) -> std::result::Result<ChatResponse, LlmError> {
         // The caller drops this future to cancel; the guards in `Turn` and `Process` clean up.
+        let failed = || self.kind.failed();
         let turn_id = self
             .host
             .store
@@ -114,6 +197,7 @@ impl LlmClient for Antigravity {
             })
             .ok_or_else(failed)?;
         let mut turn = Turn {
+            kind: self.kind,
             session: &self.session,
             host: &self.host,
             turn_id,
@@ -123,6 +207,7 @@ impl LlmClient for Antigravity {
             sent: 0,
             calls: vec![],
             seen: HashSet::new(),
+            aliases: HashMap::new(),
         };
         LOGGED.lock().unwrap().insert(self.session.id.clone(), 0);
         let users = user_texts(&request.messages);
@@ -133,18 +218,22 @@ impl LlmClient for Antigravity {
         });
 
         let setup = tokio::time::timeout(SETUP_TIMEOUT, async {
-            let mut process = Process::start(&self.bin, Path::new(&self.session.cwd))?;
-            process
+            let cwd = Path::new(&self.session.cwd);
+            let preset = self.session.preset;
+            let mut process = Process::start(self.kind, &self.bin, cwd, preset, None)?;
+            let about = process
                 .call(
                     "initialize",
                     json!({"protocolVersion":1,"clientCapabilities":{}}),
                 )
                 .await?;
+            let blind = about["agentCapabilities"]["promptCapabilities"]["image"] == false;
             let mut resumed = false;
             if let Some(id) = resumable {
                 let params = json!({"sessionId":id,"cwd":self.session.cwd,"mcpServers":[]});
-                if process.call("session/resume", params).await.is_ok() {
+                if let Ok(state) = process.call("session/resume", params).await {
                     process.session = id.into();
+                    self.check_asks(&state)?;
                     resumed = true;
                 }
             }
@@ -152,23 +241,34 @@ impl LlmClient for Antigravity {
                 let params = json!({"cwd":self.session.cwd,"mcpServers":[]});
                 let new = process.call("session/new", params).await?;
                 process.session = new["sessionId"].as_str().ok_or_else(failed)?.into();
+                self.check_asks(&new)?;
             }
             let id = process.session.clone();
             if request.model != "default" {
-                let params = json!({"sessionId":id,"modelId":request.model});
-                process.call("session/set_model", params).await?;
+                process.select_model(&request.model).await?;
             }
-            let mode = match self.session.preset {
-                PermissionPreset::AcceptEdits => "accept-edits",
-                _ => "default",
+            let mode = match (self.kind, preset) {
+                // Its permissions were set when it started.
+                (Kind::DeepSeek, _) => None,
+                (Kind::Antigravity, PermissionPreset::AcceptEdits) => Some("accept-edits"),
+                (Kind::MiniMax, PermissionPreset::ReadOnly) => Some("plan"),
+                _ => Some("default"),
             };
-            let params = json!({"sessionId":id,"modeId":mode});
-            process.call("session/set_mode", params).await?;
-            Ok::<_, LlmError>((process, resumed))
+            if let Some(mode) = mode {
+                let params = json!({"sessionId":id,"modeId":mode});
+                process.call("session/set_mode", params).await?;
+            }
+            Ok::<_, LlmError>((process, resumed, blind))
         });
-        let (mut process, resumed) = setup.await.map_err(|_| failed())??;
+        let (mut process, resumed, blind) = setup.await.map_err(|_| failed())??;
 
         let mut prompt = prompt(&request.messages, if resumed { known } else { 0 });
+        if blind && prompt.iter().any(|part| part["type"] == "image") {
+            return Err(LlmError::Unreachable(format!(
+                "{} cannot read images. Remove them or select another model.",
+                self.kind.name()
+            )));
+        }
         // Before the turn: one that is stopped or refused is still in the conversation, and
         // must not be asked again with the next message.
         self.save(&process.session, &users);
@@ -190,6 +290,7 @@ impl LlmClient for Antigravity {
                 _ => return Err(failed()),
             }
         }
+        turn.settle();
         LOGGED.lock().unwrap().remove(&self.session.id);
         let text = std::mem::take(&mut turn.text);
         let reasoning = Some(std::mem::take(&mut turn.reasoning)).filter(|text| !text.is_empty());
@@ -212,24 +313,54 @@ impl LlmClient for Antigravity {
 /// Serialises changes to the conversations file.
 static SAVING: Mutex<()> = Mutex::new(());
 
-impl Antigravity {
+impl WholeAgent {
+    fn conversations(&self) -> PathBuf {
+        let file = format!("{}.json", self.kind.id());
+        self.host.conversations.join(file)
+    }
+
     fn saved(&self) -> Value {
-        crate::local_agents::read(&self.host.conversations)[&self.session.id].take()
+        crate::local_agents::read(self.conversations())[&self.session.id].take()
+    }
+
+    /// MiniMax Code has one permission setting for all its sessions, which is the user's to
+    /// change. When it is set to ask nothing, D1V must not promise that it will.
+    fn check_asks(&self, state: &Value) -> std::result::Result<(), LlmError> {
+        let silent = option(state, "permissionMode").is_some_and(|mode| {
+            matches!(
+                mode["currentValue"].as_str(),
+                Some("bypassPermissions" | "off")
+            )
+        });
+        if self.kind == Kind::MiniMax
+            && silent
+            && !matches!(
+                self.session.preset,
+                PermissionPreset::FullAccess | PermissionPreset::ReadOnly
+            )
+        {
+            return Err(LlmError::Unreachable(
+                "MiniMax Code is set to full access, so it would not ask before it acts. Set its \
+                 permissions to Ask in MiniMax Code, or choose full access for this session."
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Remembers which conversation holds these messages. After a rewind or a turn by another
     /// model they no longer match, and a new conversation starts from the transcript.
     fn save(&self, id: &str, users: &[&str]) {
         let _guard = SAVING.lock().unwrap();
-        let mut all = crate::local_agents::read(&self.host.conversations);
+        let mut all = crate::local_agents::read(self.conversations());
         if !all.is_object() {
             all = json!({});
         }
         all[&self.session.id] = json!({"id":id,"users":users.len(),"hash":hash(users)});
         let written =
-            crate::models::write_private(&self.host.conversations, all.to_string().as_bytes());
+            crate::models::write_private(&self.conversations(), all.to_string().as_bytes());
         if let Err(error) = written {
-            tracing::warn!(%error, "could not remember the Antigravity conversation");
+            tracing::warn!(%error, "could not remember the agent's conversation");
         }
     }
 }
@@ -257,7 +388,7 @@ fn hash(texts: &[&str]) -> String {
 }
 
 /// The messages after the first `known` user messages, as one prompt. What other models said
-/// since is quoted; Antigravity's own reply to the last known message is not.
+/// since is quoted; the agent's own reply to the last known message is not.
 fn prompt(messages: &[ChatMessage], known: usize) -> Vec<Value> {
     let mut seen = 0;
     let mut fresh: Vec<&ChatMessage> = vec![];
@@ -308,33 +439,125 @@ fn prompt(messages: &[ChatMessage], known: usize) -> Vec<Value> {
     prompt
 }
 
-fn failed() -> LlmError {
-    LlmError::Unreachable(
-        "Antigravity could not complete the request. Check its sign-in and the selected model."
-            .into(),
-    )
+/// An option of a session's state, by its id.
+fn option<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
+    let options = state["configOptions"].as_array()?;
+    options.iter().find(|option| option["id"] == id)
 }
 
-/// A refusal in our words: what the provider wrote stays in the daemon.
-fn refused(error: &Value) -> LlmError {
-    let message = error["message"].as_str().unwrap_or_default().to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
-    if error["code"] == -32000 || has(&["authentication", "sign in"]) {
-        LlmError::Unreachable(
-            "Antigravity requires sign-in. Open Settings, Model Providers to sign in.".into(),
-        )
-    } else if has(&["quota", "exhausted", "429"]) {
-        LlmError::Unreachable(
-            "Antigravity's quota is used up. Model usage shows how much is left.".into(),
-        )
-    } else {
-        failed()
+/// DeepSeek Harness names a model by a JSON pair of route and model. Clients see `route/model`.
+fn model_id(value: &str) -> String {
+    match serde_json::from_str::<(String, String)>(value) {
+        Ok((route, model)) => format!("{route}/{model}"),
+        Err(_) => value.into(),
     }
 }
 
-/// `agy acp`. Dropping it cancels what is running and lets it leave on its own first, so the
+fn model_value(id: &str) -> String {
+    match id.split_once('/') {
+        Some(pair) => json!([pair.0, pair.1]).to_string(),
+        None => id.into(),
+    }
+}
+
+/// The models of a session's state, as (id, name).
+fn models(kind: Kind, state: &Value) -> Vec<(String, String)> {
+    let named = |item: &Value, id: &str| {
+        let id = item[id].as_str()?;
+        Some((model_id(id), item["name"].as_str().unwrap_or(id).to_owned()))
+    };
+    if kind != Kind::DeepSeek {
+        let models = state["models"]["availableModels"].as_array();
+        return models
+            .into_iter()
+            .flatten()
+            .filter_map(|item| named(item, "modelId"))
+            .collect();
+    }
+    let groups = option(state, "model").and_then(|option| option["options"].as_array());
+    let mut found = vec![];
+    for group in groups.into_iter().flatten() {
+        for item in group["options"].as_array().into_iter().flatten() {
+            if let Some((id, name)) = named(item, "value") {
+                let route = group["name"].as_str().unwrap_or_default();
+                found.push((id, format!("{name} · {route}")));
+            }
+        }
+    }
+    found
+}
+
+/// What an agent offers right now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Offer {
+    Models(Vec<(String, String)>),
+    SignedOut,
+    Unknown,
+}
+
+/// Asks an agent for its models, without leaving a conversation behind. The answer is kept for
+/// a minute: the model list and the usage panel are read together.
+pub async fn offer(id: &str) -> Offer {
+    type Kept = Arc<tokio::sync::Mutex<Option<(Instant, Offer)>>>;
+    static LAST: LazyLock<Mutex<HashMap<String, Kept>>> = LazyLock::new(Mutex::default);
+    let (Some(kind), Some(bin)) = (Kind::of(id), binary(id)) else {
+        return Offer::Unknown;
+    };
+    let key = format!("{id} {}", bin.display());
+    // Held while asking, so that two readers ask once.
+    let kept = LAST.lock().unwrap().entry(key).or_default().clone();
+    let mut last = kept.lock().await;
+    if let Some((at, offer)) = &*last
+        && at.elapsed() < Duration::from_secs(if *offer == Offer::SignedOut { 3 } else { 60 })
+    {
+        return offer.clone();
+    }
+    let asked = tokio::time::timeout(Duration::from_secs(10), ask(kind, &bin)).await;
+    let offer = match asked {
+        Ok(Ok(models)) if !models.is_empty() => Offer::Models(models),
+        Ok(Err(error)) if error.to_string().contains("requires sign-in") => Offer::SignedOut,
+        _ => return Offer::Unknown,
+    };
+    *last = Some((Instant::now(), offer.clone()));
+    offer
+}
+
+async fn ask(kind: Kind, bin: &Path) -> std::result::Result<Vec<(String, String)>, LlmError> {
+    let folder = tempfile::tempdir().map_err(|_| kind.failed())?;
+    let mut process = Process::start(
+        kind,
+        bin,
+        folder.path(),
+        PermissionPreset::ReadOnly,
+        Some(folder.path()),
+    )?;
+    let params = json!({"protocolVersion":1,"clientCapabilities":{}});
+    process.call("initialize", params).await?;
+    let params = json!({"cwd":folder.path(),"mcpServers":[]});
+    let mut state = process.call("session/new", params).await?;
+    process.session = state["sessionId"].as_str().unwrap_or_default().into();
+    let found = models(kind, &state);
+    // DeepSeek Harness lists the selected model even when its route has no key. Selecting a
+    // model of another route leaves only what can be used.
+    if kind == Kind::DeepSeek
+        && let Some(option) = option(&state, "model")
+        && let Some((route, _)) = model_id(option["currentValue"].as_str().unwrap_or_default())
+            .split_once('/')
+            .map(|(route, model)| (route.to_owned(), model.to_owned()))
+        && let Some((other, _)) = found
+            .iter()
+            .find(|(id, _)| !id.starts_with(&format!("{route}/")))
+    {
+        state = process.select_model(other).await?;
+        return Ok(models(kind, &state));
+    }
+    Ok(found)
+}
+
+/// The agent serving the protocol. Dropping it cancels what is running and lets it leave on its own first, so the
 /// commands it started end too.
 struct Process {
+    kind: Kind,
     child: Option<Child>,
     input: Option<ChildStdin>,
     output: Lines<BufReader<ChildStdout>>,
@@ -343,9 +566,37 @@ struct Process {
 }
 
 impl Process {
-    fn start(bin: &Path, cwd: &Path) -> std::result::Result<Self, LlmError> {
-        let mut child = command(bin)
-            .arg("acp")
+    /// `aside` is a folder for what the agent would keep: nobody continues that conversation.
+    fn start(
+        kind: Kind,
+        bin: &Path,
+        cwd: &Path,
+        preset: PermissionPreset,
+        aside: Option<&Path>,
+    ) -> std::result::Result<Self, LlmError> {
+        let failed = || kind.failed();
+        let mut command = command(bin);
+        command.args(kind.arguments());
+        if kind == Kind::DeepSeek {
+            // Its sandbox decides what needs permission: in `read-only`, every change does.
+            command.env(
+                "DSH_PERMISSION_MODE",
+                match preset {
+                    PermissionPreset::FullAccess => "danger-full-access",
+                    PermissionPreset::AcceptEdits => "workspace-write",
+                    _ => "read-only",
+                },
+            );
+            if let Some(aside) = aside {
+                let patch = aside.join("patch.yml");
+                let root = json!(aside.join("sessions"));
+                let text =
+                    format!("- id: session-persistence-jsonl\n  config:\n    root: {root}\n");
+                std::fs::write(&patch, text).map_err(|_| failed())?;
+                command.arg("--patch").arg(patch);
+            }
+        }
+        let mut child = command
             .current_dir(cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -354,6 +605,7 @@ impl Process {
             .spawn()
             .map_err(|_| failed())?;
         Ok(Self {
+            kind,
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().ok_or_else(failed)?).lines(),
             child: Some(child),
@@ -363,6 +615,7 @@ impl Process {
     }
 
     async fn write(&mut self, message: Value) -> std::result::Result<(), LlmError> {
+        let failed = || self.kind.failed();
         let input = self.input.as_mut().ok_or_else(failed)?;
         input
             .write_all(format!("{message}\n").as_bytes())
@@ -379,6 +632,7 @@ impl Process {
     }
 
     async fn read(&mut self) -> std::result::Result<Value, LlmError> {
+        let failed = || self.kind.failed();
         let line = self.output.next_line().await.map_err(|_| failed())?;
         serde_json::from_str(&line.ok_or_else(failed)?).map_err(|_| failed())
     }
@@ -392,11 +646,27 @@ impl Process {
                 self.decline(&frame).await?;
             } else if frame["id"] == id {
                 return match frame.get("error") {
-                    Some(error) => Err(refused(error)),
+                    Some(error) => Err(self.kind.refused(error)),
                     None => Ok(frame["result"].take()),
                 };
             }
         }
+    }
+
+    /// Selects a model by the id [`models`] gave it. Returns the session's state after it.
+    async fn select_model(&mut self, id: &str) -> std::result::Result<Value, LlmError> {
+        let session = &self.session;
+        let (method, params) = match self.kind {
+            Kind::DeepSeek => (
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":"model","value":model_value(id)}),
+            ),
+            _ => (
+                "session/set_model",
+                json!({"sessionId":session,"modelId":id}),
+            ),
+        };
+        self.call(method, params).await
     }
 
     /// Answers a request for something D1V does not offer; notifications need no answer.
@@ -433,13 +703,18 @@ impl Drop for Process {
 
 struct Call {
     id: String,
+    /// What the agent has said about it so far; a request for permission may only name the id.
+    data: Value,
+    /// First seen in a request for permission, which may have an id of its own.
+    asked: bool,
     started: bool,
     denied: bool,
 }
 
-/// One Antigravity turn being written to the session's log. Dropping it closes the calls that
+/// One turn being written to the session's log. Dropping it closes the calls that
 /// have not reported back.
 struct Turn<'a> {
+    kind: Kind,
     session: &'a SessionInfo,
     host: &'a Host,
     turn_id: String,
@@ -453,6 +728,8 @@ struct Turn<'a> {
     calls: Vec<Call>,
     /// Every call of this turn: updates can still come after one has ended.
     seen: HashSet<String>,
+    /// Calls that go by another id in the log.
+    aliases: HashMap<String, String>,
 }
 
 type TurnEnd = (String, Usage, Option<String>);
@@ -462,7 +739,7 @@ impl Turn<'_> {
         let path = ["main".to_owned()];
         match self.host.store.append_event(&self.session.id, &path, body) {
             Ok(event) => self.host.sink.event(&event),
-            Err(error) => tracing::error!(%error, "could not record an Antigravity step"),
+            Err(error) => tracing::error!(%error, "could not record a step of the agent"),
         }
     }
 
@@ -483,7 +760,7 @@ impl Turn<'_> {
                     continue;
                 }
                 if let Some(error) = frame.get("error") {
-                    return Err(refused(error));
+                    return Err(self.kind.refused(error));
                 }
                 let result = &frame["result"];
                 let count = |key: &str| result["usage"][key].as_u64().unwrap_or(0);
@@ -503,8 +780,27 @@ impl Turn<'_> {
             match frame["method"].as_str() {
                 Some("session/update") => self.update(&params["update"]).await,
                 Some("session/request_permission") => {
-                    self.begin(&params["toolCall"]).await;
-                    let (allowed, said, stop) = self.permission(&params["toolCall"]).await;
+                    let options = params["options"].as_array();
+                    let choices = options.into_iter().flatten();
+                    if choices.filter(|o| o["kind"] == "allow_once").count() > 1 {
+                        // A question with several answers. None of them is ours to pick: the
+                        // agent goes on without one, and can ask in its reply.
+                        let decline = options.into_iter().flatten();
+                        let outcome = match decline.into_iter().find(|o| o["kind"] == "reject_once")
+                        {
+                            Some(option) => {
+                                json!({"outcome":"selected","optionId":option["optionId"]})
+                            }
+                            None => json!({"outcome":"cancelled"}),
+                        };
+                        let result = json!({"outcome":outcome});
+                        process
+                            .write(json!({"jsonrpc":"2.0","id":frame["id"],"result":result}))
+                            .await?;
+                        continue;
+                    }
+                    let asked = self.asked(&params["toolCall"]).await;
+                    let (allowed, said, stop) = self.permission(&asked).await;
                     let kind = if allowed { "allow_once" } else { "reject_once" };
                     let option = params["options"]
                         .as_array()
@@ -517,7 +813,7 @@ impl Turn<'_> {
                         }
                         None => json!({"outcome":"cancelled"}),
                     };
-                    let call = params["toolCall"]["toolCallId"].as_str();
+                    let call = asked["toolCallId"].as_str();
                     if let Some(call) = self.calls.iter_mut().find(|c| Some(c.id.as_str()) == call)
                     {
                         call.denied = !allowed;
@@ -551,13 +847,15 @@ impl Turn<'_> {
                 self.reasoning.push_str(chunk);
                 let _ = self.deltas.send((StreamChannel::Reasoning, chunk.into()));
             }
-            Some("tool_call") => self.begin(update).await,
-            Some("tool_call_update") => {
-                self.begin(update).await;
-                let id = update["toolCallId"].as_str().unwrap_or_default();
+            // The first word on a call can also be its last.
+            Some("tool_call" | "tool_call_update") => {
+                self.begin(update, false).await;
+                let id = self.logged_id(update);
+                let id = id.as_str();
                 let Some(index) = self.calls.iter().position(|call| call.id == id) else {
                     return;
                 };
+                merge(&mut self.calls[index].data, update);
                 let status = update["status"].as_str().unwrap_or_default();
                 let ended = matches!(status, "completed" | "failed");
                 if (ended || status == "in_progress")
@@ -572,7 +870,7 @@ impl Turn<'_> {
                 }
                 if ended {
                     let call = self.calls.remove(index);
-                    let (output, detail) = result(update, &self.session.cwd);
+                    let (output, detail) = result(&call.data, &self.session.cwd);
                     self.append(EventBody::ToolResult {
                         turn_id: self.turn_id.clone(),
                         call_id: call.id,
@@ -591,9 +889,22 @@ impl Turn<'_> {
     }
 
     /// Records a tool call the first time it is mentioned, after what was said before it.
-    async fn begin(&mut self, call: &Value) {
+    async fn begin(&mut self, call: &Value, asked: bool) {
         let id = call["toolCallId"].as_str().unwrap_or_default();
         if id.is_empty() || !self.seen.insert(id.into()) {
+            return;
+        }
+        // A request for permission and the call it is about can have different ids.
+        let same = self.calls.iter_mut().find(|other| {
+            other.asked != asked
+                && !(other.asked && other.started)
+                && call["rawInput"].is_object()
+                && other.data["rawInput"] == call["rawInput"]
+                && tool(&other.data) == tool(call)
+        });
+        if let Some(other) = same {
+            other.asked = false;
+            self.aliases.insert(id.into(), other.id.clone());
             return;
         }
         // Lets the deltas sent so far reach clients before the message they belong to.
@@ -618,7 +929,7 @@ impl Turn<'_> {
             .lock()
             .unwrap()
             .insert(self.session.id.clone(), self.sent);
-        let (name, arguments) = card(call, &self.session.cwd);
+        let (name, arguments) = card(call, &self.session.cwd, self.kind);
         self.append(EventBody::ToolCall {
             turn_id: self.turn_id.clone(),
             call_id: id.into(),
@@ -627,32 +938,75 @@ impl Turn<'_> {
         });
         self.calls.push(Call {
             id: id.into(),
+            data: call.clone(),
+            asked,
             started: false,
             denied: false,
         });
     }
 
-    /// Whether Antigravity may do what it asks, what the user wrote with a refusal, and
+    fn logged_id(&self, call: &Value) -> String {
+        let id = call["toolCallId"].as_str().unwrap_or_default();
+        self.aliases.get(id).map_or(id, String::as_str).into()
+    }
+
+    /// The call a request for permission is about, with everything known about it.
+    async fn asked(&mut self, call: &Value) -> Value {
+        self.begin(call, true).await;
+        let id = self.logged_id(call);
+        let mut known = match self.calls.iter().find(|known| known.id == id) {
+            Some(known) => known.data.clone(),
+            None => json!({}),
+        };
+        merge(&mut known, call);
+        known["toolCallId"] = json!(id);
+        known
+    }
+
+    /// Closes what was allowed but never reported on, once the turn has ended well.
+    fn settle(&mut self) {
+        let (silent, open) = std::mem::take(&mut self.calls)
+            .into_iter()
+            .partition(|call: &Call| call.asked && !call.denied);
+        self.calls = open;
+        for call in silent {
+            self.append(EventBody::ToolResult {
+                turn_id: self.turn_id.clone(),
+                call_id: call.id,
+                status: ToolStatus::Ok,
+                output: String::new(),
+                detail: None,
+            });
+        }
+    }
+
+    /// Whether the agent may do what it asks, what the user wrote with a refusal, and
     /// whether the refusal ends the turn (one without a word does, as for D1V's own tools).
     async fn permission(&self, call: &Value) -> (bool, Option<String>, bool) {
-        let kind = call["kind"].as_str().unwrap_or_default();
+        let kind = kind_of(call);
         match rule(self.session.preset, kind) {
             Rule::Allow => return (true, None, false),
             Rule::Refuse => return (false, None, false),
             Rule::Ask => {}
         }
         let cwd = &self.session.cwd;
-        let (tool, arguments) = card(call, cwd);
+        let (tool, arguments) = card(call, cwd, self.kind);
         let title = call["title"].as_str().unwrap_or(&tool);
+        let agent = self.kind.name();
         let subject = match (&arguments["command"], path(call, cwd)) {
             (Value::String(command), _) => command.clone(),
             (_, Some(path)) => path,
             _ => title.into(),
         };
         let summary = match kind {
-            "execute" => "Antigravity wants to run a command".into(),
+            "execute" => format!("{agent} wants to run a command"),
             "edit" => format!("Edit {subject}"),
-            _ => format!("Antigravity: {title}"),
+            _ => format!("{agent}: {title}"),
+        };
+        // Why it needs more than its sandbox allows.
+        let summary = match call["rawInput"]["justification"].as_str() {
+            Some(reason) if !reason.trim().is_empty() => format!("{summary}: {}", reason.trim()),
+            _ => summary,
         };
         let approval = Approval {
             id: new_id("apr"),
@@ -660,8 +1014,10 @@ impl Turn<'_> {
             tool,
             summary,
             subject,
-            diff: diff(call, cwd).map(|(_, diff)| diff),
-            // Antigravity only offers to allow this once.
+            diff: diff(call, cwd)
+                .or_else(|| written(call, cwd))
+                .map(|(_, diff)| diff),
+            // They only offer to allow it once.
             grant_pattern: None,
             local_only: false,
             unsandboxed: false,
@@ -715,8 +1071,8 @@ enum Rule {
     Refuse,
 }
 
-/// The session's permission preset, applied to what Antigravity asks for. Rules the user has
-/// set in Antigravity itself come first: it does not ask about those.
+/// The session's permission preset, applied to what the agent asks for. Rules the user has set
+/// in the agent itself come first: it does not ask about those.
 fn rule(preset: PermissionPreset, kind: &str) -> Rule {
     match preset {
         PermissionPreset::FullAccess => Rule::Allow,
@@ -729,7 +1085,7 @@ fn rule(preset: PermissionPreset, kind: &str) -> Rule {
 
 /// A path as D1V shows it: relative inside the session's folder.
 fn shown(path: &str, cwd: &str) -> String {
-    // Antigravity may name the folder by its real path (`/private/tmp` for `/tmp`).
+    // An agent may name the folder by its real path (`/private/tmp` for `/tmp`).
     let real = std::fs::canonicalize(cwd).unwrap_or_default();
     let path_ref = Path::new(path);
     let relative = path_ref.strip_prefix(cwd).ok();
@@ -749,42 +1105,97 @@ fn shown(path: &str, cwd: &str) -> String {
 fn path(call: &Value, cwd: &str) -> Option<String> {
     call["locations"][0]["path"]
         .as_str()
-        .or_else(|| call["rawInput"]["Path"].as_str())
+        .or_else(|| input(call, &["Path", "file_path", "path"]))
         .map(|path| shown(path, cwd))
 }
 
+/// The first of these inputs that is there. Every agent has its own names for them.
+fn input<'a>(call: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| call["rawInput"][key].as_str())
+}
+
+/// The agent's own name for the tool.
+fn tool(call: &Value) -> &str {
+    let name = call["name"].as_str().filter(|name| !name.is_empty());
+    name.or_else(|| call["title"].as_str()).unwrap_or_default()
+}
+
+/// What kind of tool it is. DeepSeek Harness calls every one `other`.
+fn kind_of(call: &Value) -> &str {
+    match call["kind"].as_str() {
+        Some(kind) if kind != "other" => kind,
+        _ => match tool(call) {
+            "bash" | "pwsh" => "execute",
+            "write" | "edit" | "apply_patch" => "edit",
+            "read" | "read_image" => "read",
+            "grep" | "glob" => "search",
+            "web_fetch" | "web_search" => "fetch",
+            _ => "other",
+        },
+    }
+}
+
+/// Adds what an update says to what is known.
+fn merge(known: &mut Value, update: &Value) {
+    for (key, value) in update.as_object().into_iter().flatten() {
+        if !value.is_null() {
+            known[key.as_str()] = value.clone();
+        }
+    }
+}
+
 /// The call as D1V's own tool of that kind, so clients show the card they already have.
-fn card(call: &Value, cwd: &str) -> (String, Value) {
-    let input = &call["rawInput"];
+fn card(call: &Value, cwd: &str, agent: Kind) -> (String, Value) {
+    let raw = &call["rawInput"];
     let title = call["title"].as_str().unwrap_or_default();
-    match (call["kind"].as_str(), path(call, cwd)) {
-        (Some("execute"), _) => {
-            let command = input["CommandLine"].as_str().unwrap_or(title);
+    match (kind_of(call), path(call, cwd)) {
+        ("execute", _) => {
+            let command = input(call, &["CommandLine", "command"]).unwrap_or(title);
             let mut arguments = json!({"command":command});
-            if let Some(summary) = input["toolSummary"].as_str() {
+            if let Some(summary) = input(call, &["toolSummary", "description"]) {
                 arguments["description"] = json!(summary);
             }
             ("shell".into(), arguments)
         }
-        (Some("edit"), Some(path)) => match input["Content"].as_str() {
+        ("edit", Some(path)) => match input(call, &["Content", "content"]) {
             Some(content) => ("write".into(), json!({"path":path,"content":content})),
             None => (
                 "edit".into(),
-                json!({"path":path,"oldString":input["Target"].as_str().unwrap_or_default(),
-                       "newString":input["Replacement"].as_str().unwrap_or_default()}),
+                json!({"path":path,"oldString":input(call, &OLD).unwrap_or_default(),
+                       "newString":input(call, &NEW).unwrap_or_default()}),
             ),
         },
-        (Some("read"), Some(path)) => ("read".into(), json!({"path":path})),
+        ("read", Some(path)) => ("read".into(), json!({"path":path})),
         _ => {
-            let name = call["name"].as_str().filter(|name| !name.is_empty());
-            let arguments = if input.is_object() {
-                input.clone()
+            let name = match agent {
+                // Its titles are sentences, not names.
+                Kind::Antigravity => call["name"].as_str().unwrap_or_default(),
+                _ => tool(call),
+            };
+            let arguments = if raw.is_object() {
+                raw.clone()
             } else {
                 json!({})
             };
-            (name.unwrap_or("antigravity").into(), arguments)
+            let name = if name.is_empty() { agent.id() } else { name };
+            (name.into(), arguments)
         }
     }
+}
+
+const OLD: [&str; 3] = ["Target", "old_string", "oldText"];
+const NEW: [&str; 3] = ["Replacement", "new_string", "newText"];
+
+/// What writing a whole file would change. Only true before it is written.
+fn written(call: &Value, cwd: &str) -> Option<(String, String)> {
+    if kind_of(call) != "edit" {
+        return None;
+    }
+    let new = input(call, &["Content", "content"])?;
+    let path = path(call, cwd)?;
+    let old = std::fs::read_to_string(Path::new(cwd).join(&path)).unwrap_or_default();
+    let diff = d1v_tools::unified_diff(&path, &old, new);
+    Some((path, diff))
 }
 
 /// The files a call changes, as (first path, unified diff).
@@ -807,6 +1218,15 @@ fn diff(call: &Value, cwd: &str) -> Option<(String, String)> {
             first.get_or_insert(path);
         }
     }
+    if first.is_none()
+        && kind_of(call) == "edit"
+        && let (Some(path), Some(old), Some(new)) =
+            (path(call, cwd), input(call, &OLD), input(call, &NEW))
+    {
+        // Not reported, but the input says it.
+        let diff = d1v_tools::unified_diff(&path, &format!("{old}\n"), &format!("{new}\n"));
+        return Some((path, diff));
+    }
     first.map(|path| (path, all))
 }
 
@@ -825,7 +1245,12 @@ fn result(update: &Value, cwd: &str) -> (String, Option<Value>) {
         output.truncate(output.floor_char_boundary(OUTPUT_LIMIT));
         output.push_str("\n… (cut)");
     }
-    let detail = match diff(update, cwd) {
+    let changed = if update["status"] == "failed" {
+        None
+    } else {
+        diff(update, cwd)
+    };
+    let detail = match changed {
         Some((path, diff)) => {
             if output.is_empty() {
                 output = format!("Edited {path}");
@@ -849,7 +1274,7 @@ mod tests {
             "rawInput":{"Path":"/w/a.txt","Target":"two","Replacement":"TWO"},
             "content":[{"type":"diff","path":"/w/a.txt","oldText":"one\ntwo\n","newText":"one\nTWO\n"}]});
         assert_eq!(
-            card(&edit, "/w"),
+            card(&edit, "/w", Kind::Antigravity),
             (
                 "edit".into(),
                 json!({"path":"a.txt","oldString":"two","newString":"TWO"})
@@ -865,11 +1290,61 @@ mod tests {
         );
         let run = json!({"kind":"execute","title":"ls","rawInput":{"CommandLine":"ls -l"}});
         assert_eq!(
-            card(&run, "/w"),
+            card(&run, "/w", Kind::Antigravity),
             ("shell".into(), json!({"command":"ls -l"}))
         );
         let other = json!({"kind":"other","name":"browser","rawInput":{"Url":"x"}});
-        assert_eq!(card(&other, "/w"), ("browser".into(), json!({"Url":"x"})));
+        assert_eq!(
+            card(&other, "/w", Kind::Antigravity),
+            ("browser".into(), json!({"Url":"x"}))
+        );
+    }
+
+    #[test]
+    fn deepseek_tools_and_models_are_understood() {
+        let edit = json!({"kind":"other","title":"edit","status":"completed",
+            "rawInput":{"file_path":"/w/a.txt","old_string":"two","new_string":"TWO"}});
+        assert_eq!(kind_of(&edit), "edit");
+        assert_eq!(
+            card(&edit, "/w", Kind::DeepSeek),
+            (
+                "edit".into(),
+                json!({"path":"a.txt","oldString":"two","newString":"TWO"})
+            )
+        );
+        assert!(
+            result(&edit, "/w").1.unwrap()["diff"]
+                .as_str()
+                .unwrap()
+                .contains("-two\n+TWO")
+        );
+        let mut failed = edit.clone();
+        failed["status"] = json!("failed");
+        assert_eq!(result(&failed, "/w").1, None);
+        let run = json!({"kind":"other","title":"bash","rawInput":{"command":"ls"}});
+        assert_eq!(
+            card(&run, "/w", Kind::DeepSeek),
+            ("shell".into(), json!({"command":"ls"}))
+        );
+        let other = json!({"kind":"other","title":"todo_write","rawInput":{"todos":[]}});
+        assert_eq!(card(&other, "/w", Kind::DeepSeek).0, "todo_write");
+
+        let value = r#"["deepseek-account","deepseek-flash"]"#;
+        assert_eq!(model_id(value), "deepseek-account/deepseek-flash");
+        assert_eq!(model_value(&model_id(value)), value);
+        let state = json!({"configOptions":[{"id":"model","options":[{"name":"DeepSeek Account",
+            "options":[{"value":value,"name":"Flash"}]}]}]});
+        assert_eq!(
+            models(Kind::DeepSeek, &state),
+            [(
+                "deepseek-account/deepseek-flash".to_owned(),
+                "Flash · DeepSeek Account".to_owned()
+            )]
+        );
+        let text = Kind::DeepSeek
+            .refused(&json!({"code":-32603,"message":"turn failed: Insufficient Balance (request_id: x)"}))
+            .to_string();
+        assert!(text.contains("balance") && !text.contains("request_id"));
     }
 
     #[test]
@@ -910,9 +1385,13 @@ mod tests {
 
     #[test]
     fn provider_words_stay_inside() {
-        let text = refused(&json!({"code":1,"message":"quota for a@b.c exhausted"})).to_string();
+        let text = Kind::Antigravity
+            .refused(&json!({"code":1,"message":"quota for a@b.c exhausted"}))
+            .to_string();
         assert!(text.contains("quota is used up") && !text.contains("a@b.c"));
-        let text = refused(&json!({"code":-32000,"message":"x"})).to_string();
+        let text = Kind::Antigravity
+            .refused(&json!({"code":-32000,"message":"x"}))
+            .to_string();
         assert!(text.contains("requires sign-in"));
     }
 }
