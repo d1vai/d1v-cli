@@ -42,6 +42,8 @@ cargo binstall d1v-cli
 cargo install --locked d1v-cli
 ```
 
+如果 Homebrew 提示该源未受信任而拒绝加载，先运行 `brew trust --formula d1vai/tap/d1v`，再重新安装。
+
 安装后：
 
 ```sh
