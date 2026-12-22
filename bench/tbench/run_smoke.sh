@@ -22,12 +22,42 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}" D1V_TB_URL=$URL
 HARBOR=${HARBOR:-harbor}
 
+if [ ! -d "$DATASET" ]; then
+  echo "dataset directory not found: $DATASET" >&2
+  exit 2
+fi
+if [ -z "${D1V_TB_KEY:-}" ]; then
+  echo "D1V_TB_KEY is required" >&2
+  exit 2
+fi
+if ! command -v "$HARBOR" >/dev/null 2>&1; then
+  echo "harbor not found: $HARBOR" >&2
+  exit 2
+fi
+
+case " $AGENTS " in
+  *" d1vd "*)
+    if [ -z "${D1V_TB_BIN:-}" ]; then
+      echo "D1V_TB_BIN is required when the d1vd agent is selected" >&2
+      exit 2
+    fi
+    for binary in d1vd d1v-run; do
+      if [ ! -x "$D1V_TB_BIN/$binary" ]; then
+        echo "missing executable: $D1V_TB_BIN/$binary" >&2
+        exit 2
+      fi
+    done
+    ;;
+esac
+
+mkdir -p "$OUT"
 include=()
 for task in $TASKS; do include+=(-i "$task"); done
 
 for model in $MODELS; do
   for agent in $AGENTS; do
-    job="${agent}__$(echo "$model" | tr '/.' '__')"
+    model_slug=$(printf '%s' "$model" | tr -c 'A-Za-z0-9_.-' '_' | sed 's/^_*//;s/_*$//')
+    job="${agent}__${model_slug:-model}"
     [ -f "$OUT/$job/result.json" ] && grep -q '"finished_at": "' "$OUT/$job/result.json" \
       && { echo "skip $job (finished)"; continue; }
     echo "=== $job $(date +%H:%M:%S)"

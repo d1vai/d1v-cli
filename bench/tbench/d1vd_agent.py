@@ -45,7 +45,22 @@ class D1vd(BaseAgent):
         return name.split("/", 1)[1] if name.startswith("pai/") else name
 
     async def setup(self, environment: BaseEnvironment) -> None:
-        bin_dir = Path(os.environ["D1V_TB_BIN"])
+        configured_bin = os.environ.get("D1V_TB_BIN", "")
+        bin_dir = Path(configured_bin)
+        if not configured_bin or not bin_dir.is_dir():
+            raise RuntimeError("D1V_TB_BIN must point to a directory containing d1vd and d1v-run")
+        key = os.environ.get("D1V_TB_KEY", "")
+        if not key:
+            raise RuntimeError("D1V_TB_KEY is required")
+        model = self._model()
+        if not model:
+            raise RuntimeError("a model must be selected for the d1vd agent")
+
+        for name in ("d1vd", "d1v-run"):
+            binary = bin_dir / name
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                raise RuntimeError(f"missing executable benchmark binary: {binary}")
+
         await environment.exec(f"mkdir -p {REMOTE} {HOME}", user="root")
         for name in ("d1vd", "d1v-run"):
             await environment.upload_file(bin_dir / name, f"{REMOTE}/{name}")
@@ -54,7 +69,7 @@ class D1vd(BaseAgent):
         providers = {"default": PROVIDER, "profiles": [{
             "id": PROVIDER, "name": "Bench",
             "base_url": os.environ.get("D1V_TB_URL", "https://pai.d1v.ai/v1"),
-            "api_key": os.environ["D1V_TB_KEY"], "protocol": "chat", "models": [self._model()]}]}
+            "api_key": key, "protocol": "chat", "models": [model]}]}
         with tempfile.TemporaryDirectory() as scratch:
             local = Path(scratch) / "providers.json"
             local.write_text(json.dumps(providers))
@@ -65,32 +80,34 @@ class D1vd(BaseAgent):
 
     async def run(self, instruction: str, environment: BaseEnvironment,
                   context: AgentContext) -> None:
+        model = shlex.quote(self._model())
         with tempfile.TemporaryDirectory() as scratch:
             prompt = Path(scratch) / "prompt.md"
             prompt.write_text(instruction)
             await environment.upload_file(prompt, f"{HOME}/prompt.md")
 
         log_dir = str(self.environment_logs_dir)
+        quoted_log_dir = shlex.quote(log_dir)
         env = (f"HOME={HOME} D1V_LOCAL_HOME={HOME}/d1v-local "
-               f"D1V_LOCAL_MODEL={shlex.quote(self._model())} RUST_LOG=warn")
+               f"D1V_LOCAL_MODEL={model} RUST_LOG=warn")
         script = f"""
 set -u
-mkdir -p {log_dir}
+mkdir -p {quoted_log_dir}
 cwd="$(pwd)"
 export {env}
 socket="$({REMOTE}/d1vd --print-endpoint)"
-{REMOTE}/d1vd > {log_dir}/d1vd.log 2>&1 &
+{REMOTE}/d1vd > {quoted_log_dir}/d1vd.log 2>&1 &
 daemon=$!
 {REMOTE}/d1v-run --socket "$socket" --cwd "$cwd" --provider {PROVIDER} \\
-  --model {shlex.quote(self._model())} --prompt-file {HOME}/prompt.md \\
-  > {log_dir}/events.jsonl 2> {log_dir}/d1v-run.log
+  --model {model} --prompt-file {HOME}/prompt.md \\
+  > {quoted_log_dir}/events.jsonl 2> {quoted_log_dir}/d1v-run.log
 status=$?
 kill -TERM $daemon 2>/dev/null
 wait $daemon 2>/dev/null
 exit $status
 """
         result = await environment.exec(f"bash -c {shlex.quote(script)}")
-        context.metadata = {"exit_code": result.return_code}
+        context.metadata = {**(context.metadata or {}), "exit_code": result.return_code}
         try:
             await environment.download_dir(log_dir, self.logs_dir)
         except Exception as error:  # noqa: BLE001 - logs are best effort
