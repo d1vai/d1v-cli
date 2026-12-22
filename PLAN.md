@@ -53,12 +53,40 @@
 - Selected validators: `@session-runtime-qa`, `@cli-json-qa`, `@api-backend-qa`,
   `@docs-adoption-qa`.
 - Todo:
-  - [ ] Harden the Terminal-Bench launcher and D1V adapter.
-  - [ ] Document Linux binary builds, required credentials, the comparison command,
+  - [x] Harden the Terminal-Bench launcher and D1V adapter.
+  - [x] Document Linux binary builds, required credentials, the comparison command,
     and result interpretation.
-  - [ ] Add focused offline checks for the helpers and record their evidence.
+  - [x] Add focused offline checks for the helpers and record their evidence.
+    - Evidence: the launcher rejected a missing key and missing D1V binaries with
+      exit 2; a fake Harbor captured the same selected model and wrote the expected
+      per-job log. A temporary Unix-socket daemon answered hello/create/subscribe/send
+      and emitted tool plus completed events; `d1v-run` returned 0 and preserved both
+      events as JSON lines. Python and shell syntax checks passed, and
+      `cargo check --manifest-path bench/tbench/d1v-run/Cargo.toml --locked` passed.
   - [ ] Run live one-task one-model comparisons when the Harbor dataset, model key,
     and Linux daemon binaries are available; otherwise record the environment blocker.
+    - Blocked in this checkout: `harbor`, `D1V_TB_KEY`, `D1V_TB_BIN`, and a downloaded
+      Terminal-Bench dataset are absent.
+
+### Validator Handoff
+
+- Result: implementation and offline runtime protocol passed; live benchmark blocked
+  by absent external prerequisites.
+- Checked: `d1v-run` over a real Unix socket with one complete turn, failure propagation
+  for required launcher inputs, same-model job construction, Python/shell syntax,
+  standalone Rust build, daemon tests, CLI help, JSON debug output, secret scan, and
+  documentation discoverability.
+- Passed: `cargo fmt --all -- --check`; `cargo test --workspace` (879 passed, 2
+  ignored); `cargo test -p d1v-daemon --lib` (60 passed, 1 ignored); CLI help and
+  `--format json debug`; all focused benchmark helper checks above.
+- Failed: none.
+- Not checked: live Harbor task scoring, real provider response, or cross-agent
+  comparison because the dataset, Harbor executable, Linux bundle, and model key are
+  unavailable.
+- Risk: real Harbor schema/version differences can still require adapter compatibility
+  adjustments; live scores remain unmeasured.
+- Plan update: offline work is complete. A rerun with the four missing prerequisites
+  should start with one D1V/Codex task before launching the full matrix.
 
 # WorkBuddy CodeBuddy CLI
 
