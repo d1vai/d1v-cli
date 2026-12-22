@@ -74,22 +74,6 @@ struct Lent {
     declined_call: Mutex<String>,
 }
 
-/// What a session's agent gets. Copilot hides the tools of a server behind a search once there
-/// are more than a few, and its smaller models then do not find them: it goes without the
-/// tools for other sessions.
-fn tools(agent: &Agent, session: &SessionInfo) -> Vec<ToolDescriptor> {
-    let mut tools = agent.lent_tools(session);
-    if session.provider.as_deref() == Some("agent:copilot") {
-        tools.retain(|tool| {
-            !matches!(
-                &*tool.name,
-                "sessions_list" | "session_send" | "session_read"
-            )
-        });
-    }
-    tools
-}
-
 /// What the server an agent starts identifies itself with, and the file that says so. It opens
 /// nothing between turns, so a process of an agent that is kept can keep it.
 pub struct Key {
@@ -148,7 +132,7 @@ impl AgentTools {
             servers: vec![],
         };
         let tools = match self.agent() {
-            Ok(agent) => tools(&agent, session),
+            Ok(agent) => agent.lent_tools(session),
             Err(_) => vec![],
         };
         let (Some(program), false) = (program(), tools.is_empty()) else {
@@ -198,7 +182,7 @@ impl AgentTools {
     pub fn list(&self, params: &Value) -> Result<Value> {
         let lent = self.lent(params)?;
         let session = self.store.session(&lent.session_id)?;
-        let tools = tools(&*self.agent()?, &session);
+        let tools = self.agent()?.lent_tools(&session);
         *lent.tools.lock().unwrap() = tools.clone();
         Ok(json!({"tools":tools}))
     }
