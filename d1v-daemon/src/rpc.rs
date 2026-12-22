@@ -91,6 +91,7 @@ pub struct Rpc {
     pub files: Arc<FileIndex>,
     /// For the user's own slash commands; `None` lists project commands only.
     pub user_home: Option<std::path::PathBuf>,
+    pub mcp: Arc<crate::mcp::Mcp>,
 }
 
 /// Longest title of a side session, taken from its question.
@@ -146,6 +147,12 @@ const DISPATCHED: &[&str] = &[
     methods::INBOX_PROMOTE,
     methods::SESSIONS_IMPORT_SCAN,
     methods::SESSIONS_IMPORT,
+    methods::MCP_LIST,
+    methods::MCP_ADD,
+    methods::MCP_REMOVE,
+    methods::MCP_SET_ENABLED,
+    methods::MCP_APPROVE,
+    methods::MCP_REVOKE,
 ];
 
 /// The methods this daemon dispatches, sorted, as sent in `hello`.
@@ -894,6 +901,30 @@ impl Rpc {
                 }
                 reply(SessionsImportResult { results })
             }
+            methods::MCP_LIST => reply(self.mcp.list(&parse(params)?)?),
+            methods::MCP_ADD => {
+                on_this_computer(conn)?;
+                self.mcp.add(&parse(params)?)?;
+                reply(json!({}))
+            }
+            methods::MCP_REMOVE => {
+                self.mcp.remove(&parse(params)?)?;
+                reply(json!({}))
+            }
+            methods::MCP_SET_ENABLED => {
+                on_this_computer(conn)?;
+                self.mcp.set_enabled(&parse(params)?)?;
+                reply(json!({}))
+            }
+            methods::MCP_APPROVE => {
+                on_this_computer(conn)?;
+                self.mcp.approve(&parse(params)?)?;
+                reply(json!({}))
+            }
+            methods::MCP_REVOKE => {
+                self.mcp.revoke(&parse(params)?)?;
+                reply(json!({}))
+            }
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
     }
@@ -1245,6 +1276,16 @@ fn source_of(conn: &Conn) -> MessageSource {
     } else {
         MessageSource::User
     }
+}
+
+/// What lets a program run here is decided here, not through the relay.
+fn on_this_computer(conn: &Conn) -> Result<()> {
+    if source_of(conn) == MessageSource::RemoteUser {
+        return Err(CoreError::Denied(
+            "this must be done on the computer itself".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn existing_dir(cwd: &str) -> Result<std::path::PathBuf> {

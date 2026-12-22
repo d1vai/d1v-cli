@@ -17,7 +17,15 @@ pub enum Subject {
     Read(PathBuf),
     Write(PathBuf),
     Delete(PathBuf),
-    Shell { command: String, workdir: PathBuf },
+    Shell {
+        command: String,
+        workdir: PathBuf,
+    },
+    /// `definition` is what a grant is bound to; `arguments` is shown to the user.
+    Mcp {
+        definition: String,
+        arguments: String,
+    },
 }
 
 impl Subject {
@@ -25,6 +33,7 @@ impl Subject {
         match self {
             Self::Read(path) | Self::Write(path) | Self::Delete(path) => fsx::display(path),
             Self::Shell { command, .. } => command.clone(),
+            Self::Mcp { arguments, .. } => arguments.clone(),
         }
     }
 }
@@ -58,6 +67,7 @@ pub async fn authorize(
             Subject::Write(path) => Action::Write(path),
             Subject::Delete(path) => Action::Delete(path),
             Subject::Shell { command, workdir } => Action::Shell { command, workdir },
+            Subject::Mcp { definition, .. } => Action::Mcp { definition },
         };
         let verdict = permissions::evaluate(&Request {
             preset: ask.preset,
@@ -129,6 +139,42 @@ pub async fn authorize(
         }
         _ => Err(refusal(ask.tool, answer.decision)),
     }
+}
+
+/// The gate for one call of an MCP tool: the same presets, grants and approvals as the
+/// built-in tools. `definition` identifies the server's definition, so an "always allow"
+/// ends when the definition changes.
+pub async fn authorize_mcp(
+    ctx: &ToolContext,
+    tool: &str,
+    summary: String,
+    definition: &str,
+    arguments: String,
+) -> Result<(), ToolOutput> {
+    if !ctx.may_write {
+        return Err(ToolOutput::denied(format!(
+            "Permission denied: \"{tool}\" may change things and this agent may only read"
+        )));
+    }
+    let shared = Shared {
+        config: crate::ToolsConfig::default(),
+        versions: crate::FileVersions::default(),
+    };
+    authorize(
+        ctx,
+        &shared,
+        &[Subject::Mcp {
+            definition: definition.to_string(),
+            arguments,
+        }],
+        Ask {
+            summary,
+            diff: None,
+            preset: effective_preset(ctx),
+            tool,
+        },
+    )
+    .await
 }
 
 /// OC `CorrectedError`: a rejection with the user's feedback is an ordinary tool

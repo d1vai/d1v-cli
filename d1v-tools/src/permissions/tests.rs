@@ -573,3 +573,28 @@ fn relevant_grants_filter_by_cwd_and_session() {
     );
     assert_eq!(kept, vec![mine, shared]);
 }
+
+#[test]
+fn mcp_tools_count_as_acting_and_grants_are_for_one_definition() {
+    use PermissionPreset::*;
+    let action = || Action::Mcp {
+        definition: "mcp:1",
+    };
+    let tool = "mcp__db__read";
+    assert_eq!(kind(&run(ReadOnly, tool, action(), &[])), "deny");
+    assert_eq!(kind(&run(FullAccess, tool, action(), &[])), "allow");
+    for preset in [Ask, AcceptEdits] {
+        assert_eq!(kind(&run(preset, tool, action(), &[])), "ask");
+        for (granted, pattern, verdict) in [
+            (tool, "mcp:1", "allow"),
+            (tool, "mcp:2", "ask"),
+            ("mcp__db__drop", "mcp:1", "ask"),
+            ("shell", "mcp:1", "ask"),
+        ] {
+            let grants = [grant(granted, pattern)];
+            assert_eq!(kind(&run(preset, tool, action(), &grants)), verdict);
+        }
+    }
+    let grants = [grant(tool, "mcp:1")];
+    assert_eq!(kind(&run(ReadOnly, tool, action(), &grants)), "deny");
+}

@@ -1,12 +1,13 @@
 //! Services that exist once per daemon and are shared by every session.
 
-use std::sync::Arc;
+use std::{pin::Pin, sync::Arc};
 
 use async_trait::async_trait;
 use d1v_proto::{
     Approval, Decision, Event, Lifetime, Origin, ProviderCall, ProviderResult, SessionInfo,
     StreamDelta, TaskInfo, TaskKind, TaskSpec, TaskState, TasksTailResult, ToolDescriptor, Wake,
 };
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::{LlmClient, Result, Store, TaskFilter};
 
@@ -98,12 +99,43 @@ pub struct VirtualTask {
     pub lifetime: Lifetime,
 }
 
+/// A process the daemon talks to over its stdin and stdout (an MCP server).
+pub struct PipedSpec {
+    /// What people see and what is stored. `task.command` is a label: it is never run
+    /// and must hold no secret; `task.env` is ignored.
+    pub task: TaskSpec,
+    /// Started with exactly these arguments; no shell reads them.
+    pub program: String,
+    pub args: Vec<String>,
+    /// Added to a small base environment (`PATH`, `HOME` and the like), not to the
+    /// daemon's own. Never stored.
+    pub env: Vec<(String, String)>,
+    /// Values replaced with `***` in what the process writes to stderr, which goes to
+    /// the task's log.
+    pub secrets: Vec<String>,
+}
+
+/// A running [`PipedSpec`]. Dropping `stdin` tells the process to finish.
+pub struct PipedTask {
+    pub info: TaskInfo,
+    pub stdin: Pin<Box<dyn AsyncWrite + Send>>,
+    pub stdout: Pin<Box<dyn AsyncRead + Send>>,
+}
+
 /// The only place in the daemon that starts long-running work. Tools never spawn a
 /// process themselves.
 #[async_trait]
 pub trait TaskSupervisor: Send + Sync {
     /// Starts a process in its own process group, output going to a file.
     async fn spawn(&self, spec: TaskSpec) -> Result<TaskInfo>;
+    /// Starts a process whose stdin and stdout belong to the caller. It cannot outlive
+    /// the daemon: nobody could talk to it again.
+    async fn spawn_piped(&self, spec: PipedSpec) -> Result<PipedTask> {
+        Err(crate::CoreError::Unavailable(format!(
+            "cannot start {} here",
+            spec.task.title
+        )))
+    }
     /// Registers work that runs inside the daemon. The caller reports its end with
     /// [`TaskSupervisor::finish_virtual`]; `cancel` fires when someone stops the task.
     async fn register_virtual(

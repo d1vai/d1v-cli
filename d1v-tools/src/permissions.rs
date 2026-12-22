@@ -20,6 +20,8 @@
 //!   destructive command whose target cannot be known without running it is asked
 //!   with no grant offered; reading a likely secret outside the working directory is
 //!   asked regardless of grants.
+//! - A call of an MCP tool: denied under `ReadOnly`, allowed under `FullAccess`, else
+//!   asked unless granted for exactly this tool of this server definition.
 //!
 //! Evaluation reads the file system only to resolve symlinks and to tell a directory
 //! from a file; it never changes anything.
@@ -43,6 +45,11 @@ pub enum Action<'a> {
     Shell {
         command: &'a str,
         workdir: &'a Path,
+    },
+    /// A call of an MCP server's tool. `definition` identifies the server's definition:
+    /// a grant counts only for the definition it was given for.
+    Mcp {
+        definition: &'a str,
     },
 }
 
@@ -268,6 +275,29 @@ pub fn evaluate(request: &Request<'_>) -> Verdict {
         Action::Write(path) => write_verdict(request, &env, path, false),
         Action::Delete(path) => write_verdict(request, &env, path, true),
         Action::Shell { command, workdir } => shell_verdict(request, &env, command, workdir),
+        Action::Mcp { definition } => mcp_verdict(request, definition),
+    }
+}
+
+/// What an MCP tool does is unknown (its own claims, such as `readOnlyHint`, are not
+/// evidence), so every one counts as acting.
+fn mcp_verdict(request: &Request<'_>, definition: &str) -> Verdict {
+    match request.preset {
+        PermissionPreset::ReadOnly => Verdict::Deny {
+            reason: "MCP tools may change things and this session is read-only".into(),
+        },
+        PermissionPreset::FullAccess => Verdict::Allow,
+        PermissionPreset::Ask | PermissionPreset::AcceptEdits => {
+            if request
+                .grants
+                .iter()
+                .any(|grant| grant.tool == request.tool && grant.pattern == definition)
+            {
+                Verdict::Allow
+            } else {
+                Verdict::ask(Some(definition.to_string()))
+            }
+        }
     }
 }
 

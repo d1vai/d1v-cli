@@ -62,6 +62,18 @@ pub mod methods {
     pub const SESSIONS_IMPORT_SCAN: &str = "sessions.import_scan";
     /// Params: [`crate::SessionsImportParams`]; result: [`crate::SessionsImportResult`].
     pub const SESSIONS_IMPORT: &str = "sessions.import";
+    /// Params: [`crate::McpListParams`]; result: [`crate::McpListResult`].
+    pub const MCP_LIST: &str = "mcp.list";
+    /// Params: [`crate::McpAddParams`]; result: `{}`.
+    pub const MCP_ADD: &str = "mcp.add";
+    /// Params: [`crate::McpServerRef`]; result: `{}`. The user's own servers only.
+    pub const MCP_REMOVE: &str = "mcp.remove";
+    /// Params: [`crate::McpSetEnabledParams`]; result: `{}`.
+    pub const MCP_SET_ENABLED: &str = "mcp.set_enabled";
+    /// Params: [`crate::McpApproveParams`]; result: `{}`.
+    pub const MCP_APPROVE: &str = "mcp.approve";
+    /// Params: [`crate::McpServerRef`] with `cwd`; result: `{}`.
+    pub const MCP_REVOKE: &str = "mcp.revoke";
 }
 
 pub mod notifications {

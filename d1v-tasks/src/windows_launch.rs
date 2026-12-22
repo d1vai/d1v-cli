@@ -145,6 +145,37 @@ async fn copy(
     }
 }
 
+/// The file `program` names, as cmd would find it: a bare name is looked up on `PATH` with
+/// the usual extensions (`npx` is `npx.cmd`), never in the working directory. Anything
+/// else, and a name that is not found, is returned as it is.
+pub fn find_program(program: &str, cwd: &Path) -> std::path::PathBuf {
+    let extensions = ["", "exe", "cmd", "bat", "com"];
+    let candidate = |base: std::path::PathBuf| {
+        extensions.iter().find_map(|extension| {
+            let mut path = base.clone();
+            if extension.is_empty() {
+                path.extension()?;
+            } else {
+                let mut name = path.file_name()?.to_os_string();
+                name.push(".");
+                name.push(extension);
+                path.set_file_name(name);
+            }
+            path.is_file().then_some(path)
+        })
+    };
+    let found = if program.contains(['/', '\\']) {
+        candidate(cwd.join(program))
+    } else {
+        std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .find_map(|dir| candidate(dir.join(program)))
+        })
+    };
+    found.unwrap_or_else(|| program.into())
+}
+
 /// Records the leader's status where the Unix wrapper would: `<dir>/exit`.
 pub fn write_exit(dir: &Path, code: Option<i32>) {
     let Some(code) = code else {

@@ -68,7 +68,7 @@ pub fn base_prompt(role: PromptRole, tools: &[ToolDescriptor], subagent_limit: u
         let held: Vec<&str> = tools
             .iter()
             .map(|tool| tool.name.as_str())
-            .filter(|name| crate::deferred::is_deferred(name))
+            .filter(|name| crate::deferred::is_deferred(name) && !crate::deferred::is_mcp(name))
             .collect();
         lines.push(format!("- Rarely used tools are not listed: {}. Call `more_tools` with their names to get their definitions, then use them.", held.join(", ")));
     }

@@ -8,8 +8,8 @@ use std::{
 
 use d1v_core::{
     CancellationToken, CoreError, EventLog, EventSink, Inbox, InboxItem, OutputStream, Paths,
-    Result, SessionWaker, TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id,
-    now_ms,
+    PipedSpec, Result, SessionWaker, TaskFilter, TaskRecord, TaskStore, TaskSupervisor,
+    VirtualTask, new_id, now_ms,
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Lifetime, MessageSource, Millis, Origin, SessionId, SessionInfo,
@@ -1167,4 +1167,76 @@ async fn windows_cmd_tasks_do_not_run_programs_from_the_working_directory() {
     assert!(!tail.text.contains("PLANTED"), "{}", tail.text);
     assert!(tail.text.contains("flag=1"), "{}", tail.text);
     sup.shutdown(true).await;
+}
+
+fn piped(harness: &Harness, script: &str) -> PipedSpec {
+    PipedSpec {
+        task: TaskSpec {
+            kind: TaskKind::Mcp,
+            ..harness.spec("a label", Lifetime::Session, None)
+        },
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into(), "$HOME; `x`".into()],
+        env: vec![("TOKEN".into(), "abc-secret".into())],
+        secrets: vec!["abc-secret".into()],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_piped_process_talks_over_its_pipes_and_keeps_its_secrets() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let harness = Harness::new();
+    let supervisor = harness.started().await;
+    let script = r#"echo "oops $TOKEN" >&2; read line; echo "$line|$0|$TOKEN|${CARGO:-none}""#;
+    let mut task = supervisor
+        .spawn_piped(piped(&harness, script))
+        .await
+        .unwrap();
+    task.stdin.write_all(b"hello\n").await.unwrap();
+    let mut said = String::new();
+    task.stdout.read_to_string(&mut said).await.unwrap();
+    // Arguments arrive as they are; the environment is the given one, not ours.
+    assert_eq!(said.trim_end(), "hello|$HOME; `x`|abc-secret|none");
+    let id = &task.info.id;
+    let done = supervisor.wait(id, Duration::from_secs(5)).await.unwrap();
+    assert_eq!(done.state, TaskState::Succeeded);
+    let log = supervisor.tail(id, None, 1000).unwrap().text;
+    assert_eq!(log.trim_end(), "oops ***");
+    let record = format!("{:?}", harness.store.task(id).unwrap());
+    assert!(!record.contains("abc-secret"), "{record}");
+    assert!(harness.notes(id).is_empty() && harness.inbox().is_empty());
+    // Nobody would hold its pipes.
+    assert!(supervisor.restart(id).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn piped_processes_do_not_outlive_their_session_or_the_daemon() {
+    let harness = Harness::new();
+    let supervisor = harness.started().await;
+    let one = supervisor
+        .spawn_piped(piped(&harness, "sleep 60"))
+        .await
+        .unwrap();
+    supervisor
+        .stop_session(&one.info.origin.session_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        supervisor.get(&one.info.id).unwrap().state,
+        TaskState::Stopped
+    );
+    let two = supervisor
+        .spawn_piped(piped(&harness, "sleep 60"))
+        .await
+        .unwrap();
+    supervisor.shutdown(false).await;
+    assert!(
+        harness
+            .store
+            .task(&two.info.id)
+            .unwrap()
+            .info
+            .state
+            .is_terminal()
+    );
 }

@@ -43,6 +43,7 @@ mod testkit;
 #[cfg(test)]
 mod tool_tests;
 
+pub use gate::authorize_mcp;
 pub use permissions::{Action, Request, Verdict, evaluate};
 pub use sandbox::{sandboxed_command, sandboxed_read_only_command, seatbelt_profile};
 pub use versions::FileVersions;

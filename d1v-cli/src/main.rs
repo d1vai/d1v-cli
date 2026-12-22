@@ -206,7 +206,9 @@ impl Command {
             Command::Daemon { .. } => false,
             Command::Agent { command } => !matches!(
                 command,
-                agent::AgentCommand::InitHome(_) | agent::AgentCommand::Status
+                agent::AgentCommand::InitHome(_)
+                    | agent::AgentCommand::Status
+                    | agent::AgentCommand::Mcp { .. }
             ),
             Command::User { command } => command.requires_auth(),
             Command::Project { .. }
