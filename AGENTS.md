@@ -29,6 +29,12 @@ Use this file as the execution contract for work in `d1v-cli`.
 - `cargo run -p d1v-cli -- --help`
 - `cargo run -p d1v-cli -- --format json debug`
 
+While working, test only the crate you changed (`cargo test -p <crate>`); run
+`cargo test --workspace` before a commit, in the background when there is other work to do.
+
+A test that needs a folder gets it from `tempfile`, never from a name made of the current time:
+macOS counts in microseconds, and two tests that start together would share it.
+
 Treat failing formatting, tests, or help-output regressions as blockers and record any environment blocker in `PLAN.md`.
 
 ## Rust Toolchain
