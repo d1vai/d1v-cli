@@ -1030,7 +1030,7 @@ impl ModelResolver for Models {
             .as_deref()
             .and_then(|p| p.strip_prefix("agent:"))
         {
-            return crate::local_agents::resolve(id, session);
+            return crate::local_agents::resolve(id);
         }
         let file = self.load();
         if let Some(id) = &session.provider {

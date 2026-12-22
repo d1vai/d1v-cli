@@ -302,20 +302,23 @@ impl SessionBus {
         }
     }
 
+    /// The sessions the one with `id` can write to.
+    pub(crate) fn others(&self, id: &str) -> d1v_core::Result<Vec<SessionInfo>> {
+        let mut sessions = self.services.store.sessions(false)?;
+        sessions.retain(|session| {
+            session.id != id
+                && session.parent_id.is_none()
+                && session.side_of.is_none()
+                && session.state != SessionState::Archived
+        });
+        Ok(sessions)
+    }
+
     fn list(&self, ctx: &ToolContext) -> ToolOutput {
-        let sessions = match self.services.store.sessions(false) {
-            Ok(sessions) => sessions,
+        let mut others = match self.others(&ctx.session_id) {
+            Ok(others) => others,
             Err(error) => return ToolOutput::error(format!("could not list sessions: {error}")),
         };
-        let mut others: Vec<SessionInfo> = sessions
-            .into_iter()
-            .filter(|session| {
-                session.id != ctx.session_id
-                    && session.parent_id.is_none()
-                    && session.side_of.is_none()
-                    && session.state != SessionState::Archived
-            })
-            .collect();
         others.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         let total = others.len();
         others.truncate(LIST_LIMIT);

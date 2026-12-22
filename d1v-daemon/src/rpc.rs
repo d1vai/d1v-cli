@@ -115,6 +115,7 @@ pub struct Rpc {
     /// For the user's own slash commands; `None` lists project commands only.
     pub user_home: Option<std::path::PathBuf>,
     pub mcp: Arc<crate::mcp::Mcp>,
+    pub(crate) agent_tools: Arc<crate::agent_tools::AgentTools>,
 }
 
 /// Longest title of a side session, taken from its question.
@@ -177,6 +178,8 @@ const DISPATCHED: &[&str] = &[
     methods::MCP_SET_ENABLED,
     methods::MCP_APPROVE,
     methods::MCP_REVOKE,
+    methods::AGENT_TOOLS_LIST,
+    methods::AGENT_TOOLS_CALL,
 ];
 
 /// The methods this daemon dispatches, sorted, as sent in `hello`.
@@ -982,6 +985,8 @@ impl Rpc {
                 self.mcp.revoke(&parse(params)?)?;
                 reply(json!({}))
             }
+            methods::AGENT_TOOLS_LIST => self.agent_tools.list(&params),
+            methods::AGENT_TOOLS_CALL => self.agent_tools.call(params, &conn.closed).await,
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
     }

@@ -7,6 +7,7 @@
 //! The server reads the user's own model providers and their API keys itself. For the plans of
 //! a Z.ai or BigModel account it asks its host for the sign-in instead. That would mean reading
 //! ZCode's credentials, so it is refused, and such models are not offered.
+use crate::whole::{Dialect, Frames};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -50,13 +51,6 @@ pub fn serve(command: &mut Command, bin: &Path) {
     command.args(["app-server", "--stdio"]);
 }
 
-/// Frames to pass on after one has been translated.
-#[derive(Debug, Default, PartialEq)]
-pub struct Frames {
-    pub to_agent: Vec<Value>,
-    pub to_client: Vec<Value>,
-}
-
 /// One connection's translation.
 #[derive(Default)]
 pub struct Bridge {
@@ -78,9 +72,8 @@ enum Waiting {
     Prompt,
 }
 
-impl Bridge {
-    /// A frame for the agent.
-    pub fn outgoing(&mut self, frame: Value) -> Frames {
+impl Dialect for Bridge {
+    fn outgoing(&mut self, frame: Value) -> Frames {
         let mut out = Frames::default();
         let id = &frame["id"];
         let params = &frame["params"];
@@ -163,14 +156,7 @@ impl Bridge {
         out
     }
 
-    fn wait(&mut self, id: &Value, what: Waiting) {
-        if let Some(id) = id.as_u64() {
-            self.waiting.insert(id, what);
-        }
-    }
-
-    /// A frame from the agent.
-    pub fn incoming(&mut self, frame: Value) -> Frames {
+    fn incoming(&mut self, frame: Value) -> Frames {
         let mut out = Frames::default();
         let id = frame["id"].clone();
         let Some(method) = frame["method"].as_str() else {
@@ -240,6 +226,14 @@ impl Bridge {
             _ => {}
         }
         out
+    }
+}
+
+impl Bridge {
+    fn wait(&mut self, id: &Value, what: Waiting) {
+        if let Some(id) = id.as_u64() {
+            self.waiting.insert(id, what);
+        }
     }
 
     /// The session's state after it was created or resumed.

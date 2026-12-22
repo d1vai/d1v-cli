@@ -10,8 +10,10 @@
 //! permission for goes through D1V's approvals. D1V's prompt and tools are not sent, and the
 //! agent's credentials are never read.
 use crate::{
+    agent_tools::{AgentTools, Lending},
     local_agents::{binary, command},
-    zcode::{Bridge, Frames},
+    turn_files::{Edit, Looks, Start, TurnFiles},
+    whole::{Dialect, Frames, Launch},
 };
 use async_trait::async_trait;
 use d1v_core::{
@@ -25,7 +27,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -43,6 +45,11 @@ pub enum Kind {
     DeepSeek,
     MiniMax,
     ZCode,
+    Copilot,
+    CodeBuddy,
+    OpenCode,
+    Claude,
+    Codex,
 }
 
 impl Kind {
@@ -52,6 +59,11 @@ impl Kind {
             "dsh" => Some(Self::DeepSeek),
             "mcode" => Some(Self::MiniMax),
             "zcode" => Some(Self::ZCode),
+            "copilot" => Some(Self::Copilot),
+            "codebuddy" => Some(Self::CodeBuddy),
+            "opencode" => Some(Self::OpenCode),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
             _ => None,
         }
     }
@@ -67,6 +79,11 @@ impl Kind {
             Self::DeepSeek => "dsh",
             Self::MiniMax => "mcode",
             Self::ZCode => "zcode",
+            Self::Copilot => "copilot",
+            Self::CodeBuddy => "codebuddy",
+            Self::OpenCode => "opencode",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
         }
     }
 
@@ -77,6 +94,11 @@ impl Kind {
             Self::DeepSeek => "DeepSeek Harness",
             Self::MiniMax => "MiniMax Code",
             Self::ZCode => "ZCode",
+            Self::Copilot => "GitHub Copilot",
+            Self::CodeBuddy => "CodeBuddy",
+            Self::OpenCode => "OpenCode",
+            Self::Claude => "Claude Code",
+            Self::Codex => "Codex",
         }
     }
 
@@ -99,7 +121,12 @@ impl Kind {
         let message = error["message"].as_str().unwrap_or_default().to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
         let name = self.name();
-        if message == crate::zcode::ACCOUNT_PLAN {
+        // One of ours: a translation has found the reason.
+        if let Some(words) = error["d1v"].as_str() {
+            LlmError::Unreachable(words.into())
+        } else if let Some(words) = crate::codex::words(&message) {
+            LlmError::Unreachable(words.into())
+        } else if message == crate::zcode::ACCOUNT_PLAN {
             LlmError::Unreachable(
                 "ZCode's account plans only work in ZCode itself. Add an API key under Settings, \
                  Models in ZCode, and select one of its models."
@@ -149,6 +176,7 @@ pub struct Host {
     pub approver: Arc<dyn Approver>,
     /// The folder of the files that say which conversation of an agent continues which session.
     pub conversations: PathBuf,
+    pub tools: Arc<AgentTools>,
 }
 
 /// The daemon's model routes, with sessions of these agents sent to [`Host`].
@@ -165,14 +193,20 @@ impl ModelResolver for Routes {
         };
         let bin =
             binary(kind.id()).ok_or_else(|| CoreError::NotFound(format!("{} CLI", kind.name())))?;
+        let mut session = session.clone();
+        // A side chat only talks about the work; it changes nothing.
+        if session.side_of.is_some() {
+            session.preset = PermissionPreset::ReadOnly;
+        }
+        let model = session.model.clone();
         Ok(ResolvedModel {
             client: Arc::new(WholeAgent {
                 kind,
                 bin,
-                session: session.clone(),
+                session,
                 host: self.host.clone(),
             }),
-            model: session.model.clone(),
+            model,
             // Unknown to D1V on purpose: the agent compacts its own conversation.
             context_window: 0,
             max_output_tokens: 8192,
@@ -224,6 +258,11 @@ impl LlmClient for WholeAgent {
                 _ => None,
             })
             .ok_or_else(failed)?;
+        // Until this request ends, however it does.
+        let lending = self.host.tools.offer(&self.session, &turn_id);
+        // Read while the agent starts, which takes longer.
+        let cwd = PathBuf::from(&self.session.cwd);
+        let start = AbortOnDrop(tokio::spawn(async move { Start::take(&cwd).await }));
         let mut turn = Turn {
             kind: self.kind,
             session: &self.session,
@@ -236,6 +275,9 @@ impl LlmClient for WholeAgent {
             calls: vec![],
             seen: HashSet::new(),
             aliases: HashMap::new(),
+            refused: false,
+            lending: &lending,
+            files: TurnFiles::new(&self.session.cwd),
         };
         LOGGED.lock().unwrap().insert(self.session.id.clone(), 0);
         let users = user_texts(&request.messages);
@@ -248,27 +290,36 @@ impl LlmClient for WholeAgent {
         let setup = tokio::time::timeout(SETUP_TIMEOUT, async {
             let cwd = Path::new(&self.session.cwd);
             let preset = self.session.preset;
-            let mut process = Process::start(self.kind, &self.bin, cwd, preset, None)?;
-            let about = process
-                .call(
-                    "initialize",
-                    json!({"protocolVersion":1,"clientCapabilities":{}}),
-                )
-                .await?;
-            let blind = about["agentCapabilities"]["promptCapabilities"]["image"] == false;
+            let tools = lending.servers();
+            let mut launch = Launch {
+                cwd,
+                preset,
+                aside: None,
+                model: &request.model,
+                resume: resumable,
+                tools,
+            };
+            let mut process = Process::start(self.kind, &self.bin, &launch)?;
+            let mut about = process.initialize().await?;
             let mut resumed = false;
             if let Some(id) = resumable {
-                let params = json!({"sessionId":id,"cwd":self.session.cwd,"mcpServers":[]});
+                let params = json!({"sessionId":id,"cwd":self.session.cwd,"mcpServers":tools});
                 if process.call("session/resume", params).await.is_ok() {
                     process.session = id.into();
                     resumed = true;
                 }
             }
             if !resumed {
-                let params = json!({"cwd":self.session.cwd,"mcpServers":[]});
+                // Which conversation it holds was settled when it started.
+                if self.kind == Kind::Claude && launch.resume.take().is_some() {
+                    process = Process::start(self.kind, &self.bin, &launch)?;
+                    about = process.initialize().await?;
+                }
+                let params = json!({"cwd":self.session.cwd,"mcpServers":tools});
                 let new = process.call("session/new", params).await?;
                 process.session = new["sessionId"].as_str().ok_or_else(failed)?.into();
             }
+            let blind = about["agentCapabilities"]["promptCapabilities"]["image"] == false;
             let id = process.session.clone();
             if self.kind == Kind::MiniMax {
                 process.ask_first(preset).await?;
@@ -284,6 +335,11 @@ impl LlmClient for WholeAgent {
                 (Kind::ZCode, PermissionPreset::AcceptEdits) => Some("edit"),
                 (Kind::ZCode, PermissionPreset::FullAccess) => Some("yolo"),
                 (Kind::ZCode, _) => Some("build"),
+                (Kind::Copilot, preset) => crate::copilot::mode(preset),
+                (Kind::CodeBuddy, preset) => crate::codebuddy::mode(preset),
+                (Kind::OpenCode, preset) => crate::opencode::mode(preset),
+                // Theirs are set when they start, too.
+                (Kind::Claude | Kind::Codex, _) => None,
                 _ => Some("default"),
             };
             if let Some(mode) = mode {
@@ -294,6 +350,10 @@ impl LlmClient for WholeAgent {
         });
         let (mut process, resumed, blind) = setup.await.map_err(|_| failed())??;
 
+        // In a huge folder the turn does without: only what is seen before an edit counts then.
+        if let Ok(Ok(start)) = tokio::time::timeout(START_LIMIT, start).await {
+            turn.files.start = start;
+        }
         let mut prompt = prompt(&request.messages, if resumed { known } else { 0 });
         if blind && prompt.iter().any(|part| part["type"] == "image") {
             return Err(LlmError::Unreachable(format!(
@@ -305,14 +365,40 @@ impl LlmClient for WholeAgent {
         // must not be asked again with the next message.
         self.save(&process.session, &users);
         let mut usage = Usage::default();
+        let mut resumed_after_refusal = 0;
         loop {
-            let (stop, used, feedback) = turn.run(&mut process, prompt).await?;
+            let ended = tokio::select! {
+                ended = turn.run(&mut process, prompt) => Ok(ended?),
+                call = lending.declined() => Err(call),
+            };
+            let (stop, used, feedback) = match ended {
+                Ok(ended) => ended,
+                Err(call) => {
+                    turn.decline(&call);
+                    return Err(LlmError::Cancelled);
+                }
+            };
             usage.input_tokens += used.input_tokens;
             usage.output_tokens += used.output_tokens;
             usage.cached_tokens += used.cached_tokens;
             // What the user wrote with a refusal continues the same conversation.
             if let Some(feedback) = feedback {
                 prompt = vec![json!({"type":"text","text":feedback})];
+                continue;
+            }
+            if stop == "cancelled" && std::mem::take(&mut turn.refused) {
+                resumed_after_refusal += 1;
+                if resumed_after_refusal > 3 {
+                    break;
+                }
+                let why = match self.session.preset {
+                    PermissionPreset::ReadOnly => "This session is read-only",
+                    _ => "Nobody could be asked for permission",
+                };
+                let text = format!(
+                    "{why}, so that was not done. Go on without it, and say what is left undone."
+                );
+                prompt = vec![json!({"type":"text","text":text})];
                 continue;
             }
             match stop.as_str() {
@@ -322,7 +408,7 @@ impl LlmClient for WholeAgent {
                 _ => return Err(failed()),
             }
         }
-        turn.settle();
+        turn.settle().await;
         LOGGED.lock().unwrap().remove(&self.session.id);
         let text = std::mem::take(&mut turn.text);
         let reasoning = Some(std::mem::take(&mut turn.reasoning)).filter(|text| !text.is_empty());
@@ -339,6 +425,28 @@ impl LlmClient for WholeAgent {
             tool_calls: vec![],
             usage,
         })
+    }
+}
+
+/// How long the start of a turn waits, once the agent is ready, for what the folder holds.
+const START_LIMIT: Duration = Duration::from_secs(1);
+
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -553,15 +661,16 @@ pub async fn offer(id: &str) -> Offer {
 
 async fn ask(kind: Kind, bin: &Path) -> std::result::Result<Vec<(String, String)>, LlmError> {
     let folder = tempfile::tempdir().map_err(|_| kind.failed())?;
-    let mut process = Process::start(
-        kind,
-        bin,
-        folder.path(),
-        PermissionPreset::ReadOnly,
-        Some(folder.path()),
-    )?;
-    let params = json!({"protocolVersion":1,"clientCapabilities":{}});
-    process.call("initialize", params).await?;
+    let launch = Launch {
+        cwd: folder.path(),
+        preset: PermissionPreset::ReadOnly,
+        aside: Some(folder.path()),
+        model: "default",
+        resume: None,
+        tools: &[],
+    };
+    let mut process = Process::start(kind, bin, &launch)?;
+    process.initialize().await?;
     let params = json!({"cwd":folder.path(),"mcpServers":[]});
     let mut state = process.call("session/new", params).await?;
     process.session = state["sessionId"].as_str().unwrap_or_default().into();
@@ -591,29 +700,33 @@ struct Process {
     input: Option<ChildStdin>,
     output: Lines<BufReader<ChildStdout>>,
     /// For an agent with a protocol of its own, and the frames it has translated.
-    bridge: Option<Bridge>,
+    bridge: Option<Box<dyn Dialect>>,
     ready: VecDeque<Value>,
     session: String,
     last_id: u64,
 }
 
 impl Process {
-    /// `aside` is a folder for what the agent would keep: nobody continues that conversation.
-    fn start(
-        kind: Kind,
-        bin: &Path,
-        cwd: &Path,
-        preset: PermissionPreset,
-        aside: Option<&Path>,
-    ) -> std::result::Result<Self, LlmError> {
+    fn start(kind: Kind, bin: &Path, launch: &Launch) -> std::result::Result<Self, LlmError> {
         let failed = || kind.failed();
+        let preset = launch.preset;
         let mut command = command(bin);
-        match kind {
-            Kind::ZCode => crate::zcode::serve(&mut command, bin),
-            _ => {
-                command.args(kind.arguments());
+        // What speaks a protocol of its own is translated; the rest serve the shared one.
+        let bridge: Option<Box<dyn Dialect>> = match kind {
+            Kind::ZCode => {
+                crate::zcode::serve(&mut command, bin);
+                Some(Box::<crate::zcode::Bridge>::default())
             }
-        }
+            Kind::Claude => Some(crate::claude_code::serve(&mut command, launch)),
+            Kind::Codex => Some(crate::codex::serve(&mut command, launch)),
+            Kind::Copilot => Some(crate::copilot::serve(&mut command, launch)),
+            Kind::CodeBuddy => Some(crate::codebuddy::serve(&mut command, launch)),
+            Kind::OpenCode => Some(crate::opencode::serve(&mut command, launch)),
+            Kind::Antigravity | Kind::DeepSeek | Kind::MiniMax => {
+                command.args(kind.arguments());
+                None
+            }
+        };
         if kind == Kind::DeepSeek {
             // Its sandbox decides what needs permission: in `read-only`, every change does.
             command.env(
@@ -624,7 +737,7 @@ impl Process {
                     _ => "read-only",
                 },
             );
-            if let Some(aside) = aside {
+            if let Some(aside) = launch.aside {
                 let patch = aside.join("patch.yml");
                 let root = json!(aside.join("sessions"));
                 let text =
@@ -634,7 +747,7 @@ impl Process {
             }
         }
         let mut child = command
-            .current_dir(cwd)
+            .current_dir(launch.cwd)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -646,7 +759,7 @@ impl Process {
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().ok_or_else(failed)?).lines(),
             child: Some(child),
-            bridge: (kind == Kind::ZCode).then(Bridge::default),
+            bridge,
             ready: VecDeque::new(),
             session: String::new(),
             last_id: 0,
@@ -705,6 +818,11 @@ impl Process {
         }
     }
 
+    async fn initialize(&mut self) -> std::result::Result<Value, LlmError> {
+        let params = json!({"protocolVersion":1,"clientCapabilities":{}});
+        self.call("initialize", params).await
+    }
+
     /// A request outside a turn: nothing else is expected meanwhile.
     async fn call(&mut self, method: &str, params: Value) -> std::result::Result<Value, LlmError> {
         let id = self.request(method, params).await?;
@@ -728,6 +846,10 @@ impl Process {
             Kind::DeepSeek => (
                 "session/set_config_option",
                 json!({"sessionId":session,"configId":"model","value":model_value(id)}),
+            ),
+            Kind::OpenCode => (
+                "session/set_config_option",
+                json!({"sessionId":session,"configId":"model","value":id}),
             ),
             _ => (
                 "session/set_model",
@@ -783,13 +905,21 @@ impl Drop for Process {
         let mut cancel =
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}});
         if let Some(bridge) = &mut self.bridge {
-            cancel = bridge.outgoing(cancel).to_agent.remove(0);
+            let mut frames = bridge.outgoing(cancel).to_agent;
+            if frames.is_empty() {
+                // Nothing to stop: closing its input ends it.
+                cancel = Value::Null;
+            } else {
+                cancel = frames.remove(0);
+            }
         }
         // Without a runtime (the daemon is exiting) the child is killed right here.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _ = input.write_all(format!("{cancel}\n").as_bytes()).await;
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !cancel.is_null() {
+                    let _ = input.write_all(format!("{cancel}\n").as_bytes()).await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
                 drop(input);
                 let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             });
@@ -805,6 +935,12 @@ struct Call {
     asked: bool,
     started: bool,
     denied: bool,
+    /// The agent was told to go on; it need not say that it has begun.
+    allowed: bool,
+    /// One of D1V's own tools, which asks by itself.
+    own: bool,
+    /// What its files held before it.
+    looks: Looks,
 }
 
 /// One turn being written to the session's log. Dropping it closes the calls that
@@ -826,6 +962,10 @@ struct Turn<'a> {
     seen: HashSet<String>,
     /// Calls that go by another id in the log.
     aliases: HashMap<String, String>,
+    /// Something was refused without the user: some agents end their turn there.
+    refused: bool,
+    lending: &'a Lending,
+    files: TurnFiles,
 }
 
 type TurnEnd = (String, Usage, Option<String>);
@@ -896,7 +1036,25 @@ impl Turn<'_> {
                         continue;
                     }
                     let asked = self.asked(&params["toolCall"]).await;
-                    let (allowed, said, stop) = self.permission(&asked).await;
+                    // A question about a command or a file is never one about our tools, whatever
+                    // the call was called at first.
+                    let own = self.call(&asked).is_some_and(|call| {
+                        call.own
+                            && [&call.data, &params["toolCall"]].iter().all(|said| {
+                                said["name"] == "call_mcp_tool"
+                                    || call.data["name"] == "call_mcp_tool"
+                                    || !matches!(
+                                        said["kind"].as_str(),
+                                        Some("execute" | "edit" | "delete" | "move")
+                                    )
+                            })
+                    });
+                    let (allowed, said, stop) = if own {
+                        // D1V checks and asks when the call reaches it.
+                        (true, None, false)
+                    } else {
+                        self.permission(&asked).await
+                    };
                     let kind = if allowed { "allow_once" } else { "reject_once" };
                     let option = params["options"]
                         .as_array()
@@ -909,21 +1067,39 @@ impl Turn<'_> {
                         }
                         None => json!({"outcome":"cancelled"}),
                     };
+                    let mut result = json!({"outcome":outcome});
+                    // The protocol has no place of its own for what the user wrote.
+                    if let Some(said) = &said {
+                        result["_meta"] = json!({"feedback":said});
+                    }
                     let call = asked["toolCallId"].as_str();
                     if let Some(call) = self.calls.iter_mut().find(|c| Some(c.id.as_str()) == call)
                     {
                         call.denied = !allowed;
+                        call.allowed = allowed;
+                        // It may have changed while the user was thinking.
+                        if allowed && !call.own && changes_files(&call.data) {
+                            call.looks.clear();
+                            self.files.look(&call.data, &mut call.looks);
+                        }
                     }
                     process
-                        .write(
-                            json!({"jsonrpc":"2.0","id":frame["id"],"result":{"outcome":outcome}}),
-                        )
+                        .write(json!({"jsonrpc":"2.0","id":frame["id"],"result":result}))
                         .await?;
                     if stop {
                         return Err(LlmError::Cancelled);
                     }
-                    if said.is_some() {
+                    self.refused |= !allowed && said.is_none();
+                    // Claude Code has read it as the reason for the refusal.
+                    if said.is_some() && self.kind != Kind::Claude {
                         feedback = said;
+                        if self.kind == Kind::Copilot {
+                            // It would try another way before it hears what the user wrote.
+                            let params = json!({"sessionId":process.session});
+                            process
+                                .write(json!({"jsonrpc":"2.0","method":"session/cancel","params":params}))
+                                .await?;
+                        }
                     }
                 }
                 _ => process.decline(&frame).await?,
@@ -943,6 +1119,16 @@ impl Turn<'_> {
                 self.reasoning.push_str(chunk);
                 let _ = self.deltas.send((StreamChannel::Reasoning, chunk.into()));
             }
+            Some("plan") => {
+                let steps = update["entries"].as_array().into_iter().flatten();
+                let items = steps
+                    .filter_map(|step| serde_json::from_value(step.clone()).ok())
+                    .collect();
+                self.append(EventBody::Todo {
+                    turn_id: self.turn_id.clone(),
+                    items,
+                });
+            }
             // The first word on a call can also be its last.
             Some("tool_call" | "tool_call_update") => {
                 self.begin(update, false).await;
@@ -954,6 +1140,9 @@ impl Turn<'_> {
                 merge(&mut self.calls[index].data, update);
                 let status = update["status"].as_str().unwrap_or_default();
                 let ended = matches!(status, "completed" | "failed");
+                if !ended {
+                    self.look(index);
+                }
                 if (ended || status == "in_progress")
                     && !self.calls[index].started
                     && !self.calls[index].denied
@@ -966,7 +1155,9 @@ impl Turn<'_> {
                 }
                 if ended {
                     let call = self.calls.remove(index);
+                    let changed = self.changed(&call, status == "failed").await;
                     let (output, detail) = result(&call.data, &self.session.cwd);
+                    let detail = with_changed(detail, changed);
                     self.append(EventBody::ToolResult {
                         turn_id: self.turn_id.clone(),
                         call_id: call.id,
@@ -1025,7 +1216,9 @@ impl Turn<'_> {
             .lock()
             .unwrap()
             .insert(self.session.id.clone(), self.sent);
-        let (name, arguments) = card(call, &self.session.cwd, self.kind);
+        let own = self.lending.own(call);
+        let ours = own.is_some();
+        let (name, arguments) = own.unwrap_or_else(|| card(call, &self.session.cwd, self.kind));
         self.append(EventBody::ToolCall {
             turn_id: self.turn_id.clone(),
             call_id: id.into(),
@@ -1038,7 +1231,56 @@ impl Turn<'_> {
             asked,
             started: false,
             denied: false,
+            allowed: false,
+            own: ours,
+            looks: Looks::new(),
         });
+    }
+
+    fn call(&self, asked: &Value) -> Option<&Call> {
+        let id = asked["toolCallId"].as_str()?;
+        self.calls.iter().find(|call| call.id == id)
+    }
+
+    /// The user refused this call when D1V itself asked.
+    fn decline(&mut self, id: &str) {
+        if let Some(call) = self.calls.iter_mut().find(|call| call.id == id) {
+            call.denied = true;
+        }
+    }
+
+    /// Notes what the files of a call hold as soon as it names them.
+    fn look(&mut self, index: usize) {
+        let call = &mut self.calls[index];
+        if !call.own && changes_files(&call.data) {
+            self.files.look(&call.data, &mut call.looks);
+        }
+    }
+
+    /// Journals what a call did to files. `None` for one that does not edit.
+    async fn changed(&mut self, call: &Call, failed: bool) -> Option<Vec<String>> {
+        if call.own || call.denied || !changes_files(&call.data) {
+            return None;
+        }
+        let edit = Edit {
+            data: &call.data,
+            failed,
+            store: self.host.store.as_ref(),
+            session_id: &self.session.id,
+            turn_id: &self.turn_id,
+        };
+        let changed = self.files.finish(&edit, &call.looks).await;
+        let mut paths = vec![];
+        for (path, now) in changed {
+            // Calls announced together start from what this one left.
+            for other in &mut self.calls {
+                if let Some(look) = other.looks.get_mut(&path) {
+                    *look = Some(now.clone());
+                }
+            }
+            paths.push(d1v_tools::restore::display(&path));
+        }
+        Some(paths)
     }
 
     fn logged_id(&self, call: &Value) -> String {
@@ -1060,27 +1302,56 @@ impl Turn<'_> {
     }
 
     /// Closes what was allowed but never reported on, once the turn has ended well.
-    fn settle(&mut self) {
+    async fn settle(&mut self) {
         let (silent, open) = std::mem::take(&mut self.calls)
             .into_iter()
             .partition(|call: &Call| call.asked && !call.denied);
         self.calls = open;
         for call in silent {
+            let changed = self.changed(&call, false).await;
             self.append(EventBody::ToolResult {
                 turn_id: self.turn_id.clone(),
                 call_id: call.id,
                 status: ToolStatus::Ok,
                 output: String::new(),
-                detail: None,
+                detail: with_changed(None, changed),
             });
         }
+    }
+
+    /// Whether this is an edit that "accept edits" covers for an agent without such a mode of
+    /// its own: inside the session's folder, and not in Git's own files.
+    fn accepts(&self, call: &Value) -> bool {
+        let covered = |path: &str| {
+            let path = Path::new(path);
+            path.is_relative()
+                && path.components().all(|part| {
+                    matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git"))
+                        || part == Component::CurDir
+                })
+        };
+        let cwd = &self.session.cwd;
+        let mut paths: Vec<String> = call["locations"]
+            .as_array()
+            .into_iter()
+            .chain(call["content"].as_array())
+            .flatten()
+            .filter_map(|item| item["path"].as_str())
+            .map(|path| shown(path, cwd))
+            .collect();
+        paths.extend(path(call, cwd));
+        matches!(
+            self.kind,
+            Kind::Copilot | Kind::Codex | Kind::OpenCode | Kind::CodeBuddy
+        ) && !paths.is_empty()
+            && paths.iter().all(|path| covered(path))
     }
 
     /// Whether the agent may do what it asks, what the user wrote with a refusal, and
     /// whether the refusal ends the turn (one without a word does, as for D1V's own tools).
     async fn permission(&self, call: &Value) -> (bool, Option<String>, bool) {
         let kind = kind_of(call);
-        match rule(self.session.preset, kind) {
+        match rule(self.session.preset, kind, self.accepts(call)) {
             Rule::Allow => return (true, None, false),
             Rule::Refuse => return (false, None, false),
             Rule::Ask => {}
@@ -1144,6 +1415,16 @@ impl Drop for Turn<'_> {
     fn drop(&mut self) {
         LOGGED.lock().unwrap().remove(&self.session.id);
         for call in std::mem::take(&mut self.calls) {
+            if (call.started || call.allowed) && !call.denied {
+                let edit = Edit {
+                    data: &call.data,
+                    failed: true,
+                    store: self.host.store.as_ref(),
+                    session_id: &self.session.id,
+                    turn_id: &self.turn_id,
+                };
+                self.files.stopped(&edit, &call.looks);
+            }
             let (status, output) = if call.denied {
                 (ToolStatus::Denied, "The user declined this action.")
             } else {
@@ -1169,9 +1450,10 @@ enum Rule {
 
 /// The session's permission preset, applied to what the agent asks for. Rules the user has set
 /// in the agent itself come first: it does not ask about those.
-fn rule(preset: PermissionPreset, kind: &str) -> Rule {
+fn rule(preset: PermissionPreset, kind: &str, accepted: bool) -> Rule {
     match preset {
         PermissionPreset::FullAccess => Rule::Allow,
+        PermissionPreset::AcceptEdits if kind == "edit" && accepted => Rule::Allow,
         PermissionPreset::ReadOnly if !matches!(kind, "read" | "search" | "fetch" | "think") => {
             Rule::Refuse
         }
@@ -1180,7 +1462,7 @@ fn rule(preset: PermissionPreset, kind: &str) -> Rule {
 }
 
 /// A path as D1V shows it: relative inside the session's folder.
-fn shown(path: &str, cwd: &str) -> String {
+pub(crate) fn shown(path: &str, cwd: &str) -> String {
     // An agent may name the folder by its real path (`/private/tmp` for `/tmp`).
     let real = std::fs::canonicalize(cwd).unwrap_or_default();
     let path_ref = Path::new(path);
@@ -1229,6 +1511,21 @@ fn kind_of(call: &Value) -> &str {
             _ => "other",
         },
     }
+}
+
+/// Whether the files a call names are ones it writes.
+fn changes_files(call: &Value) -> bool {
+    matches!(kind_of(call), "edit" | "delete" | "move")
+}
+
+/// Adds the files a call changed to its result, for a rewind (`d1v_tools::restore`).
+fn with_changed(detail: Option<Value>, changed: Option<Vec<String>>) -> Option<Value> {
+    let Some(changed) = changed else {
+        return detail;
+    };
+    let mut detail = detail.unwrap_or_else(|| json!({}));
+    detail["changed"] = json!(changed);
+    Some(detail)
 }
 
 /// Adds what an update says to what is known.
@@ -1303,6 +1600,12 @@ fn diff(call: &Value, cwd: &str) -> Option<(String, String)> {
             && let Some(path) = item["path"].as_str()
         {
             let path = shown(path, cwd);
+            // Some report the patch itself, which also says where in the file it is.
+            if let Some(patch) = item["patch"].as_str() {
+                all.push_str(patch);
+                first.get_or_insert(path);
+                continue;
+            }
             let mut old = item["oldText"].as_str().unwrap_or_default().to_owned();
             let mut new = item["newText"].as_str().unwrap_or_default().to_owned();
             // Before an edit these are only the replaced words, not whole lines.
@@ -1446,11 +1749,13 @@ mod tests {
     #[test]
     fn presets_decide_before_the_user_is_asked() {
         use PermissionPreset::*;
-        assert_eq!(rule(FullAccess, "execute"), Rule::Allow);
-        assert_eq!(rule(ReadOnly, "edit"), Rule::Refuse);
-        assert_eq!(rule(ReadOnly, "read"), Rule::Ask);
-        assert_eq!(rule(Ask, "edit"), Rule::Ask);
-        assert_eq!(rule(AcceptEdits, "execute"), Rule::Ask);
+        assert_eq!(rule(FullAccess, "execute", false), Rule::Allow);
+        assert_eq!(rule(ReadOnly, "edit", false), Rule::Refuse);
+        assert_eq!(rule(ReadOnly, "read", false), Rule::Ask);
+        assert_eq!(rule(Ask, "edit", false), Rule::Ask);
+        assert_eq!(rule(AcceptEdits, "execute", false), Rule::Ask);
+        assert_eq!(rule(AcceptEdits, "edit", true), Rule::Allow);
+        assert_eq!(rule(AcceptEdits, "execute", true), Rule::Ask);
     }
 
     #[test]

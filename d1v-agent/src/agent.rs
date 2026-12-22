@@ -209,7 +209,7 @@ pub struct Agent {
     session_tools: OnceLock<Arc<dyn SessionTools>>,
 }
 
-enum Action {
+pub(crate) enum Action {
     /// Settled without running: parse errors, unknown tools, disabled tools, wrap_up.
     Done(ToolOutput),
     Local(Arc<dyn Tool>),
@@ -245,17 +245,17 @@ const PDF_UNSEEN_NOTE: &str =
     "\n[The current model cannot read PDF attachments, so this one is not attached.]";
 const IMAGE_UNSEEN_NOTE: &str = "\n[The current model cannot view pictures, so this one is not attached. Use the text tools (read the page, find elements) instead.]";
 
-struct Planned {
-    call_id: String,
-    name: String,
+pub(crate) struct Planned {
+    pub call_id: String,
+    pub name: String,
     /// The tool that ran instead of `name` (OC input repair: `bash` runs as `shell`).
-    alias_of: Option<&'static str>,
+    pub alias_of: Option<&'static str>,
     /// As the model wrote them (logged and used for the repeat check).
-    arguments: Value,
+    pub arguments: Value,
     /// After schema-guided repair: what the tool receives.
-    input: Value,
-    action: Action,
-    exclusive: bool,
+    pub input: Value,
+    pub action: Action,
+    pub exclusive: bool,
 }
 
 /// A call's result, `None` when it was not started because the step was stopping.
@@ -434,7 +434,7 @@ impl Agent {
         &self.tools
     }
 
-    fn tools_for(&self, side: bool) -> &ToolRegistry {
+    pub(crate) fn tools_for(&self, side: bool) -> &ToolRegistry {
         if side { &self.side_tools } else { &self.tools }
     }
 
@@ -1544,7 +1544,7 @@ impl Agent {
     /// `tool_output_max_bytes` bytes of the head, the full text saved to a file the
     /// model is pointed to. Results whose tool fitted them itself (a `truncated` key in
     /// the detail) are left alone.
-    fn cap_output(&self, mut output: ToolOutput) -> ToolOutput {
+    pub(crate) fn cap_output(&self, mut output: ToolOutput) -> ToolOutput {
         if output
             .detail
             .as_ref()
@@ -1693,20 +1693,23 @@ impl Agent {
     }
 
     async fn run_action(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
+        let mut output = self.act(ctx, call).await;
+        // A picture or PDF: kept with the recent ones and attached to the result for
+        // models that accept it.
+        if let Some(image) = output.image.take() {
+            output
+                .output
+                .push_str(if image.is_pdf() { PDF_NOTE } else { IMAGE_NOTE });
+            self.remember_image(&ctx.session_id, &call.call_id, image);
+        }
+        output
+    }
+
+    /// Runs a call behind its permission check. A picture stays in the output.
+    pub(crate) async fn act(&self, ctx: &ToolContext, call: &Planned) -> ToolOutput {
         match &call.action {
             Action::Done(output) => output.clone(),
-            Action::Local(tool) => {
-                let mut output = tool.call(ctx, call.input.clone()).await;
-                // A picture or PDF (read): kept with the recent ones and attached to the
-                // result for models that accept it, like the pictures of client tools.
-                if let Some(image) = output.image.take() {
-                    output
-                        .output
-                        .push_str(if image.is_pdf() { PDF_NOTE } else { IMAGE_NOTE });
-                    self.remember_image(&ctx.session_id, &call.call_id, image);
-                }
-                output
-            }
+            Action::Local(tool) => tool.call(ctx, call.input.clone()).await,
             Action::External { read_only } => {
                 if !read_only && let Err(refusal) = self.authorize_external(ctx, call).await {
                     return refusal;
@@ -1718,25 +1721,16 @@ impl Agent {
                 };
                 match self.services.external.call(request).await {
                     Ok(reply) => {
-                        let mut text = reply.output;
-                        if let Some(data) = reply.image {
-                            text.push_str(IMAGE_NOTE);
-                            self.remember_image(
-                                &ctx.session_id,
-                                &call.call_id,
-                                ImagePart {
-                                    media_type: reply
-                                        .image_mime
-                                        .unwrap_or_else(|| "image/png".to_string()),
-                                    data,
-                                },
-                            );
-                        }
-                        if reply.ok {
-                            ToolOutput::ok(text)
+                        let mut output = if reply.ok {
+                            ToolOutput::ok(reply.output)
                         } else {
-                            ToolOutput::error(text)
-                        }
+                            ToolOutput::error(reply.output)
+                        };
+                        output.image = reply.image.map(|data| ImagePart {
+                            media_type: reply.image_mime.unwrap_or_else(|| "image/png".to_string()),
+                            data,
+                        });
+                        output
                     }
                     Err(CoreError::Unavailable(message)) => ToolOutput::error(format!(
                         "tool \"{}\" is unavailable: {message}",

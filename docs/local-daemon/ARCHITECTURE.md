@@ -74,49 +74,62 @@ in through `/login`. D1V does not extract WorkBuddy credentials or query CodeBud
 Use Settings → Model Providers → Local agent usage to request a new snapshot.
 The D1V wallet remains in Account.
 
-D1V owns the conversation. Each CLI step receives the model-visible history
-(including earlier tool results) on stdin in a temporary directory. Switching
-providers therefore shares that context with the selected service. It replays the
-conversation for each step and can consume more quota than a persistent native
-session. It does not import external threads. Pictures go along to Claude Code,
-Codex, Copilot, OpenCode and CodeBuddy when the model is known to read them
-(`supports_images`); PDFs only to Claude Code. The CLI is a trusted local program
-running as the current user. Its output is buffered until completion.
+Every agent runs as the complete agent it is (`d1v-daemon/src/acp_agents.rs`). One D1V step is one
+whole turn of it: it works in the session's folder with its own prompt, tools, skills and
+conversation, D1V records what it does as `shell`, `edit`, `write` and `read` calls, and what it asks
+permission for becomes an approval under the session's preset. When nobody can answer, that is a
+refusal. D1V's prompt is not sent, credentials are never read, and the settings of the user and the
+project are never changed. Agents are not used for titles or compaction. A side chat is read-only.
 
-The agents' own tools are off, since they would run without D1V's approvals, and so are the
-tool servers and account connectors the user set up for them. How differs per agent and has
-changed between releases, so check it again when one is updated: Claude Code and CodeBuddy
-`--tools "" --strict-mcp-config`, Codex a read-only sandbox with its features and servers
-disabled, Copilot `--available-tools=` (without the `=` every tool is offered), OpenCode an
-`opencode.json` in the step's folder (version 2 runs in a background service that does not see
-our environment).
+The shared code speaks the Agent Client Protocol. Each agent has a file that says how it is started
+and what differs (`d1v-daemon/src/whole.rs` is the interface): `copilot.rs` (`copilot --acp`),
+`codebuddy.rs` (`codebuddy --acp`), `opencode.rs` (`opencode acp`), and with a protocol of their own
+that is translated `claude_code.rs` (`claude -p` with stream-json both ways), `codex.rs`
+(`codex app-server`) and `zcode.rs` (`zcode app-server --stdio`). Antigravity (`agy acp`), DeepSeek
+Harness (`dsh --profile acp`) and MiniMax Code (`mcode acp`) are in `acp_agents.rs` itself. Google's
+terms allow a third-party interface around the unmodified CLI over this protocol, and forbid using it
+as a bare model behind another agent's loop.
 
-D1V's tools are described in the prompt, and a model asks for one by ending its reply with
-`{"d1v_tool": name, "arguments": {...}}`. These go through the usual approval checks. Models
-drift from any form, so (`d1v-daemon/src/tool_text.rs`, `Cli::chat`):
+`<agent id>.json` in the daemon's folder maps sessions to the agents' conversations. After a switch of
+model provider or a rewind the agent is told what it has missed, or a new conversation starts from the
+transcript.
 
-- earlier requests are shown exactly in the form that is asked for, not escaped or renamed;
-- the forms models were trained on (`name`/`arguments`, `tool_calls`, `<tool_call>`, `<invoke>`)
-  are read too, for tools that exist;
-- after a request, anything that carries on the conversation (a result, the next request) was
-  made up and is dropped;
-- a finished reply ends with `{"d1v_done":true}`. One with neither a request nor that line, or
-  with a request that cannot be read, is asked about once.
+Ask means that a change or command is asked about before it happens. That differs per agent and has
+changed between releases, so check it on disk, not by what the agent says, when one is updated:
 
-Four agents are the exception and run as the complete agents they are, over the Agent Client
-Protocol (`d1v-daemon/src/acp_agents.rs`): Google Antigravity (`agent:antigravity`, `agy acp`),
-DeepSeek Harness (`agent:dsh`, `dsh --profile acp`), MiniMax Code (`agent:mcode`, `mcode acp`) and
-ZCode (`agent:zcode`, `zcode app-server --stdio`).
-Google's terms allow a third-party interface around the unmodified CLI over this protocol, and
-forbid using it as a bare model behind another agent's loop or using its credentials in other
-software; the others are open source and are driven through what they serve. So one step is one whole
-turn of the agent: it works in the session's folder with its own tools and keeps its own
-conversation, which `<agent id>.json` in the daemon's folder maps to the session. D1V's prompt and
-tools are not sent. Its tool calls are logged as `shell`, `edit`, `write` and `read` calls, and what
-it asks permission for becomes an approval under the session's preset (read-only refuses changes,
-full access allows them). Permission rules set in the agent itself come first. These agents are not
-used for titles or compaction, and files they change are not in the file journal, so a rewind does
-not restore them. Do not route them through `local_agents::Cli`.
+- Claude Code: `--permission-prompt-tool stdio`. Accept edits does not use its `acceptEdits` mode, which
+  also lets some file commands through. Read-only leaves only reading tools and turns off hooks,
+  subagents and the user's MCP servers. Rules and hooks in the user's own settings apply without a
+  question. Those of a project only in a folder the user has told Claude Code to trust, since `-p` does
+  not ask; its `CLAUDE.md` is passed on either way. Background tasks and schedules are off: the
+  process ends with the turn.
+- Codex: approval policy and sandbox are sent with every thread and turn. Except in full access, the
+  user's rules (`~/.codex/rules`), MCP servers set to `approve` and permission hooks are set aside, as
+  they would let commands run outside the sandbox without a question. A turn is refused where that
+  cannot be done: a trusted project with `.codex/rules`, or rules together with a sign-in kept in the
+  keychain.
+- Copilot: a hook of ours, loaded for the process only (`copilot-plugin/` in the daemon's folder), asks
+  even about what the user once allowed for good.
+- CodeBuddy: rules that everything has to be asked about, given when it starts.
+- OpenCode 2.5 or later: a background service does the work, so our environment does not reach it, and
+  `OPENCODE_CONFIG_CONTENT` loses against the project's settings. A policy file named by
+  `OPENCODE_CONFIG` (`opencode/` in the daemon's folder) does hold; nothing runs before it is in
+  effect. A policy in the user's global settings that allows tools cannot be overruled: such turns are
+  refused except in full access.
+- Plugins and hooks a project brings for Copilot, CodeBuddy and OpenCode are loaded by the CLI itself,
+  as when it is used in a terminal. Only open folders you trust.
+
+D1V lends the agents what only it has (`agent_tools.rs`): background tasks shown in D1V, other
+sessions, and the tools of connected clients such as the browser and the simulator. The agent starts
+`d1vd --agent-tools <file>` as an MCP server. The file, readable by this user only, holds a key for
+this session and this turn. Calls pass D1V's own permission check, so the agent's question about the
+same call is answered with yes and the user is asked once. Copilot gets no tools for other sessions:
+with more than a few it hides them all behind a search that its small models do not manage.
+
+Files an agent's edit tools change are in the file journal (`turn_files.rs`), so a rewind restores
+them. What a file held before comes from the moment the call was announced, the state at the start of
+the turn or the reported diff; where these do not settle it the file is skipped with
+`content_missing`. Changes by shell commands are only counted.
 
 - DeepSeek Harness decides by its sandbox what needs permission, set by `DSH_PERMISSION_MODE` when it
   starts: `read-only` for the ask and read-only presets, `workspace-write` for accept-edits (changes

@@ -272,13 +272,16 @@ pub trait GrantStore {
     fn revoke_grant(&self, id: &str) -> Result<()>;
 }
 
+/// In place of the hash of a content that was not seen. It is no hash, so no blob has it.
+pub const UNKNOWN_CONTENT: &str = "unknown";
+
 /// One file as it was before a turn first changed it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JournalEntry {
     pub session_id: SessionId,
     pub turn_id: TurnId,
     pub path: String,
-    /// `None` when the file did not exist.
+    /// `None` when the file did not exist. [`UNKNOWN_CONTENT`] when nobody knows.
     pub before_hash: Option<String>,
     /// Hash of what the tool wrote; `None` when the tool deleted the file.
     pub after_hash: Option<String>,
@@ -346,6 +349,17 @@ pub trait Journal {
         _before_mode: Option<u32>,
     ) -> Result<()> {
         self.record_change(session_id, turn_id, path, before, after)
+    }
+    /// [`Journal::record_change`] when it is not known what the file held before: a
+    /// restore leaves the file alone.
+    fn record_unknown(
+        &self,
+        _session_id: &str,
+        _turn_id: &str,
+        _path: &str,
+        _after: Option<&[u8]>,
+    ) -> Result<()> {
+        Err(no_restores())
     }
     /// Journals one file of a restore under the restore's id, before the file is
     /// touched. The blobs exist already. Called again for the same file it replaces

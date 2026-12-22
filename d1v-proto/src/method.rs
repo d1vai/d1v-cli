@@ -78,6 +78,12 @@ pub mod methods {
     pub const MCP_APPROVE: &str = "mcp.approve";
     /// Params: [`crate::McpServerRef`] with `cwd`; result: `{}`.
     pub const MCP_REVOKE: &str = "mcp.revoke";
+    /// For the server of D1V's own tools that a whole-turn agent starts, not for clients.
+    /// Params: `{key}`; result: `{tools: [ToolDescriptor]}`.
+    pub const AGENT_TOOLS_LIST: &str = "agent_tools.list";
+    /// Params: `{key, name, arguments, meta}`; result: `{ok, output, image?: {media_type, data}}`.
+    /// Closing the connection cancels the call.
+    pub const AGENT_TOOLS_CALL: &str = "agent_tools.call";
 }
 
 pub mod notifications {

@@ -14,6 +14,7 @@ pub mod deferred;
 pub mod effort;
 pub mod fork;
 pub mod history;
+pub mod lend;
 pub mod openai;
 pub mod prompt;
 pub mod repair;

@@ -22,7 +22,7 @@ use std::time::Duration;
 use d1v_core::{
     CoreError, EventLog, GrantStore, ImportRecord, Inbox, InboxItem, Journal, JournalEntry, Leases,
     MessageExtras, NewSession, Paths, RestoreIntent, RestoreItem, Result, SessionPatch,
-    SessionStore, TaskFilter, TaskRecord, TaskStore, new_id, now_ms,
+    SessionStore, TaskFilter, TaskRecord, TaskStore, UNKNOWN_CONTENT, new_id, now_ms,
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Grant, MessageSource, Millis, SessionId, SessionInfo, SessionState,
@@ -1809,6 +1809,45 @@ impl Journal for SqliteStore {
                         after_hash,
                         now_ms(),
                         before_mode
+                    ])
+                    .map_err(db)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn record_unknown(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        path: &str,
+        after: Option<&[u8]>,
+    ) -> Result<()> {
+        let after_hash = after.map(|bytes| self.put_blob(bytes)).transpose()?;
+        self.write(|tx| {
+            // Not what the last change left, so a row that is there is marked `foreign`.
+            let updated = tx
+                .prepare_cached(SQL_JOURNAL_UPDATE)
+                .map_err(db)?
+                .execute(params![
+                    after_hash,
+                    session_id,
+                    turn_id,
+                    path,
+                    UNKNOWN_CONTENT
+                ])
+                .map_err(db)?;
+            if updated == 0 {
+                tx.prepare_cached(SQL_JOURNAL_INSERT)
+                    .map_err(db)?
+                    .execute(params![
+                        session_id,
+                        turn_id,
+                        path,
+                        UNKNOWN_CONTENT,
+                        after_hash,
+                        now_ms(),
+                        None::<u32>
                     ])
                     .map_err(db)?;
             }

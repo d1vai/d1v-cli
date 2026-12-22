@@ -546,6 +546,22 @@ fn journal_first_before_wins() {
 }
 
 #[test]
+fn the_journal_says_when_a_content_was_not_seen() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.record_unknown("s", "t", "/p/a", Some(b"1")).unwrap();
+    store
+        .record_change("s", "t", "/p/b", Some(b"0"), Some(b"1"))
+        .unwrap();
+    store.record_unknown("s", "t", "/p/b", Some(b"2")).unwrap();
+    let rows = store.journal("s", None).unwrap();
+    assert_eq!(rows[0].before_hash.as_deref(), Some(UNKNOWN_CONTENT));
+    assert!(store.blob(UNKNOWN_CONTENT).is_err());
+    // The first content stays, but not for a restore: somebody else was in between.
+    assert_ne!(rows[1].before_hash.as_deref(), Some(UNKNOWN_CONTENT));
+    assert!(rows[1].foreign);
+}
+
+#[test]
 fn the_journal_notes_foreign_changes_modes_and_restores() {
     let store = SqliteStore::open_in_memory().unwrap();
     let record = |turn: &str, before: Option<&[u8]>, after: Option<&[u8]>, mode| {

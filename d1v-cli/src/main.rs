@@ -519,6 +519,10 @@ fn exit_with_parse_error(err: clap::Error, args: &[String]) -> ! {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Started by a coding agent of a session when this binary runs the daemon.
+    if std::env::args().nth(1).as_deref() == Some(d1v_daemon::AGENT_TOOLS_FLAG) {
+        d1v_daemon::serve_agent_tools().await;
+    }
     let (mut cli, base_url_override) = parse_cli();
     let _log = logging::init(cli.log_file.take(), cli.verbose).ok();
     i18n::init(locale_sources(cli.lang.as_deref()));

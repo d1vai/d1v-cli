@@ -2,9 +2,15 @@
 
 mod acp;
 mod acp_agents;
+mod acp_common;
+mod agent_tools;
 pub mod approvals;
 pub mod attachments;
+mod claude_code;
+mod codebuddy;
+mod codex;
 pub mod commands;
+mod copilot;
 pub mod env;
 pub mod external;
 pub mod files;
@@ -13,17 +19,20 @@ pub mod import;
 mod local_agents;
 pub mod mcp;
 pub mod models;
+mod opencode;
 pub mod restore;
 pub mod rpc;
 pub mod runner;
 pub mod server;
 mod sys;
 pub mod titles;
-mod tool_text;
+mod turn_files;
 mod usage;
+mod whole;
 pub mod worktree;
 mod zcode;
 
+pub use agent_tools::{FLAG as AGENT_TOOLS_FLAG, serve as serve_agent_tools};
 /// The transport clients use to reach the daemon (`connect`, the endpoint halves).
 pub use d1v_core::ipc;
 
@@ -195,6 +204,7 @@ impl Daemon {
             inner: hub.clone(),
             titles: titles.clone(),
         });
+        let agent_tools = agent_tools::AgentTools::new(&paths, store.clone(), approvals.clone());
         let services = Services {
             store: store.clone(),
             sink: sink.clone(),
@@ -207,6 +217,7 @@ impl Daemon {
                     sink,
                     approver: approvals.clone(),
                     conversations: paths.root.clone(),
+                    tools: agent_tools.clone(),
                 },
             }),
             external: externals.clone(),
@@ -229,6 +240,7 @@ impl Daemon {
         let agent = Agent::new(services.clone(), tools, agent_config);
         let mcp = mcp::Mcp::new(services.clone(), &paths, config.mcp.clone());
         agent.set_session_tools(mcp.clone());
+        agent_tools.set_agent(&agent);
 
         // A session that was mid-turn when the daemon died is not resumed: it is marked
         // interrupted and its unfinished tool calls are closed.
@@ -260,6 +272,7 @@ impl Daemon {
             files: files::FileIndex::new(),
             user_home: config.user_home.clone(),
             mcp,
+            agent_tools,
         });
         let listener = server::bind(&paths.endpoint())?;
         let stop = CancellationToken::new();
@@ -318,12 +331,9 @@ pub fn request_stop(paths: &Paths) -> anyhow::Result<bool> {
 pub async fn run(config: DaemonConfig) -> anyhow::Result<()> {
     sys::prepare_process();
     // Windows: the stop event exists before the pipe, so a stop request sent as soon
-    // as the pipe appears is not lost. Unix: handlers as before, after the start.
-    #[cfg(windows)]
+    // as the pipe appears is not lost. Unix: likewise for SIGTERM and the socket.
     let mut stop = sys::StopRequests::new(&config.paths)?;
     let daemon = Daemon::start(config).await?;
-    #[cfg(not(windows))]
-    let mut stop = sys::StopRequests::new(&daemon.paths)?;
     stop.wait().await;
     daemon.shutdown(false).await;
     Ok(())

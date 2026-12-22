@@ -138,6 +138,25 @@ impl Approvals {
         }
     }
 
+    /// Takes a question back whose asker is gone and no longer waits for
+    /// [`Approver::request_with_feedback`].
+    pub fn withdraw(&self, approval_id: &str) {
+        let Some(entry) = self.pending.lock().unwrap().remove(approval_id) else {
+            return;
+        };
+        self.set_state(&entry.session_id, SessionState::Running);
+        self.log(
+            &entry.session_id,
+            &["main".to_string()],
+            EventBody::ApprovalResolved {
+                approval_id: approval_id.to_string(),
+                decision: Decision::Cancelled,
+                by: None,
+                feedback: None,
+            },
+        );
+    }
+
     fn set_state(&self, session_id: &str, state: SessionState) {
         let patch = SessionPatch {
             state: Some(state),

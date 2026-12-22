@@ -14,7 +14,7 @@
 //! [`plan`] only reads. [`apply`] does one file: check again, journal, then write.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -28,6 +28,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::{fsx, permissions::within};
+
+/// How the journal spells a path: see [`check_location`].
+pub use fsx::{display, mode_of, resolve};
 
 /// Tools that cannot change files without a trace: they only look, or journal what they
 /// change, or act on sessions and tasks. Anything else that is not the shell counts as
@@ -77,10 +80,26 @@ struct Call<'a> {
 }
 
 impl Call<'_> {
+    /// The files a call of a whole-turn agent changed, as its journal has them.
+    fn watched(&self) -> Option<Vec<&str>> {
+        let paths = self.detail?.get("changed")?.as_array()?;
+        paths.iter().map(Value::as_str).collect()
+    }
+
+    /// A finished edit that nobody journaled, by the path it names: one of a whole-turn agent
+    /// from before the daemon watched them. D1V's own tools name whole paths.
+    fn unjournaled(&self) -> Option<&str> {
+        let edits = matches!(self.name, "edit" | "write") && self.status == Some(ToolStatus::Ok);
+        let path = self.detail?.get("path")?.as_str()?;
+        (edits && self.watched().is_none() && !Path::new(path).is_absolute()).then_some(path)
+    }
+
     /// The files the call changed: `Some(paths)`, `None` when that is not known.
     fn changed(&self) -> Option<Vec<&str>> {
         match (self.name, self.status) {
             (_, Some(ToolStatus::Denied)) => Some(Vec::new()),
+            // A whole-turn agent's: the daemon watched what it did, also when it failed.
+            _ if self.watched().is_some() => self.watched(),
             ("edit" | "write", Some(ToolStatus::Error)) => Some(Vec::new()),
             // A patch that failed half way names what it had done in its text only.
             ("apply_patch", Some(ToolStatus::Error)) => {
@@ -183,7 +202,7 @@ pub fn plan(
         .collect();
     let mut editing: HashMap<&str, Vec<Edit<'_>>> = HashMap::new();
     for call in &calls {
-        if matches!(call.name, "edit" | "write" | "apply_patch") {
+        if matches!(call.name, "edit" | "write" | "apply_patch") || call.watched().is_some() {
             editing
                 .entry(call.turn)
                 .or_default()
@@ -243,6 +262,17 @@ pub fn plan(
             Err(skip) => out.report.skipped.push(skip.of(path)),
         }
     }
+    let lost: BTreeSet<String> = calls
+        .iter()
+        .filter(|call| call.end > through_seq)
+        .filter_map(Call::unjournaled)
+        .map(|path| fsx::display(&fsx::resolve(Path::new(path), &root)))
+        .filter(|path| rows.iter().all(|row| row.path != *path))
+        .collect();
+    for path in lost {
+        let skip = Skip::from(FileSkipReason::ContentMissing).of(&path);
+        out.report.skipped.push(skip);
+    }
     count_unrecorded(&mut out.report, events, &calls, tasks, through_seq);
     Ok(out)
 }
@@ -299,6 +329,7 @@ fn count_unrecorded(
             || !call.started
             || call.status == Some(ToolStatus::Denied)
             || ACCOUNTED.contains(&call.name)
+            || call.name != "shell" && call.watched().is_some()
         {
             continue;
         }
