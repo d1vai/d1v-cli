@@ -389,6 +389,7 @@ async fn drive(
         waiting: HashSet::new(),
         asked: HashMap::new(),
         stopping: None,
+        halted: false,
     };
     let limit = args.max_time.map(|limit| (Instant::now() + limit, limit));
     let end = follow.until_done(signals, limit).await;
@@ -581,6 +582,8 @@ struct Follow<'a> {
     asked: HashMap<String, Approval>,
     /// Why the turn is being interrupted, and until when to wait for it.
     stopping: Option<(Stop, Instant)>,
+    /// The daemon had nothing to interrupt. What it said before that may still be unread.
+    halted: bool,
 }
 
 impl Follow<'_> {
@@ -624,7 +627,13 @@ impl Follow<'_> {
                     None => return Err(Client::lost()),
                 },
             };
-            if done {
+            let read = self.halted && !self.running && self.client.kept.is_empty();
+            if done || read {
+                if self.stopping.is_some() {
+                    // The word of a subagent's start can have been on its way when the run
+                    // was stopped. It comes before the end of the turn: all are known now.
+                    self.stop_subagents().await?;
+                }
                 return self.end();
             }
         }
@@ -653,7 +662,8 @@ impl Follow<'_> {
             .await?;
         let interrupted = reply.is_ok_and(|reply| reply["interrupted"] == true);
         // Between two turns there may be nothing to interrupt.
-        Ok(self.taken && !self.running && !interrupted)
+        self.halted = self.taken && !interrupted;
+        Ok(false)
     }
 
     /// Stops the subagents this run started, and withdraws results on their way, so
