@@ -876,6 +876,8 @@ impl Agent {
         // The session's events read so far; see `history`.
         let mut log: Vec<Event> = Vec::new();
 
+        let mut reminded = false;
+
         loop {
             if run.cancel.is_cancelled() {
                 result.outcome = TurnOutcome::Interrupted;
@@ -1357,6 +1359,31 @@ impl Agent {
                         .as_ref()
                         .is_some_and(|detail| detail.get("question").is_some())
             });
+            // Some models write a call out as text and stop, which would end the task half
+            // done. It is not run from the text; the model is asked, once, to call it.
+            if response.tool_calls.is_empty()
+                && !reminded
+                && !truncated
+                && !filtered
+                && let Some(name) = written_call(&response.text)
+                && run.tools.get(&name).is_some()
+            {
+                reminded = true;
+                self.append(
+                    &run.session_id,
+                    &run.path,
+                    EventBody::Message {
+                        source: MessageSource::System,
+                        text: format!(
+                            "Your reply wrote a call to \"{name}\" as text, so nothing ran. \
+                             Make the call with the tool interface."
+                        ),
+                        attachments: Vec::new(),
+                        mentions: Vec::new(),
+                    },
+                );
+                continue;
+            }
             if executed.is_empty() || asked || (only_wrap_up && run.is_main()) {
                 result.outcome = TurnOutcome::Completed;
                 return result;
@@ -2016,6 +2043,16 @@ fn add_usage(total: &mut Usage, step: &Usage) {
     total.input_tokens += step.input_tokens;
     total.output_tokens += step.output_tokens;
     total.cached_tokens += step.cached_tokens;
+}
+
+/// The tool a reply ends by calling in plain text, `{"name":…,"arguments":{…}}`. Only a
+/// reply that ends there counts, so an example inside a code block does not.
+fn written_call(text: &str) -> Option<String> {
+    let text = text.trim_end().trim_end_matches("</tool_call>").trim_end();
+    let call: Value = serde_json::from_str(&text[text.rfind("{\"name\"")?..]).ok()?;
+    let object = call.as_object()?;
+    (object.len() == 2 && object.get("arguments")?.is_object())
+        .then(|| object.get("name")?.as_str().map(str::to_string))?
 }
 
 /// OC: empty arguments are `{}`; otherwise strict JSON, and it must be an object.

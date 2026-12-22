@@ -154,6 +154,31 @@ async fn plain_reply_turn() {
 }
 
 #[tokio::test]
+async fn a_call_written_as_text_is_asked_for_again_once() {
+    let written = "Let me look. {\"name\":\"shell\",\"arguments\":{\"command\":\"ls\"}}";
+    let harness = Harness::new(ScriptedLlm::new(vec![text(written), text(written)]));
+    harness.send("go");
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let tools = registry(vec![probe("shell", false, &log)]);
+    let agent = agent(&harness, tools, AgentConfig::default());
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+
+    // One reminder, then the reply stands; the text itself never runs.
+    let events = harness.main_events();
+    assert_eq!(harness.llm.requests().len(), 2);
+    assert!(results(&events).is_empty() && log.lock().unwrap().is_empty());
+    assert_eq!(
+        kinds(&events)
+            .iter()
+            .filter(|kind| **kind == "message")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn empty_inbox_appends_nothing() {
     let harness = Harness::new(ScriptedLlm::new(vec![]));
     let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
