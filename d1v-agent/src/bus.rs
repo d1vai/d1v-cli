@@ -567,7 +567,8 @@ impl SessionBus {
                 " You will receive a <session-idle session=\"{to}\"> notice when it next ends a turn."
             )
         } else {
-            String::new()
+            // Without this, models say they will report back when the other one is done.
+            " You will not be told when it finishes unless it writes back: if the user expects that from you, call again with only `to` and `notify_when_idle`.".into()
         };
         ToolOutput::ok(format!(
             "{opening}{follow} A reply, if it sends one, arrives as a <session-message from=\"{to}\"> message. Do not poll, sleep or wait for it; continue with other work or end your turn."

@@ -24,7 +24,7 @@ const READING: &str = "Read,Grep,Glob,WebFetch,WebSearch,TodoWrite,Skill";
 /// for the commands inside a skill.
 const CHANGING: &str = "Bash,PowerShell,Edit,MultiEdit,Write,NotebookEdit,Agent,Task,Workflow";
 /// These outlive the turn, which ends this process, or leave the session's folder.
-const ELSEWHERE: &str = "Monitor,ScheduleWakeup,EnterWorktree,ExitWorktree";
+const ELSEWHERE: &str = "Monitor,ScheduleWakeup,EnterWorktree,ExitWorktree,ListAgents";
 
 /// Sets up `command` to run Claude Code for the session.
 pub fn serve(command: &mut Command, launch: &Launch) -> Box<dyn Dialect> {
