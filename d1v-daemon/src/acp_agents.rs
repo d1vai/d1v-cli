@@ -1,14 +1,18 @@
 //! Agents that run as the complete agents they are, over the Agent Client Protocol: Google
-//! Antigravity, DeepSeek Harness and MiniMax Code.
+//! Antigravity, DeepSeek Harness, MiniMax Code and ZCode, whose own protocol [`crate::zcode`]
+//! translates.
 //!
 //! Google's terms allow a third-party interface around the unmodified `agy` through this
 //! protocol, and forbid using it as a bare model behind another agent's loop or using its
-//! credentials directly. The other two offer the protocol for programs that drive them. So,
+//! credentials directly. The others are open source and are driven through what they serve. So,
 //! unlike the other CLIs, one D1V step is one whole turn of the agent: it works in the session's
 //! folder with its own tools, D1V records what it does as the usual steps, and what it asks
 //! permission for goes through D1V's approvals. D1V's prompt and tools are not sent, and the
 //! agent's credentials are never read.
-use crate::local_agents::{binary, command};
+use crate::{
+    local_agents::{binary, command},
+    zcode::{Bridge, Frames},
+};
 use async_trait::async_trait;
 use d1v_core::{
     Approver, CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, EventSink,
@@ -20,7 +24,7 @@ use d1v_proto::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock, Mutex},
@@ -38,6 +42,7 @@ pub enum Kind {
     Antigravity,
     DeepSeek,
     MiniMax,
+    ZCode,
 }
 
 impl Kind {
@@ -46,6 +51,7 @@ impl Kind {
             "antigravity" => Some(Self::Antigravity),
             "dsh" => Some(Self::DeepSeek),
             "mcode" => Some(Self::MiniMax),
+            "zcode" => Some(Self::ZCode),
             _ => None,
         }
     }
@@ -60,6 +66,7 @@ impl Kind {
             Self::Antigravity => "antigravity",
             Self::DeepSeek => "dsh",
             Self::MiniMax => "mcode",
+            Self::ZCode => "zcode",
         }
     }
 
@@ -69,6 +76,7 @@ impl Kind {
             Self::Antigravity => "Antigravity",
             Self::DeepSeek => "DeepSeek Harness",
             Self::MiniMax => "MiniMax Code",
+            Self::ZCode => "ZCode",
         }
     }
 
@@ -91,7 +99,13 @@ impl Kind {
         let message = error["message"].as_str().unwrap_or_default().to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
         let name = self.name();
-        if error["code"] == -32000 || has(&["authentication", "sign in", "no api key"]) {
+        if message == crate::zcode::ACCOUNT_PLAN {
+            LlmError::Unreachable(
+                "ZCode's account plans only work in ZCode itself. Add an API key under Settings, \
+                 Models in ZCode, and select one of its models."
+                    .into(),
+            )
+        } else if error["code"] == -32000 || has(&["authentication", "sign in", "no api key"]) {
             LlmError::Unreachable(format!(
                 "{name} requires sign-in. Open Settings, Model Providers to sign in."
             ))
@@ -251,7 +265,10 @@ impl LlmClient for WholeAgent {
                 // Its permissions were set when it started.
                 (Kind::DeepSeek, _) => None,
                 (Kind::Antigravity, PermissionPreset::AcceptEdits) => Some("accept-edits"),
-                (Kind::MiniMax, PermissionPreset::ReadOnly) => Some("plan"),
+                (Kind::MiniMax | Kind::ZCode, PermissionPreset::ReadOnly) => Some("plan"),
+                (Kind::ZCode, PermissionPreset::AcceptEdits) => Some("edit"),
+                (Kind::ZCode, PermissionPreset::FullAccess) => Some("yolo"),
+                (Kind::ZCode, _) => Some("build"),
                 _ => Some("default"),
             };
             if let Some(mode) = mode {
@@ -503,6 +520,12 @@ pub async fn offer(id: &str) -> Offer {
     let (Some(kind), Some(bin)) = (Kind::of(id), binary(id)) else {
         return Offer::Unknown;
     };
+    // Never set up: starting it would only fill the user's home folder.
+    if kind == Kind::ZCode
+        && !d1v_core::home_dir().is_some_and(|home| crate::zcode::providers(&home).is_file())
+    {
+        return Offer::SignedOut;
+    }
     let key = format!("{id} {}", bin.display());
     // Held while asking, so that two readers ask once.
     let kept = LAST.lock().unwrap().entry(key).or_default().clone();
@@ -515,6 +538,8 @@ pub async fn offer(id: &str) -> Offer {
     let asked = tokio::time::timeout(Duration::from_secs(10), ask(kind, &bin)).await;
     let offer = match asked {
         Ok(Ok(models)) if !models.is_empty() => Offer::Models(models),
+        // It lists what there is a key for.
+        Ok(Ok(_)) if kind == Kind::ZCode => Offer::SignedOut,
         Ok(Err(error)) if error.to_string().contains("requires sign-in") => Offer::SignedOut,
         _ => return Offer::Unknown,
     };
@@ -561,6 +586,9 @@ struct Process {
     child: Option<Child>,
     input: Option<ChildStdin>,
     output: Lines<BufReader<ChildStdout>>,
+    /// For an agent with a protocol of its own, and the frames it has translated.
+    bridge: Option<Bridge>,
+    ready: VecDeque<Value>,
     session: String,
     last_id: u64,
 }
@@ -576,7 +604,12 @@ impl Process {
     ) -> std::result::Result<Self, LlmError> {
         let failed = || kind.failed();
         let mut command = command(bin);
-        command.args(kind.arguments());
+        match kind {
+            Kind::ZCode => crate::zcode::serve(&mut command, bin),
+            _ => {
+                command.args(kind.arguments());
+            }
+        }
         if kind == Kind::DeepSeek {
             // Its sandbox decides what needs permission: in `read-only`, every change does.
             command.env(
@@ -609,12 +642,30 @@ impl Process {
             input: child.stdin.take(),
             output: BufReader::new(child.stdout.take().ok_or_else(failed)?).lines(),
             child: Some(child),
+            bridge: (kind == Kind::ZCode).then(Bridge::default),
+            ready: VecDeque::new(),
             session: String::new(),
             last_id: 0,
         })
     }
 
     async fn write(&mut self, message: Value) -> std::result::Result<(), LlmError> {
+        let Some(bridge) = &mut self.bridge else {
+            return self.send(message).await;
+        };
+        let frames = bridge.outgoing(message);
+        self.pass(frames).await
+    }
+
+    async fn pass(&mut self, frames: Frames) -> std::result::Result<(), LlmError> {
+        self.ready.extend(frames.to_client);
+        for frame in frames.to_agent {
+            self.send(frame).await?;
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, message: Value) -> std::result::Result<(), LlmError> {
         let failed = || self.kind.failed();
         let input = self.input.as_mut().ok_or_else(failed)?;
         input
@@ -632,9 +683,22 @@ impl Process {
     }
 
     async fn read(&mut self) -> std::result::Result<Value, LlmError> {
-        let failed = || self.kind.failed();
-        let line = self.output.next_line().await.map_err(|_| failed())?;
-        serde_json::from_str(&line.ok_or_else(failed)?).map_err(|_| failed())
+        let kind = self.kind;
+        let failed = || kind.failed();
+        loop {
+            if let Some(frame) = self.ready.pop_front() {
+                return Ok(frame);
+            }
+            let line = self.output.next_line().await.map_err(|_| failed())?;
+            let frame = serde_json::from_str(&line.ok_or_else(failed)?).map_err(|_| failed())?;
+            match &mut self.bridge {
+                Some(bridge) => {
+                    let frames = bridge.incoming(frame);
+                    self.pass(frames).await?;
+                }
+                None => return Ok(frame),
+            }
+        }
     }
 
     /// A request outside a turn: nothing else is expected meanwhile.
@@ -687,8 +751,11 @@ impl Drop for Process {
         let (Some(mut child), Some(mut input)) = (self.child.take(), self.input.take()) else {
             return;
         };
-        let cancel =
+        let mut cancel =
             json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":self.session}});
+        if let Some(bridge) = &mut self.bridge {
+            cancel = bridge.outgoing(cancel).to_agent.remove(0);
+        }
         // Without a runtime (the daemon is exiting) the child is killed right here.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
@@ -1124,12 +1191,12 @@ fn tool(call: &Value) -> &str {
 fn kind_of(call: &Value) -> &str {
     match call["kind"].as_str() {
         Some(kind) if kind != "other" => kind,
-        _ => match tool(call) {
+        _ => match tool(call).to_ascii_lowercase().as_str() {
             "bash" | "pwsh" => "execute",
             "write" | "edit" | "apply_patch" => "edit",
             "read" | "read_image" => "read",
             "grep" | "glob" => "search",
-            "web_fetch" | "web_search" => "fetch",
+            "web_fetch" | "web_search" | "webfetch" | "websearch" => "fetch",
             _ => "other",
         },
     }

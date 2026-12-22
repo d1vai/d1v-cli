@@ -21,6 +21,7 @@ mod sys;
 pub mod titles;
 mod usage;
 pub mod worktree;
+mod zcode;
 
 /// The transport clients use to reach the daemon (`connect`, the endpoint halves).
 pub use d1v_core::ipc;

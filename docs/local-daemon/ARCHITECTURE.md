@@ -83,12 +83,13 @@ The CLI is a trusted local program running as the current user. D1V advertises i
 own tools in the prompt and routes structured tool requests through its usual
 approval checks. CLI output is buffered until completion.
 
-Three agents are the exception and run as the complete agents they are, over the Agent Client
+Four agents are the exception and run as the complete agents they are, over the Agent Client
 Protocol (`d1v-daemon/src/acp_agents.rs`): Google Antigravity (`agent:antigravity`, `agy acp`),
-DeepSeek Harness (`agent:dsh`, `dsh --profile acp`) and MiniMax Code (`agent:mcode`, `mcode acp`).
+DeepSeek Harness (`agent:dsh`, `dsh --profile acp`), MiniMax Code (`agent:mcode`, `mcode acp`) and
+ZCode (`agent:zcode`, `zcode app-server --stdio`).
 Google's terms allow a third-party interface around the unmodified CLI over this protocol, and
 forbid using it as a bare model behind another agent's loop or using its credentials in other
-software; the other two offer the protocol for programs that drive them. So one step is one whole
+software; the others are open source and are driven through what they serve. So one step is one whole
 turn of the agent: it works in the session's folder with its own tools and keeps its own
 conversation, which `<agent id>.json` in the daemon's folder maps to the session. D1V's prompt and
 tools are not sent. Its tool calls are logged as `shell`, `edit`, `write` and `read` calls, and what
@@ -105,7 +106,14 @@ not restore them. Do not route them through `local_agents::Cli`.
 - MiniMax Code has one permission setting for all its sessions. D1V does not change it, and refuses to
   start a session that should ask while that setting asks nothing. Questions with several answers
   arrive as requests for permission and are declined, never answered for the user.
-- Neither has a way to read its limits, so `usage.list` only says whether it is signed in.
+- ZCode has a protocol of its own, which its desktop app drives and which can change with a release.
+  `d1v-daemon/src/zcode.rs` renames its frames to those of the Agent Client Protocol; written against
+  CLI 0.18.4 (app 4.2.1). The CLI inside the app is used, run by the app's own executable. The modes
+  are `build` (ask), `edit`, `plan` (read-only) and `yolo` (full access). It reads the user's model
+  providers and their API keys itself. For the plans of a Z.ai or BigModel account it asks its host
+  for the sign-in, which D1V refuses instead of reading ZCode's credentials, so only models with an
+  API key work. It is not started while no model provider was ever set up.
+- None of these three has a way to read its limits, so `usage.list` only says whether it is signed in.
 
 | RPC | Example parameters | Effect |
 | --- | --- | --- |

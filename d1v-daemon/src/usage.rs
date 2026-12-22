@@ -730,7 +730,7 @@ fn antigravity_windows(answer: &Value) -> Vec<Value> {
 }
 
 pub async fn list() -> Value {
-    let (a, b, c, d, e, f, g, h) = tokio::join!(
+    let (a, b, c, d, e, f, g, h, i) = tokio::join!(
         codex(),
         fetch("claude", AGENTS[1].1),
         fetch("copilot", AGENTS[2].1),
@@ -738,9 +738,10 @@ pub async fn list() -> Value {
         codebuddy(),
         antigravity(),
         signed_in("dsh", AGENTS[6].1),
-        signed_in("mcode", AGENTS[7].1)
+        signed_in("mcode", AGENTS[7].1),
+        signed_in("zcode", AGENTS[8].1)
     );
-    let mut providers = [a, b, c, d, e, f, g, h];
+    let mut providers = [a, b, c, d, e, f, g, h, i];
     for row in &mut providers {
         let id = row["id"].as_str().unwrap_or_default();
         if let Some(dir) = crate::local_agents::command_dir(id) {

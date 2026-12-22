@@ -301,6 +301,44 @@ while read -r line; do
 done
 "#;
 
+/// Speaks ZCode's own protocol: the turn's end is an event, and every option of a request for
+/// permission brings the answer to give. `$HOME/plan` asks for the sign-in of an account.
+#[cfg(target_os = "macos")]
+const ZCODE: &str = r#"#!/bin/sh
+case "$*" in *"/Resources/glm/zcode.cjs app-server --stdio") ;; *) exit 1;; esac
+[ "$ELECTRON_RUN_AS_NODE" = 1 ] && [ -n "$ZCODE_BUILTIN_PROVIDER_CONFIG_FILE" ] || exit 1
+say() { printf '%s\n' "$1"; }
+event() { say '{"method":"session/event","params":{"sessionId":"conv","type":"'"$1"'","payload":'"$2"'}}'; }
+model='{"ref":{"providerId":"mine","modelId":"glm"},"label":"GLM","providerLabel":"Mine","reasoning":{"levels":[{"value":"low"}],"defaultLevel":"low"}}'
+[ -e "$HOME/empty" ] && model=
+while read -r line; do
+  printf '%s\n' "$line" >> "$HOME/frames"
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"session/create"'*|*'"session/resume"'*)
+      say '{"id":"s1","method":"session/requestRuntimePreferences","params":{"sessionId":"conv"}}'
+      read -r answer; printf '%s\n' "$answer" >> "$HOME/frames"
+      say '{"id":'$id',"result":{"session":{"sessionId":"conv"},"settings":{"model":{"available":['"$model"']}}}}';;
+    *'"session/send"'*)
+      say '{"id":'$id',"result":{"accepted":true}}'
+      if [ -e "$HOME/plan" ]; then
+        say '{"id":"h1","method":"interaction/requestProviderRuntimeHeaders","params":{"sessionId":"conv"}}'
+        read -r answer
+        event turn.failed '{"error":{"message":"no headers"}}'; continue
+      fi
+      event model.streaming '{"kind":"text_delta","delta":"Writing."}'
+      event model.streaming '{"kind":"tool_call","toolCallId":"t1","toolName":"Write","input":{"file_path":"a.txt","content":"hi\n"}}'
+      say '{"id":"p1","method":"interaction/requestPermission","params":{"sessionId":"conv","toolCallId":"t1","toolName":"Write","input":{"file_path":"a.txt","content":"hi\n"},"options":[{"optionId":"allow_once","kind":"allow_once","response":{"decision":"allow","reason":"once"}},{"optionId":"allow_project","kind":"allow_always","response":{"decision":"allow","reason":"always"}},{"optionId":"deny","kind":"deny","response":{"decision":"deny","reason":"no"}}]}}'
+      read -r answer; printf '%s\n' "$answer" >> "$HOME/answers"
+      event tool.updated '{"kind":"started","toolCallId":"t1","toolName":"Write"}'
+      event tool.updated '{"kind":"result","toolCallId":"t1","result":{"success":true,"content":"Created"}}'
+      event model.streaming '{"kind":"text_delta","delta":"Done."}'
+      event turn.completed '{"resultType":"success","usage":{"inputTokens":50,"outputTokens":25,"cacheReadTokens":10}}';;
+    *'"id":'*) say '{"id":'$id',"result":{}}';;
+  esac
+done
+"#;
+
 /// A daemon with one fake agent, a connection for calls and the path of its socket.
 struct Fixture {
     home: tempfile::TempDir,
@@ -319,11 +357,19 @@ impl Drop for Fixture {
 impl Fixture {
     fn new(name: &str, script: &str) -> Self {
         let home = tempfile::tempdir_in("/tmp").unwrap();
-        let bin = home.path().join(".local/bin");
+        let bin = home.path().join(match name {
+            "ZCode" => "Applications/ZCode.app/Contents/MacOS",
+            _ => ".local/bin",
+        });
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(home.path().join("work")).unwrap();
         fs::write(bin.join(name), script).unwrap();
         fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        if name == "ZCode" {
+            let config = home.path().join(".zcode/v2");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(config.join("provider_config.json"), "{}").unwrap();
+        }
         let root = home.path().join("local");
         let daemon = Command::new(env!("CARGO_BIN_EXE_d1vd"))
             .env_clear()
@@ -516,4 +562,56 @@ fn an_agent_without_a_sign_in_says_so() {
     let mut test = Fixture::new("mcode", MCODE);
     test.touch("out");
     assert_eq!(test.agent("mcode").1["status"], "no_credentials");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zcode_asks_through_us() {
+    let mut test = Fixture::new("ZCode", ZCODE);
+    let (models, usage) = test.agent("zcode");
+    assert_eq!(models["models"][0]["id"], "mine/glm");
+    assert_eq!(models["models"].as_array().unwrap().len(), 1);
+    assert_eq!(usage["status"], "signed_in");
+
+    let id = test.session("zcode", "mine/glm", "ask");
+    let mut watcher = Fixture::connect(&test.path);
+    call(&mut watcher, "events.subscribe", json!({"session_id":id}));
+    test.call("sessions.send", json!({"session_id":id,"text":"write it"}));
+    let approval = test.wait(&id, "approval_requested", 1)[0]["approval"].clone();
+    assert_eq!(approval["tool"], "write");
+    assert_eq!(approval["subject"], "a.txt");
+    assert!(approval["diff"].as_str().unwrap().contains("+hi"));
+    let answer = json!({"session_id":id,"approval_id":approval["id"],"decision":"allow_once"});
+    test.call("approvals.respond", answer);
+    let ended = test.wait(&id, "turn_finished", 1)[0].clone();
+    assert_eq!(ended["outcome"], "completed");
+    assert_eq!(ended["usage"]["input_tokens"], 50);
+    assert_eq!(ended["usage"]["cached_tokens"], 10);
+    assert_eq!(test.wait(&id, "tool_call", 1).len(), 1);
+    assert_eq!(test.wait(&id, "tool_result", 1)[0]["status"], "ok");
+    // Once, not for the project: that would change the user's own ZCode.
+    assert!(test.read("answers").contains(r#""reason":"once""#));
+    let frames = test.read("frames");
+    assert!(frames.contains(r#""reasoningLevel":"low""#), "{frames}");
+    assert!(frames.contains(r#""mode":"build""#));
+    assert!(!frames.contains("jsonrpc"));
+
+    // A plan of an account needs ZCode's credentials, which are not read.
+    test.touch("plan");
+    test.call("sessions.send", json!({"session_id":id,"text":"again"}));
+    test.wait(&id, "turn_finished", 2);
+    assert!(test.read("frames").contains("session/resume"));
+    let events = test.events(&id);
+    assert!(
+        events.contains("account plans only work in ZCode"),
+        "{events}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn zcode_without_a_key_needs_one() {
+    let mut test = Fixture::new("ZCode", ZCODE);
+    test.touch("empty");
+    assert_eq!(test.agent("zcode").1["status"], "no_credentials");
 }

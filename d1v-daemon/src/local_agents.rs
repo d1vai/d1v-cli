@@ -13,7 +13,7 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc::UnboundedSender};
 
-pub const AGENTS: [(&str, &str); 8] = [
+pub const AGENTS: [(&str, &str); 9] = [
     ("codex", "Codex · ChatGPT"),
     ("claude", "Claude Code"),
     ("copilot", "GitHub Copilot"),
@@ -22,6 +22,7 @@ pub const AGENTS: [(&str, &str); 8] = [
     ("antigravity", "Google Antigravity"),
     ("dsh", "DeepSeek Harness"),
     ("mcode", "MiniMax Code"),
+    ("zcode", "ZCode"),
 ];
 
 #[cfg(target_os = "macos")]
@@ -34,6 +35,13 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     }
     let name = if id == "antigravity" { "agy" } else { id };
     let home = d1v_core::home_dir()?;
+    // First: a `zcode` on PATH may only open the app.
+    #[cfg(target_os = "macos")]
+    if id == "zcode"
+        && let Some(app) = crate::zcode::app(&home)
+    {
+        return Some(app);
+    }
     // The Antigravity app keeps its own copy of the CLI in `.gemini/bin`.
     let mut dirs = vec![
         home.join(".local/bin"),
@@ -168,7 +176,7 @@ fn codex_app_dirs(home: &Path) -> Vec<PathBuf> {
 pub fn command_dir(id: &str) -> Option<PathBuf> {
     let dir = binary(id)?.parent()?.to_owned();
     #[cfg(target_os = "macos")]
-    if dir == Path::new(WORKBUDDY_CLI) {
+    if dir == Path::new(WORKBUDDY_CLI) || dir.ends_with("ZCode.app/Contents/MacOS") {
         return None;
     }
     Some(dir)
@@ -319,7 +327,7 @@ pub fn config(id: &str) -> PathBuf {
 }
 
 pub async fn catalog() -> Vec<ProviderModels> {
-    let (mut providers, claude, copilot, opencode, codebuddy, antigravity, dsh, mcode) = tokio::join!(
+    let (mut providers, claude, copilot, opencode, codebuddy, antigravity, dsh, mcode, zcode) = tokio::join!(
         catalog_for(Some("codex")),
         catalog_for(Some("claude")),
         catalog_for(Some("copilot")),
@@ -327,7 +335,8 @@ pub async fn catalog() -> Vec<ProviderModels> {
         catalog_for(Some("codebuddy")),
         catalog_for(Some("antigravity")),
         catalog_for(Some("dsh")),
-        catalog_for(Some("mcode"))
+        catalog_for(Some("mcode")),
+        catalog_for(Some("zcode"))
     );
     providers.extend(claude);
     providers.extend(copilot);
@@ -336,6 +345,7 @@ pub async fn catalog() -> Vec<ProviderModels> {
     providers.extend(antigravity);
     providers.extend(dsh);
     providers.extend(mcode);
+    providers.extend(zcode);
     providers
 }
 
@@ -363,7 +373,7 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 names.extend(models.iter().cloned());
                 models.into_iter().map(|(id, _)| id).collect()
             }
-            "dsh" | "mcode" => match crate::acp_agents::offer(id).await {
+            "dsh" | "mcode" | "zcode" => match crate::acp_agents::offer(id).await {
                 crate::acp_agents::Offer::Models(mut models) => {
                     models.retain(|(id, _)| valid(id));
                     names.extend(models.iter().cloned());
@@ -394,8 +404,8 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 entry
             })
             .collect();
-        // The default of DeepSeek Harness is a route that may have no key.
-        if !matches!(id, "opencode" | "dsh") {
+        // The default of DeepSeek Harness is a route that may have no key, and ZCode may have none.
+        if !matches!(id, "opencode" | "dsh" | "zcode") {
             models.insert(
                 0,
                 super::models::entry("default", Some(format!("{name} · Default"))),

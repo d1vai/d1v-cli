@@ -55,7 +55,7 @@ git diff | d1v agent run -p "Review this change" --provider agent:claude --model
 
 <p align="center">
   <kbd>Claude Code</kbd> &nbsp; <kbd>Codex</kbd> &nbsp; <kbd>GitHub Copilot</kbd> &nbsp; <kbd>OpenCode</kbd> &nbsp; <kbd>CodeBuddy</kbd> &nbsp;
-  <kbd>Google Antigravity</kbd> &nbsp; <kbd>DeepSeek Harness</kbd> &nbsp; <kbd>MiniMax Code</kbd> &nbsp;
+  <kbd>Google Antigravity</kbd> &nbsp; <kbd>DeepSeek Harness</kbd> &nbsp; <kbd>MiniMax Code</kbd> &nbsp; <kbd>ZCode</kbd> &nbsp;
   <kbd>Ollama</kbd> &nbsp; <kbd>LM Studio</kbd> &nbsp; <kbd>vLLM</kbd> &nbsp; <kbd>+ any OpenAI or Anthropic compatible endpoint</kbd>
 </p>
 
