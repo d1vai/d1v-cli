@@ -582,7 +582,7 @@ The additive `hello.methods` field and dispatch checks are documented in `docs/l
     compose (union). Turns, calls and approvals the cut leaves open get closing events.
     Refused while running or waiting (`conflict`), with a running subagent task, for side
     and subagent sessions and for points with nothing after them (`invalid_params`). The
-    inbox is left alone. Files are not restored (conversation only).
+    inbox is left alone. Files are restored on request, see the next item.
     - Evidence: `cargo test --workspace` (793 passed, 0 failed, 1 ignored). New: proto
       `a_rewind_on_the_wire`, `rewind_params_on_the_wire`; `rewind` unit tests (5, incl.
       300 random logs against the definition); history, fork and `session_read` tests;
@@ -597,6 +597,22 @@ The additive `hello.methods` field and dispatch checks are documented in `docs/l
       `xcodebuild test` (Direct flags, real `d1vd`) ran 610 tests, 19 skipped, 0 failed
       apart from the known-flaky `testTaskChangedPipelineRealTime` (passed alone, twice);
       iOS Simulator build succeeds. Not yet looked at in the running app.
+  - [x] Rewind restores files. `sessions.rewind` takes `restore: conversation | files |
+    both` (absent: conversation, as before) and `sessions.rewind_preview` shows the outcome
+    first. Only files the session changed with its edit tools go back; files changed by
+    anything else are skipped with a reason. Changes by shell commands, background tasks
+    and MCP tools are not recorded: they are counted and reported, never restored. A
+    restore is journaled (undoable) and finished after a crash. Store migration 8.
+    - Evidence: `d1v-daemon/tests/rewind_files.rs`; `cargo test --workspace` with headless
+      mode merged: 924 passed, 0 failed. App: 747 tests, 0 failed, 26 skipped, incl. a real
+      `d1vd`; iOS Simulator build. Not checked: Windows behaviour.
+  - [x] Headless mode: `d1v agent run -p` is a thin client of `d1vd` with text, json and
+    stream-json output, documented exit codes, resume, `--max-time` and `--bare`
+    (`SessionInfo.bare`, store migration 7). Requests for approval are denied and reported.
+    Contract: `docs/headless.md`.
+    - Evidence: 18 end-to-end tests in `d1v-cli/tests/agent_run.rs` against the real daemon
+      and a local fake model. Not checked: the CI example, real models, a step limit per
+      session (the daemon's global 200 applies).
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
