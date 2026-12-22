@@ -273,7 +273,8 @@ done
 "#;
 
 /// Asks as MiniMax Code does: a request for permission has an id of its own, and a question
-/// with several answers is a request for permission too. `$HOME/silent` turns asking off.
+/// with several answers is a request for permission too. It decides by itself until told to
+/// ask, which it does not accept with `$HOME/stubborn`.
 const MCODE: &str = r#"#!/bin/sh
 [ "$1" = acp ] || exit 1
 say() { printf '%s\n' "$1"; }
@@ -281,12 +282,15 @@ update() { say '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId"
 while read -r line; do
   printf '%s\n' "$line" >> "$HOME/frames"
   id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
-  mode=default; [ -e "$HOME/silent" ] && mode=bypassPermissions
+  mode=auto
   case "$line" in
     *'"initialize"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"protocolVersion":1}}';;
     *'"session/new"'*)
       if [ -e "$HOME/out" ]; then say '{"jsonrpc":"2.0","id":'$id',"error":{"code":-32000,"message":"Authentication required"}}'
       else say '{"jsonrpc":"2.0","id":'$id',"result":{"sessionId":"conv","models":{"currentModelId":"minimax/m3","availableModels":[{"modelId":"minimax/m3","name":"MiniMax M3"}]},"configOptions":[{"id":"permissionMode","currentValue":"'$mode'"}]}}'; fi;;
+    *'"session/set_config_option"'*)
+      [ -e "$HOME/stubborn" ] || mode=$(printf '%s' "$line" | sed -E 's/.*"value":"([A-Za-z]+)".*/\1/')
+      say '{"jsonrpc":"2.0","id":'$id',"result":{"configOptions":[{"id":"permissionMode","currentValue":"'$mode'"}]}}';;
     *'"session/prompt"'*)
       say '{"jsonrpc":"2.0","id":"q","method":"session/request_permission","params":{"sessionId":"conv","toolCall":{"toolCallId":"q1","title":"Which one?"},"options":[{"optionId":"one","kind":"allow_once"},{"optionId":"two","kind":"allow_once"},{"optionId":"none","kind":"reject_once"}]}}'
       read -r answer; printf '%s\n' "$answer" >> "$HOME/answers"
@@ -524,7 +528,7 @@ fn minimax_code_asks_through_us() {
     assert_eq!(models["models"][1]["id"], "minimax/m3");
     assert_eq!(usage["status"], "signed_in");
 
-    let id = test.session("mcode", "minimax/m3", "ask");
+    let id = test.session("mcode", "minimax/m3", "accept_edits");
     let mut watcher = Fixture::connect(&test.path);
     call(&mut watcher, "events.subscribe", json!({"session_id":id}));
     test.call("sessions.send", json!({"session_id":id,"text":"go"}));
@@ -547,13 +551,28 @@ fn minimax_code_asks_through_us() {
     );
     assert!(test.read("frames").contains(r#""modelId":"minimax/m3""#));
 
-    // It would act without asking: the session does not start under a promise to ask.
-    test.touch("silent");
-    let id = test.session("mcode", "default", "ask");
+    // It was told to ask before anything else.
+    let frames = test.read("frames");
+    let told = frames.find(r#""value":"default""#).unwrap();
+    assert!(told < frames.find("session/prompt").unwrap());
+
+    // It would act without asking: nothing runs under a promise to ask.
+    test.touch("stubborn");
+    let id = test.session("mcode", "default", "accept_edits");
     test.call("sessions.send", json!({"session_id":id,"text":"go"}));
     test.wait(&id, "turn_finished", 1);
     let refused = test.events(&id);
-    assert!(refused.contains("full access"), "{refused}");
+    assert!(refused.contains("nothing was run"), "{refused}");
+    assert_eq!(test.read("frames").matches("session/prompt").count(), 1);
+
+    // It cannot ask before every step or be kept from writing, and D1V does not say it can.
+    for preset in ["ask", "read_only"] {
+        let id = test.session("mcode", "default", preset);
+        test.call("sessions.send", json!({"session_id":id,"text":"go"}));
+        test.wait(&id, "turn_finished", 1);
+        let refused = test.events(&id);
+        assert!(refused.contains("cannot ask before each step"), "{refused}");
+    }
     assert_eq!(test.read("frames").matches("session/prompt").count(), 1);
 }
 

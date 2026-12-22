@@ -198,6 +198,20 @@ impl LlmClient for WholeAgent {
     ) -> std::result::Result<ChatResponse, LlmError> {
         // The caller drops this future to cancel; the guards in `Turn` and `Process` clean up.
         let failed = || self.kind.failed();
+        // Told to ask, or only to plan, it still changes files without a word to us.
+        if self.kind == Kind::MiniMax
+            && matches!(
+                self.session.preset,
+                PermissionPreset::Ask | PermissionPreset::ReadOnly
+            )
+        {
+            return Err(LlmError::Unreachable(
+                "MiniMax Code changes files and runs simple commands without asking, even in its \
+                 plan mode, so it cannot ask before each step or be kept read-only. Choose accept \
+                 edits or full access for this session."
+                    .into(),
+            ));
+        }
         let turn_id = self
             .host
             .store
@@ -245,9 +259,8 @@ impl LlmClient for WholeAgent {
             let mut resumed = false;
             if let Some(id) = resumable {
                 let params = json!({"sessionId":id,"cwd":self.session.cwd,"mcpServers":[]});
-                if let Ok(state) = process.call("session/resume", params).await {
+                if process.call("session/resume", params).await.is_ok() {
                     process.session = id.into();
-                    self.check_asks(&state)?;
                     resumed = true;
                 }
             }
@@ -255,9 +268,11 @@ impl LlmClient for WholeAgent {
                 let params = json!({"cwd":self.session.cwd,"mcpServers":[]});
                 let new = process.call("session/new", params).await?;
                 process.session = new["sessionId"].as_str().ok_or_else(failed)?.into();
-                self.check_asks(&new)?;
             }
             let id = process.session.clone();
+            if self.kind == Kind::MiniMax {
+                process.ask_first(preset).await?;
+            }
             if request.model != "default" {
                 process.select_model(&request.model).await?;
             }
@@ -265,7 +280,7 @@ impl LlmClient for WholeAgent {
                 // Its permissions were set when it started.
                 (Kind::DeepSeek, _) => None,
                 (Kind::Antigravity, PermissionPreset::AcceptEdits) => Some("accept-edits"),
-                (Kind::MiniMax | Kind::ZCode, PermissionPreset::ReadOnly) => Some("plan"),
+                (Kind::ZCode, PermissionPreset::ReadOnly) => Some("plan"),
                 (Kind::ZCode, PermissionPreset::AcceptEdits) => Some("edit"),
                 (Kind::ZCode, PermissionPreset::FullAccess) => Some("yolo"),
                 (Kind::ZCode, _) => Some("build"),
@@ -338,31 +353,6 @@ impl WholeAgent {
 
     fn saved(&self) -> Value {
         crate::local_agents::read(self.conversations())[&self.session.id].take()
-    }
-
-    /// MiniMax Code has one permission setting for all its sessions, which is the user's to
-    /// change. When it is set to ask nothing, D1V must not promise that it will.
-    fn check_asks(&self, state: &Value) -> std::result::Result<(), LlmError> {
-        let silent = option(state, "permissionMode").is_some_and(|mode| {
-            matches!(
-                mode["currentValue"].as_str(),
-                Some("bypassPermissions" | "off")
-            )
-        });
-        if self.kind == Kind::MiniMax
-            && silent
-            && !matches!(
-                self.session.preset,
-                PermissionPreset::FullAccess | PermissionPreset::ReadOnly
-            )
-        {
-            return Err(LlmError::Unreachable(
-                "MiniMax Code is set to full access, so it would not ask before it acts. Set its \
-                 permissions to Ask in MiniMax Code, or choose full access for this session."
-                    .into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Remembers which conversation holds these messages. After a rewind or a turn by another
@@ -527,24 +517,38 @@ pub async fn offer(id: &str) -> Offer {
         return Offer::SignedOut;
     }
     let key = format!("{id} {}", bin.display());
-    // Held while asking, so that two readers ask once.
     let kept = LAST.lock().unwrap().entry(key).or_default().clone();
-    let mut last = kept.lock().await;
-    if let Some((at, offer)) = &*last
-        && at.elapsed() < Duration::from_secs(if *offer == Offer::SignedOut { 3 } else { 60 })
-    {
-        return offer.clone();
+    let asked = tokio::spawn(async move {
+        // Held while asking, so that two readers ask once.
+        let mut last = kept.lock().await;
+        if let Some((at, offer)) = &*last
+            && at.elapsed()
+                < Duration::from_secs(match (offer, kind) {
+                    (Offer::SignedOut, _) => 3,
+                    // It takes several seconds to start.
+                    (_, Kind::MiniMax) => 600,
+                    _ => 60,
+                })
+        {
+            return offer.clone();
+        }
+        let asked = tokio::time::timeout(SETUP_TIMEOUT, ask(kind, &bin)).await;
+        let offer = match asked {
+            Ok(Ok(models)) if !models.is_empty() => Offer::Models(models),
+            // It lists what there is a key for.
+            Ok(Ok(_)) if kind == Kind::ZCode => Offer::SignedOut,
+            Ok(Err(error)) if error.to_string().contains("requires sign-in") => Offer::SignedOut,
+            _ => return Offer::Unknown,
+        };
+        *last = Some((Instant::now(), offer.clone()));
+        offer
+    });
+    // The first start after an installation can take longer than a client waits for the whole
+    // list. It goes on, and the next reader gets the answer.
+    match tokio::time::timeout(Duration::from_secs(10), asked).await {
+        Ok(Ok(offer)) => offer,
+        _ => Offer::Unknown,
     }
-    let asked = tokio::time::timeout(Duration::from_secs(10), ask(kind, &bin)).await;
-    let offer = match asked {
-        Ok(Ok(models)) if !models.is_empty() => Offer::Models(models),
-        // It lists what there is a key for.
-        Ok(Ok(_)) if kind == Kind::ZCode => Offer::SignedOut,
-        Ok(Err(error)) if error.to_string().contains("requires sign-in") => Offer::SignedOut,
-        _ => return Offer::Unknown,
-    };
-    *last = Some((Instant::now(), offer.clone()));
-    offer
 }
 
 async fn ask(kind: Kind, bin: &Path) -> std::result::Result<Vec<(String, String)>, LlmError> {
@@ -731,6 +735,31 @@ impl Process {
             ),
         };
         self.call(method, params).await
+    }
+
+    /// MiniMax Code decides by itself what is safe unless told to ask. The setting holds for
+    /// this process only, so the user's own is left as it is. Without it nothing may run:
+    /// D1V promised to ask.
+    async fn ask_first(&mut self, preset: PermissionPreset) -> std::result::Result<(), LlmError> {
+        let wanted = match preset {
+            PermissionPreset::FullAccess => "bypassPermissions",
+            _ => "default",
+        };
+        let params = json!({"sessionId":self.session,"configId":"permissionMode","value":wanted});
+        let state = self.call("session/set_config_option", params).await;
+        match state {
+            Ok(state)
+                if option(&state, "permissionMode")
+                    .is_some_and(|mode| mode["currentValue"] == wanted) =>
+            {
+                Ok(())
+            }
+            _ => Err(LlmError::Unreachable(
+                "MiniMax Code did not accept this session's permissions, so nothing was run. \
+                 Update MiniMax Code and try again."
+                    .into(),
+            )),
+        }
     }
 
     /// Answers a request for something D1V does not offer; notifications need no answer.

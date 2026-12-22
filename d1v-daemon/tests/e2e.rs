@@ -191,7 +191,9 @@ impl Client {
             .write_all(format!("{line}\n").as_bytes())
             .await
             .unwrap();
-        let frame = tokio::time::timeout(Duration::from_secs(10), self.responses.recv())
+        // `usage.list` asks the agents installed on this machine, and waits up to ten seconds
+        // for one that is slow to start.
+        let frame = tokio::time::timeout(Duration::from_secs(20), self.responses.recv())
             .await
             .expect("response in time")
             .expect("connection open");

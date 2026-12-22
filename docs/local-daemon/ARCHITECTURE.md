@@ -103,9 +103,15 @@ not restore them. Do not route them through `local_agents::Cli`.
   and commands inside the folder run without a question), `danger-full-access` for full access. Every
   new session of it is written to disk, so the model list is read with a patch that puts the sessions
   in a temporary folder. The desktop app brings `dsh` along; it is found there too.
-- MiniMax Code has one permission setting for all its sessions. D1V does not change it, and refuses to
-  start a session that should ask while that setting asks nothing. Questions with several answers
-  arrive as requests for permission and are declined, never answered for the user.
+- MiniMax Code gets its permissions from D1V when a turn starts (`permissionMode`, which holds for that
+  process and leaves the user's setting alone); nothing runs if it does not accept them. Checked with
+  0.9.2: even in its Ask mode it writes in the session's folder and in temporary folders, and runs
+  commands it takes for harmless (`touch`, also outside the folder, and `git commit`), without a request.
+  Its plan mode runs such commands too. So D1V refuses the ask and read-only presets for it. It does
+  ask for network commands, inline scripts and files written elsewhere. It takes 5 to 9 seconds to
+  start, so its model list is kept for 10 minutes. It shares the sign-in of the desktop app, which
+  does not bring the command along. Questions with several answers arrive as requests for permission
+  and are declined, never answered for the user.
 - ZCode has a protocol of its own, which its desktop app drives and which can change with a release.
   `d1v-daemon/src/zcode.rs` renames its frames to those of the Agent Client Protocol; written against
   CLI 0.18.4 (app 4.2.1). The CLI inside the app is used, run by the app's own executable. The modes
