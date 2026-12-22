@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
-use d1v_proto::{PermissionPreset, SessionId, ToolDescriptor, ToolStatus, TurnId};
+use d1v_proto::{PermissionPreset, SessionId, SessionInfo, ToolDescriptor, ToolStatus, TurnId};
 use serde_json::Value;
 
 use crate::{CancellationToken, ImagePart, Services};
@@ -130,4 +130,19 @@ impl ToolRegistry {
                 .collect(),
         }
     }
+}
+
+/// Every tool of an MCP server is named `mcp__<server>__<tool>`.
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+
+/// Tools that belong to one session rather than to every agent (MCP servers).
+#[async_trait]
+pub trait SessionTools: Send + Sync {
+    /// Called at the start of each turn of a session's main agent, after the turn is in
+    /// the log. May ask the user and start servers; returns early on `cancel`.
+    async fn prepare(&self, session: &SessionInfo, turn_id: &str, cancel: &CancellationToken);
+    /// The session's tools as they are now. Read before every request: it must be cheap.
+    fn tools(&self, session_id: &str) -> Vec<Arc<dyn Tool>>;
+    /// The session was archived: let go of everything it owns.
+    fn closed(&self, session_id: &str);
 }

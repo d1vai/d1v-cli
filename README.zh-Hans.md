@@ -148,9 +148,12 @@ Windows 和 Linux 没有这层沙箱；在 Windows 上，除非会话有完全�
 `.claude/commands/` 里用 Markdown 写的自定义斜杠命令。它还能通过
 [D1V 扩展](d1v-chrome/README.md)使用你自己的 Chrome。
 
-<!-- verify: MCP client, start -->
-MCP 客户端让 Agent 连接 MCP 服务，支持 stdio 和 Streamable HTTP。见 [docs/mcp.md](docs/mcp.md)。
-<!-- verify: MCP client, end -->
+Agent 可以使用 MCP 服务提供的工具，支持 stdio 和 Streamable HTTP。仓库里 `.mcp.json` 定义的
+服务，要你批准该定义后才会启动。目前不支持 OAuth。见 [docs/mcp.md](docs/mcp.md)。
+
+```sh
+d1v agent mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/Documents
+```
 
 回退功能把会话带回之前的某条消息，可以只恢复对话、只恢复文件，或两者一起恢复。文件恢复只
 针对会话用编辑工具改过的文件；之后被别的程序改过的文件会保留原样并列出，shell 命令造成的

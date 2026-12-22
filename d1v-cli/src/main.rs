@@ -229,6 +229,7 @@ impl Command {
                 agent::AgentCommand::InitHome(_)
                     | agent::AgentCommand::Status
                     | agent::AgentCommand::Run(_)
+                    | agent::AgentCommand::Mcp { .. }
             ),
             Command::User { command } => command.requires_auth(),
             Command::Project { .. }

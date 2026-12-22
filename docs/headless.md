@@ -53,6 +53,10 @@ exit code 5 even if the turn completed.
 | `accept-edits` | Also creating and changing files inside the directory. |
 | `full-access` | Also shell commands and everything else, except a few dangerous actions, which are still denied. |
 
+A server in the project's `.mcp.json` that you have not approved also counts as a denied
+action, in every mode except `read-only`: the run goes on without it and exits with 5.
+Approve it first with `d1v agent mcp approve`, or use `--bare`.
+
 Use `full-access` only where the machine itself is disposable, such as a CI container.
 
 A session left in `accept-edits` or `full-access` is not resumed in that mode silently:

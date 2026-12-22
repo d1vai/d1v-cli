@@ -217,6 +217,7 @@ d1v auth login
 | Expose | 临时公开本地 HTTP 端口 | `d1v expose 3000` |
 | 定时与延迟任务 | 按计划或延迟回调项目路由 | `d1v cron ls` |
 | 本地 Agent | 执行一条提示词后退出 | `d1v agent run -p "..."`（[无界面模式](headless.md)） |
+| MCP 服务 | 为本地 Agent 添加、查看和批准服务 | `d1v agent mcp list`（[MCP](mcp.md)） |
 | Runtime | 配对并运行本地 Runtime | `d1v agent pair` |
 
 ### 创建新应用

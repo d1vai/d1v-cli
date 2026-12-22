@@ -259,7 +259,7 @@ fn bridge_log(dir: &std::path::Path) -> tracing::Dispatch {
 }
 
 /// One request over a fresh connection, after the `hello` exchange.
-async fn call(method: &str, params: Value) -> anyhow::Result<Option<(Value, Value)>> {
+pub(crate) async fn call(method: &str, params: Value) -> anyhow::Result<Option<(Value, Value)>> {
     let socket = DaemonConfig::default().paths.endpoint();
     let Ok(stream) = d1v_daemon::ipc::connect(&socket).await else {
         return Ok(None);

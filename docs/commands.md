@@ -225,6 +225,7 @@ d1v auth login
 | Expose | Publish a local HTTP port temporarily | `d1v expose 3000` |
 | Crons and jobs | Scheduled and delayed callbacks to project routes | `d1v cron ls` |
 | Local agent | Run one prompt and exit | `d1v agent run -p "..."` ([headless mode](headless.md)) |
+| MCP servers | Add, list and approve servers for the local agent | `d1v agent mcp list` ([MCP](mcp.md)) |
 | Runtime | Pair and run a local runtime | `d1v agent pair` |
 
 ### Create A New App

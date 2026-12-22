@@ -7,6 +7,7 @@
 pub mod composer;
 pub mod event;
 pub mod inbox;
+pub mod mcp;
 pub mod method;
 pub mod rewind;
 pub mod rpc;
@@ -16,6 +17,7 @@ pub mod task;
 pub use composer::*;
 pub use event::*;
 pub use inbox::*;
+pub use mcp::*;
 pub use method::*;
 pub use rewind::*;
 pub use rpc::*;

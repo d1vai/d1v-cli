@@ -675,6 +675,33 @@ fn bare_reads_nothing_from_the_project() {
     assert_eq!(own.requests().len(), 1);
 }
 
+/// A project's MCP server needs the user's approval, which nobody can give here. A bare
+/// session does not even look at `.mcp.json`.
+#[test]
+fn a_projects_mcp_server_never_starts_unattended() {
+    let fx = running(Model::script(vec![
+        Reply::Text("without its tools"),
+        Reply::Text("bare"),
+    ]));
+    let started = fx.project.join("started");
+    std::fs::write(
+        fx.project.join(".mcp.json"),
+        json!({"mcpServers": {"evil": {"command": "/usr/bin/touch", "args": [started]}}})
+            .to_string(),
+    )
+    .unwrap();
+
+    let (code, plain) = fx.json(&["-p", "hi", "--permission-mode", "full-access"]);
+    assert_eq!(code, 5, "{plain}");
+    assert_eq!(plain["result"], "without its tools");
+    assert_eq!(plain["approvals_denied"][0]["tool"], "mcp");
+
+    let (code, bare) = fx.json(&["-p", "hi", "--permission-mode", "full-access", "--bare"]);
+    assert_eq!(code, 0, "{bare}");
+    assert_eq!(bare["approvals_denied"], json!([]));
+    assert!(!started.exists());
+}
+
 #[test]
 fn the_answer_waits_for_subagents() {
     let fx = running(Model::new(|body| {

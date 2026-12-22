@@ -160,10 +160,13 @@ Today the agent reads instructions from `AGENTS.md` and `CLAUDE.md`, and custom 
 commands from Markdown files in `.d1v/commands/` and `.claude/commands/`. It can use your
 own Chrome through the [D1V extension](d1v-chrome/README.md).
 
-<!-- verify: MCP client, start -->
-The MCP client connects the agent to MCP servers over stdio and Streamable HTTP. See
-[docs/mcp.md](docs/mcp.md).
-<!-- verify: MCP client, end -->
+The agent can use tools from MCP servers, over stdio or Streamable HTTP. A server that a
+repository's `.mcp.json` defines starts only after you approve that definition. OAuth is not
+supported yet. See [docs/mcp.md](docs/mcp.md).
+
+```sh
+d1v agent mcp add files -- npx -y @modelcontextprotocol/server-filesystem ~/Documents
+```
 
 Rewind takes a session back to an earlier message and restores the conversation, the files
 or both. It covers files the session changed with its edit tools. A file something else has

@@ -8,6 +8,7 @@
 //! restart.
 
 mod output;
+mod piped;
 mod sample;
 mod sys;
 #[cfg(windows)]
@@ -30,12 +31,12 @@ use std::{
 
 use async_trait::async_trait;
 use d1v_core::{
-    CancellationToken, CoreError, EventLog, EventSink, Inbox, OutputStream, Paths, Result,
-    SessionWaker, Store, TaskFilter, TaskRecord, TaskStore, TaskSupervisor, VirtualTask, new_id,
-    now_ms,
+    CancellationToken, CoreError, EventLog, EventSink, Inbox, OutputStream, Paths, PipedSpec,
+    PipedTask, Result, SessionWaker, Store, TaskFilter, TaskRecord, TaskStore, TaskSupervisor,
+    VirtualTask, new_id, now_ms,
 };
 use d1v_proto::{
-    Delivery, EventBody, Lifetime, MessageSource, TaskId, TaskInfo, TaskSpec, TaskState,
+    Delivery, EventBody, Lifetime, MessageSource, TaskId, TaskInfo, TaskKind, TaskSpec, TaskState,
     TasksTailResult, Wake,
 };
 #[cfg(not(windows))]
@@ -244,13 +245,16 @@ impl Supervisor {
 
     /// Refuses new work and stops watching. With `stop_tasks`, every running task is
     /// stopped first; without it, processes keep running and the next daemon reclaims
-    /// them.
+    /// them. MCP servers always stop: their pipes end with this daemon.
     pub async fn shutdown(&self, stop_tasks: bool) {
         self.closed.store(true, Ordering::SeqCst);
-        if stop_tasks {
-            let ids: Vec<TaskId> = self.lock().keys().cloned().collect();
-            self.stop_all(ids).await;
-        }
+        let ids: Vec<TaskId> = self
+            .lock()
+            .values()
+            .filter(|entry| stop_tasks || entry.record.info.kind == TaskKind::Mcp)
+            .map(|entry| entry.record.info.id.clone())
+            .collect();
+        self.stop_all(ids).await;
         for handle in self
             .background
             .lock()
@@ -373,7 +377,14 @@ impl Supervisor {
             };
             let current = self.start_token(pid);
             if sample::same_process_alive(pid, record.start_token.as_deref(), current).await {
+                let orphan = record.info.kind == TaskKind::Mcp;
                 self.adopt(record);
+                // Its pipes went with the previous daemon: nobody can talk to it.
+                if orphan && let Some(this) = self.me.upgrade() {
+                    self.track(tokio::spawn(async move {
+                        let _ = this.stop_one(&id).await;
+                    }));
+                }
                 continue;
             }
             let exit = output::read_exit(&self.paths.task_dir(&id));
@@ -433,7 +444,7 @@ impl Supervisor {
             .truncate(true)
             .open(&output_path)?;
         #[cfg(not(windows))]
-        let (mut child, pid) = {
+        let (child, pid) = {
             let log_err = log.try_clone()?;
 
             let mut command = Command::new("/bin/sh");
@@ -466,10 +477,31 @@ impl Supervisor {
         };
         #[cfg(windows)]
         let windows_launch::Launched {
-            mut child,
+            child,
             pid,
             copiers,
         } = windows_launch::launch(&self.config, &dir, &spec, &id, log)?;
+        #[cfg(not(windows))]
+        let copiers = Vec::new();
+        self.track_process(id, dir, spec, output_path, child, pid, copiers)
+            .await
+    }
+
+    /// Records a process just started, and watches it until its whole group is gone.
+    /// `copiers` copy its pipes and are waited for before the task ends.
+    #[allow(clippy::too_many_arguments)]
+    async fn track_process(
+        &self,
+        id: TaskId,
+        dir: PathBuf,
+        spec: TaskSpec,
+        output_path: PathBuf,
+        mut child: tokio::process::Child,
+        pid: i32,
+        copiers: Vec<JoinHandle<()>>,
+    ) -> Result<TaskInfo> {
+        #[cfg(not(windows))]
+        let _ = &dir;
         let start_token = self.start_token(pid);
 
         let now = now_ms();
@@ -545,7 +577,6 @@ impl Supervisor {
                 poll = (poll * 2).min(max_poll);
             }
             // The pipes of a split task close once its processes are gone.
-            #[cfg(windows)]
             for copier in copiers {
                 let _ = tokio::time::timeout(Duration::from_secs(2), copier).await;
             }
@@ -604,6 +635,10 @@ impl Supervisor {
     /// end, queues it as a `System` message for the session to wake on.
     fn announce(&self, record: &TaskRecord, note: Option<String>) {
         let info = &record.info;
+        // An MCP server is plumbing: its end is reported by the calls it breaks.
+        if info.kind == TaskKind::Mcp {
+            return;
+        }
         let body = match note {
             Some(note) => note,
             None => match (&record.output_path, info.state) {
@@ -879,6 +914,10 @@ impl TaskSupervisor for Supervisor {
         self.spawn_process(spec).await
     }
 
+    async fn spawn_piped(&self, spec: PipedSpec) -> Result<PipedTask> {
+        self.spawn_piped_process(spec).await
+    }
+
     async fn register_virtual(
         &self,
         task: VirtualTask,
@@ -978,6 +1017,12 @@ impl TaskSupervisor for Supervisor {
     async fn restart(&self, task_id: &str) -> Result<TaskInfo> {
         let record = self.store.task(task_id)?;
         let info = record.info;
+        // The stored command of an MCP server is a label, not something to run.
+        if info.kind == TaskKind::Mcp {
+            return Err(CoreError::Invalid(
+                "an MCP server starts again by itself when one of its tools is called".into(),
+            ));
+        }
         let (Some(command), Some(cwd)) = (info.command, info.cwd) else {
             return Err(CoreError::Invalid(format!(
                 "{task_id} has no process to restart"

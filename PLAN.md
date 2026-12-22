@@ -613,12 +613,19 @@ The additive `hello.methods` field and dispatch checks are documented in `docs/l
     - Evidence: 18 end-to-end tests in `d1v-cli/tests/agent_run.rs` against the real daemon
       and a local fake model. Not checked: the CI example, real models, a step limit per
       session (the daemon's global 200 applies).
+  - [x] MCP client: stdio and Streamable HTTP, protocol 2026-07-28 with fallback to the
+    `initialize` handshake; user and project configuration, a project's server only after
+    the user approved that exact definition; tools load lazily through `more_tools` and
+    every call passes the permission gate; bare sessions skip project servers. Contract:
+    `docs/mcp.md`.
+    - Evidence: `cargo test --workspace` with all three merged: 965 passed, 0 failed (incl.
+      `a_projects_mcp_server_never_starts_unattended`), against local fake servers. Open:
+      OAuth, resources and prompts, a run on Windows, a real third-party server.
   - [ ] Live smoke test of the three protocols, picture passing and thinking
     replay with a real provider key.
   - [ ] Validators (`@session-runtime-qa`, `@cli-ux-qa`, `@cli-json-qa`) have not
     run yet.
-  - [ ] Not built yet: undo over RPC, MCP client,
-    Codex / Claude Code engines, simulator tools, keychain storage for provider
+  - [ ] Not built yet: hooks, native loading of skills, simulator tools, keychain storage for provider
     keys wired to the daemon, `d1vd` packaged inside the app bundle.
   - [x] `models.list` keeps no built-in model ids: PAI's list is what the key may
     call, narrowed by PAI's public catalog (`GET {origin}/api/public/models`) to

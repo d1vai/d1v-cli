@@ -10,6 +10,7 @@ pub mod files;
 pub mod hub;
 pub mod import;
 mod local_agents;
+pub mod mcp;
 pub mod models;
 pub mod restore;
 pub mod rpc;
@@ -64,6 +65,8 @@ pub struct DaemonConfig {
     pub user_home: Option<std::path::PathBuf>,
     /// Where deleted files go; `None` is the user's Trash.
     pub trash_dir: Option<std::path::PathBuf>,
+    /// Time limits of MCP servers.
+    pub mcp: mcp::McpLimits,
 }
 
 impl Default for DaemonConfig {
@@ -79,6 +82,7 @@ impl Default for DaemonConfig {
             user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
             #[cfg(windows)]
             user_home: d1v_core::home_dir(),
+            mcp: mcp::McpLimits::default(),
         }
     }
 }
@@ -211,6 +215,8 @@ impl Daemon {
             ..AgentConfig::default()
         };
         let agent = Agent::new(services.clone(), tools, agent_config);
+        let mcp = mcp::Mcp::new(services.clone(), &paths, config.mcp.clone());
+        agent.set_session_tools(mcp.clone());
 
         // A session that was mid-turn when the daemon died is not resumed: it is marked
         // interrupted and its unfinished tool calls are closed.
@@ -241,6 +247,7 @@ impl Daemon {
             default_model: String::new(),
             files: files::FileIndex::new(),
             user_home: config.user_home.clone(),
+            mcp,
         });
         let listener = server::bind(&paths.endpoint())?;
         let stop = CancellationToken::new();

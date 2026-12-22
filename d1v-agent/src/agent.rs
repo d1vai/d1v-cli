@@ -4,14 +4,14 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use d1v_core::{
     ApprovalAnswer, Approver, CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError,
-    FinishReason, ImagePart, LlmError, ResolvedModel, Services, SessionPatch, Tool, ToolContext,
-    ToolOutput, ToolRegistry, new_id,
+    FinishReason, ImagePart, LlmError, ResolvedModel, Services, SessionPatch, SessionTools, Tool,
+    ToolContext, ToolOutput, ToolRegistry, new_id,
 };
 use d1v_proto::{
     Approval, Decision, Event, EventBody, MessageSource, PermissionPreset, ProviderCall,
@@ -205,6 +205,8 @@ pub struct Agent {
     subagent_counters: Mutex<HashMap<String, u32>>,
     /// Cross-session messages and idle subscriptions (main agents only).
     pub(crate) bus: Arc<SessionBus>,
+    /// Tools that differ per session (MCP servers), when the daemon has them.
+    session_tools: OnceLock<Arc<dyn SessionTools>>,
 }
 
 enum Action {
@@ -296,6 +298,7 @@ impl Agent {
             let main_tools = crate::deferred::with_more_tools(main_tools);
             let base_tools = crate::deferred::with_more_tools(base_tools);
             Self {
+                session_tools: OnceLock::new(),
                 side_tools,
                 media: Mutex::new(VecDeque::new()),
                 bus,
@@ -310,6 +313,28 @@ impl Agent {
                 subagent_counters: Mutex::new(HashMap::new()),
             }
         })
+    }
+
+    /// Adds tools that differ per session. Set once, before the first turn.
+    pub fn set_session_tools(&self, tools: Arc<dyn SessionTools>) {
+        let _ = self.session_tools.set(tools);
+    }
+
+    /// `base` with the session's own tools, for an agent that may change things: what
+    /// they do is unknown, so a read-only agent does not get them.
+    fn with_session_tools(&self, base: &ToolRegistry, run: &Run) -> ToolRegistry {
+        let mut registry = base.clone();
+        let Some(source) = self.session_tools.get().filter(|_| run.may_write) else {
+            return registry;
+        };
+        let tools = source.tools(&run.session_id);
+        if tools.is_empty() {
+            return registry;
+        }
+        for tool in tools {
+            registry.register(tool);
+        }
+        crate::deferred::with_more_tools(registry)
     }
 
     /// Runs one turn of the session's main agent: takes the inbox, loops model ⇄ tools
@@ -359,6 +384,13 @@ impl Agent {
                 turn_id: turn_id.clone(),
             },
         );
+
+        if !side
+            && let Some(tools) = self.session_tools.get()
+            && let Ok(session) = self.services.store.session(session_id)
+        {
+            tools.prepare(&session, &turn_id, &cancel).await;
+        }
 
         let run = Run {
             route,
@@ -611,6 +643,9 @@ impl Agent {
     /// not reply, and its own idle subscriptions end.
     pub fn session_archived(&self, session_id: &str) {
         self.bus.session_archived(session_id);
+        if let Some(tools) = self.session_tools.get() {
+            tools.closed(session_id);
+        }
     }
 
     /// Assistant text of the step in progress (for `sessions.get`).
@@ -750,7 +785,8 @@ impl Agent {
         let mut tools = run.tools.descriptors();
         let local: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         for tool in self.services.external.descriptors() {
-            if local.contains(&tool.name) {
+            // The MCP names are the daemon's own: a client cannot stand in for a server.
+            if local.contains(&tool.name) || crate::deferred::is_mcp(&tool.name) {
                 continue;
             }
             if run.external == ExternalAccess::ReadOnly && !tool.read_only {
@@ -822,7 +858,8 @@ impl Agent {
     // -----------------------------------------------------------------------------------
     // The loop
 
-    pub(crate) async fn run_loop(&self, run: Run) -> RunResult {
+    pub(crate) async fn run_loop(&self, mut run: Run) -> RunResult {
+        let base_tools = run.tools.clone();
         let mut result = RunResult {
             outcome: TurnOutcome::Completed,
             wrap_up: None,
@@ -915,6 +952,8 @@ impl Agent {
                     prompt::context_prompt(&env, self.instructions_budget(&session))
                 })
                 .clone();
+            // Read at every step: a server may have connected or changed its tools.
+            run.tools = self.with_session_tools(&base_tools, &run);
             let all_tools = tools_for_model(&model.model, self.descriptors(&run));
             let system = vec![
                 ChatMessage::System {
@@ -1334,7 +1373,11 @@ impl Agent {
                 read_only: tool.read_only,
             };
         }
-        let names: Vec<&str> = available.iter().map(|tool| tool.name.as_str()).collect();
+        let names: Vec<&str> = available
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .filter(|name| !crate::deferred::is_mcp(name))
+            .collect();
         Action::Done(ToolOutput::error(format!(
             "unknown tool \"{name}\"; tools you can call directly: {}",
             names.join(", ")
