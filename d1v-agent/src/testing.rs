@@ -65,6 +65,7 @@ impl SessionStore for MemStore {
             side_of: new.side_of,
             report_to: new.report_to,
             seeded_through: new.seeded_through,
+            bare: new.bare,
         };
         self.inner
             .lock()

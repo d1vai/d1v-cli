@@ -128,6 +128,10 @@ A session's model endpoint is resolved on every request, in this order:
    `PAI (default project)`.
 5. Otherwise the turn fails with "no model is configured for this directory".
 
+A bare session (`sessions.create` with `bare`, shown as `SessionInfo.bare`) skips step 2 and
+reads no instruction files. The flag is set at creation, kept by forks and side questions,
+and must be checked by anything else that reads configuration from the session's folder.
+
 Title generation uses the same resolver. `account.json` is written atomically with mode
 0600 and read on every resolve. Its key is never returned, logged or put in an event.
 

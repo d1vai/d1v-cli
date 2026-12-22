@@ -36,6 +36,10 @@ pub enum Error {
     #[error("check failed")]
     CheckFailed,
 
+    /// The command reported its own outcome (`d1v agent run`) and only the code is left.
+    #[error("exited with status {0}")]
+    Exit(u8),
+
     /// API client error (network, validation, HTTP status, etc.).
     #[error(transparent)]
     Api(APIError),
@@ -93,6 +97,7 @@ impl Error {
             Self::Canceled => Self::EXIT_CANCELED,
             Self::Interrupted => Self::EXIT_INTERRUPTED,
             Self::RemoteExit(code) => u8::try_from(*code).unwrap_or(1).max(1),
+            Self::Exit(code) => *code,
             Self::Api(e) if e.is_network() => Self::EXIT_NETWORK,
             Self::Jobs(e) if e.is_network() => Self::EXIT_NETWORK,
             _ => 1,
@@ -108,6 +113,7 @@ impl Error {
             Self::Interrupted => "interrupted",
             Self::RemoteExit(_) => "remote_exit",
             Self::CheckFailed => "check_failed",
+            Self::Exit(_) => "exit",
             Self::Api(APIError::Api(_)) => "api",
             Self::Api(APIError::HttpStatus(_)) => "http_status",
             Self::Api(e) if e.is_network() => "network",
@@ -181,7 +187,10 @@ impl Error {
 
     pub fn handle(&self, output: &Output) -> ExitCode {
         // Nothing more to print: the remote process or the command's own report already did.
-        if matches!(self, Self::RemoteExit(_) | Self::CheckFailed) {
+        if matches!(
+            self,
+            Self::RemoteExit(_) | Self::CheckFailed | Self::Exit(_)
+        ) {
             return self.exit_code();
         }
         if matches!(output.format, Format::Json) {

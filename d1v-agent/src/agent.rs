@@ -515,7 +515,7 @@ impl Agent {
                 text: prompt::base_prompt(run.role, &tools, self.config.subagent_concurrency),
             },
             ChatMessage::System {
-                text: prompt::context_prompt(&env, self.config.instructions_max_bytes),
+                text: prompt::context_prompt(&env, self.instructions_budget(&session)),
             },
         ];
         match self
@@ -684,6 +684,16 @@ impl Agent {
                 tracing::error!(session_id, %error, "could not append an event");
                 None
             }
+        }
+    }
+
+    /// Bytes of project instruction files a session's prompt may carry; none for a bare
+    /// session, so none of them is read into it.
+    fn instructions_budget(&self, session: &SessionInfo) -> usize {
+        if session.bare {
+            0
+        } else {
+            self.config.instructions_max_bytes
         }
     }
 
@@ -894,7 +904,7 @@ impl Agent {
             let context = context_block
                 .get_or_insert_with(|| {
                     let env = Environment::detect(&PathBuf::from(&session.cwd));
-                    prompt::context_prompt(&env, self.config.instructions_max_bytes)
+                    prompt::context_prompt(&env, self.instructions_budget(&session))
                 })
                 .clone();
             let all_tools = tools_for_model(&model.model, self.descriptors(&run));

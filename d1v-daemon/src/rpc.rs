@@ -355,6 +355,7 @@ impl Rpc {
                     worktree: params.worktree,
                     worktree_base: worktree_base.clone(),
                     report_to: report_to.as_ref().map(|parent| parent.id.clone()),
+                    bare: params.bare,
                     ..NewSession::default()
                 });
                 let session = match created {
@@ -1081,6 +1082,7 @@ impl Rpc {
             provider: parent.provider.clone(),
             model: parent.model.clone(),
             seeded_through: Some(0),
+            bare: parent.bare,
             ..new
         })?;
         let id = session.id.clone();
@@ -1130,6 +1132,7 @@ impl Rpc {
             model: source.model.clone(),
             effort: source.effort,
             seeded_through: (seeded_through > 0).then_some(seeded_through),
+            bare: source.bare,
             ..new
         })?;
         let id = session.id.clone();

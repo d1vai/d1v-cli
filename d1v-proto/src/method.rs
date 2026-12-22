@@ -131,6 +131,10 @@ pub struct SessionsCreateParams {
     /// gets a `<session-idle>` notice when the subtask's first turn ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_to: Option<SessionId>,
+    /// Ignore the project's own configuration: see [`SessionInfo::bare`]. A daemon that
+    /// predates the field ignores it, so check `bare` in the result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

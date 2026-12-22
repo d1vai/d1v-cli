@@ -71,6 +71,10 @@ d1v-daemon.workspace = true
 d1v-proto.workspace = true
 d1v-chrome.workspace = true
 
+# Detaching the daemon `d1v agent run` starts, and reading the SIGHUP disposition.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 httpmock = "0.8"
 indoc = "2"

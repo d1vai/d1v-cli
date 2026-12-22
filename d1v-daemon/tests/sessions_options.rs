@@ -978,3 +978,35 @@ async fn imported_conversations_continue_and_import_only_what_is_new() {
     assert_eq!(texts.last().map(String::as_str), Some("question 12"));
     daemon.shutdown(true).await;
 }
+
+/// `bare` is chosen at creation, stored, and goes with the conversation into a fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_session_stays_bare_and_so_do_its_forks() {
+    let mut fx = fixture(vec![]).await;
+    let cwd = fx.project.clone();
+    let plain = fx
+        .client
+        .call("sessions.create", json!({"cwd": cwd}))
+        .await
+        .unwrap();
+    assert!(plain.get("bare").is_none(), "sent only when true: {plain}");
+    let bare = fx
+        .client
+        .call("sessions.create", json!({"cwd": cwd, "bare": true}))
+        .await
+        .unwrap();
+    assert_eq!(bare["bare"], true);
+    let stored = fx
+        .client
+        .call("sessions.get", json!({"session_id": bare["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(stored["session"]["bare"], true);
+    let fork = fx
+        .client
+        .call("sessions.fork", json!({"session_id": bare["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(fork["bare"], true);
+    fx.daemon.shutdown(true).await;
+}

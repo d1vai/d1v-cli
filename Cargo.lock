@@ -1033,6 +1033,7 @@ dependencies = [
  "itertools 0.14.0",
  "jiff",
  "keyring-core",
+ "libc",
  "normpath",
  "open",
  "parking_lot",

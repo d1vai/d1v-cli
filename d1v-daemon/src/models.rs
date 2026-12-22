@@ -1041,7 +1041,12 @@ impl ModelResolver for Models {
                 .ok_or_else(|| CoreError::NotFound(format!("provider profile {id}")))?;
             return self.resolve_profile(profile, session).await;
         }
-        let env = project_env(Path::new(&session.cwd));
+        // A bare session does not let the folder choose the endpoint its prompts go to.
+        let env = if session.bare {
+            HashMap::new()
+        } else {
+            project_env(Path::new(&session.cwd))
+        };
         if let Some(key) = env.get(PAI_KEY_ENV).filter(|key| !key.is_empty()) {
             let base_url = env
                 .get(PAI_BASE_URL_ENV)
@@ -1063,6 +1068,13 @@ impl ModelResolver for Models {
                 &account.pai_api_key,
                 session,
                 ACCOUNT_DEFAULT_LABEL,
+            ));
+        }
+        if session.bare {
+            return Err(CoreError::Unavailable(
+                "no model is configured outside the project, and a bare session does not \
+                 read the project's .env: choose a provider profile"
+                    .into(),
             ));
         }
         Err(CoreError::Unavailable(

@@ -24,8 +24,8 @@ use d1v_cli::daemon;
 #[command(name = "d1v", version, before_help = banner())]
 struct Cli {
     /// Output format
-    #[arg(short, long, global = true, default_value_t, env = "D1V_FORMAT")]
-    format: Format,
+    #[arg(short, long, global = true, default_value = "text", env = "D1V_FORMAT")]
+    format: FormatArg,
 
     /// Color output
     #[command(flatten)]
@@ -62,6 +62,26 @@ struct Cli {
 
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+/// `--format` as given: [`Format`], plus the stream only `d1v agent run` has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum FormatArg {
+    /// Plain text
+    Text,
+    /// JSON
+    Json,
+    /// One JSON event per line (`d1v agent run` only)
+    StreamJson,
+}
+
+impl From<FormatArg> for Format {
+    fn from(format: FormatArg) -> Self {
+        match format {
+            FormatArg::Text => Self::Text,
+            FormatArg::Json | FormatArg::StreamJson => Self::Json,
+        }
+    }
 }
 
 fn banner() -> String {
@@ -206,7 +226,9 @@ impl Command {
             Command::Daemon { .. } => false,
             Command::Agent { command } => !matches!(
                 command,
-                agent::AgentCommand::InitHome(_) | agent::AgentCommand::Status
+                agent::AgentCommand::InitHome(_)
+                    | agent::AgentCommand::Status
+                    | agent::AgentCommand::Run(_)
             ),
             Command::User { command } => command.requires_auth(),
             Command::Project { .. }
@@ -310,9 +332,13 @@ async fn run(cli: Cli, base_url_override: BaseUrlCandidate) -> Result<()> {
 
     let load_token = should_load_token(cli.command.as_ref(), cli.preview || cli.prod);
     let ctx = if load_token {
-        Context::new(cli.format, cli.color.as_choice(), base_url_override)?
+        Context::new(cli.format.into(), cli.color.as_choice(), base_url_override)?
     } else {
-        Context::new_without_token_lookup(cli.format, cli.color.as_choice(), base_url_override)?
+        Context::new_without_token_lookup(
+            cli.format.into(),
+            cli.color.as_choice(),
+            base_url_override,
+        )?
     };
 
     if cli.preview || cli.prod || cli.command.as_ref().is_some_and(Command::requires_auth) {
@@ -427,10 +453,13 @@ fn base_url_candidate(matches: &ArgMatches) -> BaseUrlCandidate {
 
 /// True when the raw arguments ask for JSON output, so parse errors can be JSON too.
 fn wants_json_output(args: &[String]) -> bool {
+    let json = |value: &str| matches!(value, "json" | "stream-json");
     args.windows(2)
-        .any(|pair| matches!(pair[0].as_str(), "--format" | "-f") && pair[1] == "json")
-        || args.iter().any(|arg| arg == "--format=json")
-        || std::env::var("D1V_FORMAT").is_ok_and(|value| value == "json")
+        .any(|pair| matches!(pair[0].as_str(), "--format" | "-f") && json(&pair[1]))
+        || args
+            .iter()
+            .any(|arg| arg.strip_prefix("--format=").is_some_and(json))
+        || std::env::var("D1V_FORMAT").is_ok_and(|value| json(&value))
 }
 
 fn parse_cli() -> (Cli, BaseUrlCandidate) {
@@ -440,10 +469,24 @@ fn parse_cli() -> (Cli, BaseUrlCandidate) {
         Err(err) => exit_with_parse_error(err, &args),
     };
     let base_url = base_url_candidate(&matches);
-    let cli = match Cli::from_arg_matches(&matches) {
+    let mut cli = match Cli::from_arg_matches(&matches) {
         Ok(cli) => cli,
         Err(err) => exit_with_parse_error(err, &args),
     };
+    if cli.format == FormatArg::StreamJson {
+        match &mut cli.command {
+            Some(Command::Agent {
+                command: agent::AgentCommand::Run(args),
+            }) => args.stream = true,
+            _ => {
+                let err = Cli::command().error(
+                    clap::error::ErrorKind::ArgumentConflict,
+                    "--format stream-json works only with `d1v agent run`",
+                );
+                exit_with_parse_error(err, &args)
+            }
+        }
+    }
     (cli, base_url)
 }
 
@@ -480,7 +523,7 @@ async fn main() -> ExitCode {
     i18n::init(locale_sources(cli.lang.as_deref()));
 
     cli.color.write_global();
-    let output = Output::new(cli.format, cli.color.as_choice());
+    let output = Output::new(cli.format.into(), cli.color.as_choice());
 
     info!(version = env!("CARGO_PKG_VERSION"), "D1V CLI");
 

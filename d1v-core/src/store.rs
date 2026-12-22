@@ -44,6 +44,8 @@ pub struct NewSession {
     pub side_of: Option<SessionId>,
     pub report_to: Option<SessionId>,
     pub seeded_through: Option<u64>,
+    /// See [`SessionInfo::bare`].
+    pub bare: bool,
 }
 
 #[derive(Debug, Clone, Default)]

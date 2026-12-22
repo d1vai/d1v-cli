@@ -1342,11 +1342,13 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 6);
+    assert_eq!(MIGRATIONS.len(), 7);
     let old = store.session("ses_old").unwrap();
     // Version 4: no effort and no worktree for sessions from before.
     assert_eq!(old.effort, None);
     assert!(!old.worktree);
+    // Version 7: sessions from before read the project's configuration, as they did.
+    assert!(!old.bare);
     assert_eq!(old.title, "project-dir");
     // Titles from before generated titles are kept as the user's.
     assert_eq!(old.title_source, TitleSource::User);

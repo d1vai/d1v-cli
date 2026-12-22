@@ -53,6 +53,13 @@ pub struct SessionInfo {
     /// source session's history (clients may fold them away).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seeded_through: Option<u64>,
+    /// The session ignores what the project folder configures: instruction files
+    /// (`AGENTS.md`, `CLAUDE.md`, `.d1v/AGENTS.md`), the model endpoint in its `.env`, and
+    /// any project settings or project MCP servers. Set when the session is created
+    /// (`sessions.create`) and never changed. Anything that reads configuration from the
+    /// session's folder must check it. Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
     /// Stable index into the client's tag palette, so a session keeps its colour.
     pub color: u8,
     /// Last event sequence number in this session.
@@ -218,6 +225,7 @@ mod tests {
             side_of: None,
             report_to: None,
             seeded_through: None,
+            bare: false,
             color: 3,
             last_seq: 12,
             created_at: 1,
@@ -251,6 +259,7 @@ mod tests {
         assert!(value.get("project_root").is_none());
         assert!(value.get("branch").is_none());
         assert!(value.get("effort").is_none());
+        assert!(value.get("bare").is_none(), "sent only when true");
         assert_eq!(value["worktree"], false);
         assert_eq!(value["title_source"], "placeholder");
     }

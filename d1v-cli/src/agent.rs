@@ -64,6 +64,8 @@ pub enum AgentCommand {
         command: AgentProjectCommand,
     },
     InitRuntime(InitRuntimeArgs),
+    /// Run one prompt with the local coding agent and exit (for scripts and CI)
+    Run(crate::agent_run::RunArgs),
 }
 
 #[derive(Subcommand)]
@@ -1590,6 +1592,7 @@ pub(crate) async fn run_agent_relay_forever(
 
 pub async fn run(ctx: &Context, command: AgentCommand) -> Result {
     match command {
+        AgentCommand::Run(args) => crate::agent_run::run(ctx, args).await,
         AgentCommand::InitHome(args) => {
             let mut config = load_agent_config()?;
             ensure_home_layout(&args.path)?;

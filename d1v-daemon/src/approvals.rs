@@ -207,6 +207,9 @@ impl Approver for Approvals {
             self.pending.lock().unwrap().remove(&approval_id);
             self.set_state(session_id, SessionState::Running);
             match answer {
+                // A client with nobody to ask (`d1v agent run`) says so: a refusal, but
+                // not one the user made, and the log must not say otherwise.
+                Ok(Ok((Decision::Unavailable, _, _))) => (Decision::Unavailable, None, None),
                 Ok(Ok((decision, by, feedback))) => (decision, Some(by), feedback),
                 _ => (Decision::Unavailable, None, None),
             }

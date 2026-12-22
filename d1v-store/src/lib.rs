@@ -208,6 +208,11 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (source, source_id)
     ) WITHOUT ROWID;
     "#,
+    // 7: sessions that ignore the project's own configuration (`sessions.create` with
+    // `bare`).
+    r#"
+    ALTER TABLE sessions ADD COLUMN bare INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// Per-connection tuning, for the writer and every reader. Each is safe for a desktop
@@ -456,7 +461,7 @@ macro_rules! session_columns {
         "id, title, cwd, parent_id, state, preset, engine, provider, \
          model, color, last_seq, created_at, updated_at, \
          emoji, title_source, project_root, branch, effort, worktree, \
-         forked_from, side_of, report_to, seeded_through"
+         forked_from, side_of, report_to, seeded_through, bare"
     };
 }
 macro_rules! inbox_columns {
@@ -506,6 +511,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         side_of: row.get(20)?,
         report_to: row.get(21)?,
         seeded_through: row.get::<_, Option<i64>>(22)?.map(|seq| seq as u64),
+        bare: row.get(23)?,
     })
 }
 
@@ -568,7 +574,7 @@ const SQL_INSERT_SESSION: &str = concat!(
     "INSERT INTO sessions(",
     session_columns!(),
     ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-     ?20, ?21, ?22, ?23)"
+     ?20, ?21, ?22, ?23, ?24)"
 );
 
 /// Reserves `?1` sequence numbers and returns the last one.
@@ -948,6 +954,7 @@ impl SessionStore for SqliteStore {
                 side_of: new.side_of,
                 report_to: new.report_to,
                 seeded_through: new.seeded_through,
+                bare: new.bare,
                 color: (created % PALETTE_SIZE) as u8,
                 last_seq: 0,
                 created_at: now,
@@ -979,6 +986,7 @@ impl SessionStore for SqliteStore {
                     info.side_of,
                     info.report_to,
                     info.seeded_through.map(|seq| seq as i64),
+                    info.bare,
                 ])
                 .map_err(db)?;
             if let Some(base) = &new.worktree_base {
