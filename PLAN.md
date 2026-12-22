@@ -41,6 +41,25 @@
     session-switch latency and streaming smoothness in the apps, energy, cold launch of
     Claude and ChatGPT.
 
+## Current Execution: task completion benchmark
+
+- Goal: compare d1vd with the mainstream command-line coding agents on the same
+  Terminal-Bench 2.0 tasks and the same existing model, while preserving per-trial
+  events and token/tool usage.
+- Background: the existing `bench/agents` suite measures agent overhead against a
+  scripted model, not successful task completion. The Harbor adapter and one-shot
+  daemon client added on this branch still need a reproducible command, early failure
+  checks, and documentation.
+- Selected validators: `@session-runtime-qa`, `@cli-json-qa`, `@api-backend-qa`,
+  `@docs-adoption-qa`.
+- Todo:
+  - [ ] Harden the Terminal-Bench launcher and D1V adapter.
+  - [ ] Document Linux binary builds, required credentials, the comparison command,
+    and result interpretation.
+  - [ ] Add focused offline checks for the helpers and record their evidence.
+  - [ ] Run live one-task one-model comparisons when the Harbor dataset, model key,
+    and Linux daemon binaries are available; otherwise record the environment blocker.
+
 # WorkBuddy CodeBuddy CLI
 
 - Goal: expose the existing CodeBuddy installation in the native D1V session picker.
