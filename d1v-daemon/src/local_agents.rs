@@ -40,6 +40,7 @@ pub fn binary(id: &str) -> Option<PathBuf> {
             "/usr/local/bin".into(),
             "/Applications/Codex.app/Contents/Resources".into(),
         ]);
+        dirs.extend(node_dirs(&home));
     }
     dirs.extend(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -71,6 +72,35 @@ pub fn binary(id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Where Node version managers and other package managers put commands. A daemon started from
+/// Finder does not get them on PATH, so an installed agent would look missing.
+fn node_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        ".volta/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".claude/local",
+        ".asdf/shims",
+        ".local/share/mise/shims",
+        "Library/pnpm",
+        ".local/share/pnpm",
+    ]
+    .map(|dir| home.join(dir))
+    .into();
+    for (root, bin) in [
+        (".nvm/versions/node", "bin"),
+        (
+            "Library/Application Support/fnm/node-versions",
+            "installation/bin",
+        ),
+        (".local/share/fnm/node-versions", "installation/bin"),
+    ] {
+        let versions = std::fs::read_dir(home.join(root)).into_iter().flatten();
+        dirs.extend(versions.flatten().map(|v| v.path().join(bin)));
+    }
+    dirs
 }
 
 // Finder-launched apps normally lack Homebrew's node on PATH. npm launchers
@@ -589,6 +619,14 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn version_manager_folders_are_searched() {
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join(".nvm/versions/node/v22.1.0/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(node_dirs(home.path()).contains(&bin));
     }
 
     #[test]

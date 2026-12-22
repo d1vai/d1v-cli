@@ -20,7 +20,9 @@ impl From<String> for Login {
     }
 }
 
-/// OpenCode's active logins, Go keys first. A browser sign-in is saved as OAuth with its workspace.
+/// OpenCode's active logins that can have a Go plan, Go keys first. A browser sign-in is saved as
+/// OAuth with its workspace; OpenCode renews an expired one when it runs, so those are left out
+/// rather than read as refused.
 fn saved_go(dir: &Path) -> Vec<Login> {
     let query = || -> rusqlite::Result<Vec<Login>> {
         let db =
@@ -34,6 +36,7 @@ fn saved_go(dir: &Path) -> Vec<Login> {
                              OR connector_id IN ('opencode-go','opencode'))
                AND json_valid(value)
                AND length(coalesce(json_extract(value,'$.key'),json_extract(value,'$.access')))>0
+               AND coalesce(json_extract(value,'$.expires'),9e15) > unixepoch()*1000
              ORDER BY (integration_id='opencode-go' OR connector_id='opencode-go') IS TRUE DESC,
                       time_updated DESC LIMIT 3",
         )?;
@@ -46,6 +49,63 @@ fn saved_go(dir: &Path) -> Vec<Login> {
         .collect()
     };
     query().unwrap_or_default()
+}
+
+/// Everything OpenCode is signed in to, by its own id for it: it works with any provider, not
+/// only its own plans.
+fn opencode_connected(dir: &Path) -> Vec<String> {
+    let query = || -> rusqlite::Result<Vec<String>> {
+        let db =
+            Connection::open_with_flags(dir.join("opencode.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        let mut rows = db.prepare(
+            "SELECT DISTINCT coalesce(integration_id,connector_id) FROM credential
+             WHERE coalesce(active,1)<>0 AND coalesce(integration_id,connector_id) IS NOT NULL
+             ORDER BY 1",
+        )?;
+        rows.query_map([], |row| row.get(0))?.collect()
+    };
+    let saved = query().unwrap_or_default();
+    if !saved.is_empty() {
+        return saved;
+    }
+    let auth = read(dir.join("auth.json"));
+    auth.as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Tokens and cost OpenCode recorded on this computer in the last 7 days, with every provider.
+fn opencode_week(dir: &Path) -> Option<Value> {
+    let db = Connection::open_with_flags(dir.join("opencode.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()?;
+    db.busy_timeout(Duration::from_millis(250)).ok()?;
+    // `message` is where versions before 2 keep them.
+    ["session_message", "message"]
+        .into_iter()
+        .find_map(|table| {
+            let sum = format!(
+                "SELECT count(*), coalesce(sum(json_extract(data,'$.cost')),0.0),
+                    sum(json_extract(data,'$.tokens.input')
+                      + coalesce(json_extract(data,'$.tokens.output'),0)
+                      + coalesce(json_extract(data,'$.tokens.reasoning'),0)
+                      + coalesce(json_extract(data,'$.tokens.cache.read'),0)
+                      + coalesce(json_extract(data,'$.tokens.cache.write'),0))
+             FROM {table}
+             WHERE time_created > (unixepoch()-7*86400)*1000 AND json_valid(data)
+               AND json_extract(data,'$.tokens.input') IS NOT NULL"
+            );
+            let (count, cost, tokens) = db
+                .query_row(&sum, [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, f64>(1)?,
+                        row.get::<_, Option<f64>>(2)?,
+                    ))
+                })
+                .ok()?;
+            (count > 0).then(|| json!({"tokens": tokens.unwrap_or(0.), "cost": cost}))
+        })
 }
 
 fn env(name: &str) -> Option<String> {
@@ -63,14 +123,18 @@ fn credentials(id: &str, home: &Path) -> Vec<Login> {
     credential(id, home).map(Login::from).into_iter().collect()
 }
 
+fn opencode_data(home: &Path) -> PathBuf {
+    env("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("opencode")
+}
+
 fn go_credentials(home: &Path) -> Vec<Login> {
     if let Some(key) = env("D1V_OPENCODE_GO_KEY") {
         return vec![key.into()];
     }
-    let dir = env("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".local/share"))
-        .join("opencode");
+    let dir = opencode_data(home);
     let saved = saved_go(&dir);
     if !saved.is_empty() {
         return saved;
@@ -246,6 +310,44 @@ async fn fetch(id: &'static str, name: &str) -> Value {
     row
 }
 
+/// OpenCode: the Go plan's limits when there is one, otherwise what it is signed in to; and in
+/// both cases what it used here.
+async fn opencode() -> Value {
+    let mut row = fetch("opencode", AGENTS[3].1).await;
+    if row["status"] == "not_installed" {
+        return row;
+    }
+    let local = tokio::task::spawn_blocking(|| {
+        let dir = opencode_data(&d1v_core::home_dir()?);
+        Some((opencode_connected(&dir), opencode_week(&dir)))
+    })
+    .await
+    .ok()
+    .flatten();
+    let Some((connected, week)) = local else {
+        return row;
+    };
+    if let Some(week) = week {
+        row["week"] = week;
+    }
+    let connected = working_logins(connected, row["status"].as_str().unwrap_or_default());
+    if row["status"] != "ok" && !connected.is_empty() {
+        row["status"] = json!("signed_in");
+    }
+    row["connected"] = json!(connected);
+    row
+}
+
+/// The logins left after what the usage request said about OpenCode's own.
+fn working_logins(mut connected: Vec<String>, status: &str) -> Vec<String> {
+    connected.retain(|id| match status {
+        "no_plan" => id != "opencode-go",
+        "denied" => id != "opencode-go" && id != "opencode",
+        _ => true,
+    });
+    connected
+}
+
 fn client() -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .user_agent("D1V/1.0")
@@ -311,19 +413,22 @@ fn codebuddy_credits(v: &Value) -> Option<Value> {
     })
 }
 
-async fn codebuddy() -> Option<Value> {
-    binary("codebuddy")?;
+async fn codebuddy() -> Value {
     let mut row = json!({
         "id": "codebuddy", "name": "CodeBuddy · WorkBuddy",
         "status": "no_credentials", "windows": [],
         "account": "default", "accounts": ["default"]
     });
+    if binary("codebuddy").is_none() {
+        row["status"] = json!("not_installed");
+        return row;
+    }
     let login = tokio::task::spawn_blocking(|| codebuddy_login(&d1v_core::home_dir()?))
         .await
         .ok()
         .flatten();
     let Some(login) = login else {
-        return Some(row);
+        return row;
     };
     row["status"] = json!("unavailable");
     let (Some(host), Some(key), Some(client)) = (
@@ -331,7 +436,7 @@ async fn codebuddy() -> Option<Value> {
         token(&login["auth"]["accessToken"]),
         client(),
     ) else {
-        return Some(row);
+        return row;
     };
     let response = client
         .post(format!(
@@ -356,7 +461,7 @@ async fn codebuddy() -> Option<Value> {
             row["status"] = json!(reason);
         }
     }
-    Some(row)
+    row
 }
 
 pub async fn list() -> Value {
@@ -364,12 +469,10 @@ pub async fn list() -> Value {
         fetch("codex", AGENTS[0].1),
         fetch("claude", AGENTS[1].1),
         fetch("copilot", AGENTS[2].1),
-        fetch("opencode", "OpenCode Go"),
+        opencode(),
         codebuddy()
     );
-    let mut providers = vec![a, b, c, d];
-    providers.extend(e);
-    json!({"providers":providers})
+    json!({"providers":[a, b, c, d, e]})
 }
 
 #[cfg(test)]
@@ -426,6 +529,49 @@ mod tests {
                 org: Some("org_1".into())
             }]
         );
+    }
+
+    #[test]
+    fn opencode_counts_any_login_and_its_own_records() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(opencode_connected(dir.path()).is_empty());
+        assert_eq!(opencode_week(dir.path()), None);
+        std::fs::write(
+            dir.path().join("auth.json"),
+            r#"{"anthropic":{"type":"api","key":"k"}}"#,
+        )
+        .unwrap();
+        assert_eq!(opencode_connected(dir.path()), ["anthropic"]);
+
+        let db = Connection::open(dir.path().join("opencode.db")).unwrap();
+        db.execute_batch(
+            r#"
+            CREATE TABLE credential (integration_id TEXT, connector_id TEXT, active INTEGER, value TEXT, time_updated INTEGER);
+            INSERT INTO credential VALUES ('opencode',NULL,1,'{"type":"oauth","access":"old","expires":1}',2),
+                ('opencode',NULL,0,'{}',1), ('groq',NULL,NULL,'{}',1), ('off',NULL,0,'{}',1);
+            CREATE TABLE session_message (time_created INTEGER, data TEXT);
+            INSERT INTO session_message VALUES
+                (unixepoch()*1000,'{"cost":0.5,"tokens":{"input":10,"output":5,"cache":{"read":100,"write":0}}}'),
+                (unixepoch()*1000,'{"cost":0.25,"tokens":{"input":1,"output":1}}'),
+                (unixepoch()*1000,'{"type":"user"}'),
+                ((unixepoch()-8*86400)*1000,'{"cost":9,"tokens":{"input":9,"output":9}}');"#,
+        )
+        .unwrap();
+        assert_eq!(opencode_connected(dir.path()), ["groq", "opencode"]);
+        assert_eq!(
+            opencode_week(dir.path()),
+            Some(json!({"tokens":117.0,"cost":0.75}))
+        );
+        // Expired: OpenCode renews it itself, so it is not sent and not called refused.
+        assert!(saved_go(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_login_without_the_plan_still_counts() {
+        let logins = || vec!["groq".into(), "opencode".into(), "opencode-go".into()];
+        assert_eq!(working_logins(logins(), "no_plan"), ["groq", "opencode"]);
+        assert_eq!(working_logins(logins(), "denied"), ["groq"]);
+        assert_eq!(working_logins(logins(), "ok").len(), 3);
     }
 
     #[test]
