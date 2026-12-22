@@ -2,12 +2,14 @@
 //! themselves, so every trait here is `Send + Sync` and takes `&self`.
 
 use d1v_proto::{
-    Attachment, Delivery, Effort, Engine, Event, EventBody, Grant, Mention, MessageSource, Millis,
-    PermissionPreset, SessionId, SessionInfo, SessionState, TaskId, TaskInfo, TaskKind, TaskState,
-    TitleSource, TurnId,
+    Attachment, Delivery, Effort, Engine, Event, EventBody, FileRestoreReport, Grant, Mention,
+    MessageSource, Millis, PermissionPreset, SessionId, SessionInfo, SessionState, TaskId,
+    TaskInfo, TaskKind, TaskState, TitleSource, TurnId,
 };
 
-use crate::Result;
+use serde::{Deserialize, Serialize};
+
+use crate::{CoreError, Result};
 
 pub trait Store:
     SessionStore + EventLog + Inbox + TaskStore + GrantStore + Journal + Leases + Send + Sync
@@ -279,6 +281,41 @@ pub struct JournalEntry {
     /// Hash of what the tool wrote; `None` when the tool deleted the file.
     pub after_hash: Option<String>,
     pub at: Millis,
+    /// Unix permission bits before the change, when they are known.
+    pub before_mode: Option<u32>,
+    /// Something other than this turn's recorded changes changed the file between two of
+    /// them, so going back to `before_hash` would lose that.
+    pub foreign: bool,
+}
+
+/// One file of a [`RestoreIntent`]. `None` hashes mean "no file".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreItem {
+    pub path: String,
+    /// What the file must hold for the restore to touch it.
+    pub from_hash: Option<String>,
+    pub from_mode: Option<u32>,
+    pub to_hash: Option<String>,
+    /// Permission bits for a file that has to be created again.
+    pub to_mode: Option<u32>,
+}
+
+/// A restore of files that is about to happen, stored before the first file is touched
+/// and removed once its events are in the log, so a daemon that dies in between can
+/// finish it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RestoreIntent {
+    /// Also the turn id of the restore's journal entries.
+    pub id: String,
+    pub session_id: SessionId,
+    pub through_seq: u64,
+    /// The conversation is rewound to `through_seq` as well.
+    pub conversation: bool,
+    /// The log's last sequence number when the restore began.
+    pub log_end: u64,
+    pub items: Vec<RestoreItem>,
+    /// What planning already decided: the skipped files and the counts.
+    pub report: FileRestoreReport,
 }
 
 pub trait Journal {
@@ -296,6 +333,44 @@ pub trait Journal {
     fn blob(&self, hash: &str) -> Result<Vec<u8>>;
     /// Stores bytes by content hash and returns the hash.
     fn put_blob(&self, bytes: &[u8]) -> Result<String>;
+    /// [`Journal::record_change`] with the file's permission bits before the change.
+    fn record_change_with_mode(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+        _before_mode: Option<u32>,
+    ) -> Result<()> {
+        self.record_change(session_id, turn_id, path, before, after)
+    }
+    /// Journals one file of a restore under the restore's id, before the file is
+    /// touched. The blobs exist already. Called again for the same file it replaces
+    /// what the file holds afterwards, for a file that could not be restored.
+    fn record_restore(
+        &self,
+        _session_id: &str,
+        _restore_id: &str,
+        _item: &RestoreItem,
+        _after_hash: Option<&str>,
+    ) -> Result<()> {
+        Err(no_restores())
+    }
+    fn begin_restore(&self, _intent: &RestoreIntent) -> Result<()> {
+        Err(no_restores())
+    }
+    fn end_restore(&self, _restore_id: &str) -> Result<()> {
+        Err(no_restores())
+    }
+    /// Restores begun and not ended, oldest first.
+    fn open_restores(&self) -> Result<Vec<RestoreIntent>> {
+        Ok(Vec::new())
+    }
+}
+
+fn no_restores() -> CoreError {
+    CoreError::Unavailable("this store cannot restore files".into())
 }
 
 pub trait Leases {

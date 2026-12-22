@@ -150,13 +150,17 @@ pub struct SessionsForkParams {
     pub through_seq: Option<u64>,
 }
 
-/// `sessions.rewind`. Result: the appended `rewound` [`crate::Event`].
+/// `sessions.rewind`. Result: the appended `rewound` [`crate::Event`]; with a `restore`
+/// that includes files, a [`crate::SessionsRewindResult`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SessionsRewindParams {
     pub session_id: SessionId,
     /// The conversation goes back to the state right after this event; to undo a user
     /// message and everything after it, the message's `seq - 1`.
     pub through_seq: u64,
+    /// What goes back. Absent: the conversation only, as before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<crate::RewindScope>,
 }
 
 /// `sessions.side`. Result: the side session's `SessionInfo`.
@@ -206,6 +210,11 @@ mod tests {
         let params: SessionsRewindParams =
             serde_json::from_value(json!({"session_id": "ses_1", "through_seq": 7})).unwrap();
         assert_eq!(params.through_seq, 7);
+        assert_eq!(params.restore, None);
+        assert_eq!(
+            serde_json::to_value(&params).unwrap(),
+            json!({"session_id": "ses_1", "through_seq": 7})
+        );
         assert!(
             serde_json::from_value::<SessionsRewindParams>(json!({"session_id": "ses_1"})).is_err()
         );

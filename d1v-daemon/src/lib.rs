@@ -11,6 +11,7 @@ pub mod hub;
 pub mod import;
 mod local_agents;
 pub mod models;
+pub mod restore;
 pub mod rpc;
 pub mod runner;
 pub mod server;
@@ -40,6 +41,7 @@ use crate::{
     external::Externals,
     hub::Hub,
     models::Models,
+    restore::Restorer,
     rpc::Rpc,
     runner::{Runner, TurnEngine},
     titles::{TitleSink, Titles},
@@ -60,6 +62,8 @@ pub struct DaemonConfig {
     /// The user's home folder, for `~/.d1v/commands` and `~/.claude/commands`. `None`
     /// offers project commands only.
     pub user_home: Option<std::path::PathBuf>,
+    /// Where deleted files go; `None` is the user's Trash.
+    pub trash_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for DaemonConfig {
@@ -70,6 +74,7 @@ impl Default for DaemonConfig {
             max_steps: 200,
             approval_timeout: Duration::from_secs(30 * 60),
             sandbox: true,
+            trash_dir: None,
             #[cfg(not(windows))]
             user_home: std::env::var_os("HOME").map(std::path::PathBuf::from),
             #[cfg(windows)]
@@ -78,7 +83,7 @@ impl Default for DaemonConfig {
     }
 }
 
-struct AgentEngine(Arc<Agent>);
+struct AgentEngine(Arc<Agent>, Arc<Restorer>);
 
 #[async_trait]
 impl TurnEngine for AgentEngine {
@@ -104,6 +109,25 @@ impl TurnEngine for AgentEngine {
 
     fn rewind(&self, session_id: &str, through_seq: u64) -> d1v_core::Result<d1v_proto::Event> {
         self.0.rewind(session_id, through_seq)
+    }
+
+    fn rewind_files(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+        conversation: bool,
+    ) -> d1v_core::Result<d1v_proto::SessionsRewindResult> {
+        let checked = self.0.check_rewind(session_id, through_seq)?;
+        self.1.run(checked, through_seq, conversation)
+    }
+
+    fn rewind_preview(
+        &self,
+        session_id: &str,
+        through_seq: u64,
+    ) -> d1v_core::Result<d1v_proto::SessionsRewindPreviewResult> {
+        let checked = self.0.check_rewind(session_id, through_seq)?;
+        self.1.preview(checked, through_seq)
     }
 }
 
@@ -173,10 +197,13 @@ impl Daemon {
             waker: waker.clone(),
         };
 
-        let tools = builtin_tools(ToolsConfig {
+        let tools_config = ToolsConfig {
             sandbox: config.sandbox,
+            trash_dir: config.trash_dir.clone(),
             ..ToolsConfig::for_paths(&paths)
-        });
+        };
+        let restorer = Arc::new(Restorer::new(services.clone(), tools_config.trash()));
+        let tools = builtin_tools(tools_config);
         let agent_config = AgentConfig {
             max_steps: config.max_steps,
             // Spec 3.11: full text of capped tool output, kept seven days.
@@ -192,12 +219,13 @@ impl Daemon {
                 tracing::warn!(session = %session.id, %error, "could not repair session");
             }
         }
+        restorer.recover();
         supervisor.start().await?;
 
         let runner = Runner::new(
             store.clone(),
             hub.clone(),
-            Arc::new(AgentEngine(agent)),
+            Arc::new(AgentEngine(agent, restorer)),
             Some(titles),
         );
         let _ = waker.0.set(Arc::downgrade(&runner));

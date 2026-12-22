@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use d1v_core::{
     CoreError, EventLog, GrantStore, ImportRecord, Inbox, InboxItem, Journal, JournalEntry, Leases,
-    MessageExtras, NewSession, Paths, Result, SessionPatch, SessionStore, TaskFilter, TaskRecord,
-    TaskStore, new_id, now_ms,
+    MessageExtras, NewSession, Paths, RestoreIntent, RestoreItem, Result, SessionPatch,
+    SessionStore, TaskFilter, TaskRecord, TaskStore, new_id, now_ms,
 };
 use d1v_proto::{
     Delivery, Event, EventBody, Grant, MessageSource, Millis, SessionId, SessionInfo, SessionState,
@@ -207,6 +207,20 @@ const MIGRATIONS: &[&str] = &[
         imported_at  INTEGER NOT NULL,
         PRIMARY KEY (source, source_id)
     ) WITHOUT ROWID;
+    "#,
+    // 7: restoring files with a rewind.
+    r#"
+    -- Unix permission bits before the change; NULL when unknown (rows written before
+    -- this version, files that did not exist, Windows).
+    ALTER TABLE file_journal ADD COLUMN before_mode INTEGER;
+    -- 1 when something else changed the file between two changes of the same turn.
+    ALTER TABLE file_journal ADD COLUMN foreign_change INTEGER NOT NULL DEFAULT 0;
+    -- Restores that have begun and not ended (JSON of `RestoreIntent`).
+    CREATE TABLE file_restores (
+        seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+        id     TEXT NOT NULL UNIQUE,
+        intent TEXT NOT NULL
+    );
     "#,
 ];
 
@@ -471,7 +485,7 @@ macro_rules! task_columns {
 }
 macro_rules! journal_columns {
     () => {
-        "session_id, turn_id, path, before_hash, after_hash, at"
+        "session_id, turn_id, path, before_hash, after_hash, at, before_mode, foreign_change"
     };
 }
 
@@ -527,6 +541,8 @@ fn journal_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
         before_hash: row.get(3)?,
         after_hash: row.get(4)?,
         at: row.get(5)?,
+        before_mode: row.get(6)?,
+        foreign: row.get(7)?,
     })
 }
 
@@ -645,12 +661,19 @@ const SQL_GRANTS: &str =
 
 const SQL_JOURNAL_EXISTS: &str =
     "SELECT 1 FROM file_journal WHERE session_id = ?1 AND turn_id = ?2 AND path = ?3";
-const SQL_JOURNAL_UPDATE: &str = "UPDATE file_journal SET after_hash = ?1
+const SQL_JOURNAL_UPDATE: &str = "UPDATE file_journal SET after_hash = ?1,
+         foreign_change = foreign_change OR after_hash IS NOT ?5
      WHERE session_id = ?2 AND turn_id = ?3 AND path = ?4";
 const SQL_JOURNAL_INSERT: &str = concat!(
     "INSERT INTO file_journal(",
     journal_columns!(),
-    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)"
+);
+const SQL_JOURNAL_RESTORE: &str = concat!(
+    "INSERT INTO file_journal(",
+    journal_columns!(),
+    ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)
+     ON CONFLICT(session_id, turn_id, path) DO UPDATE SET after_hash = excluded.after_hash"
 );
 const SQL_JOURNAL_SESSION: &str = concat!(
     "SELECT ",
@@ -1734,6 +1757,18 @@ impl Journal for SqliteStore {
         before: Option<&[u8]>,
         after: Option<&[u8]>,
     ) -> Result<()> {
+        self.record_change_with_mode(session_id, turn_id, path, before, after, None)
+    }
+
+    fn record_change_with_mode(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+        path: &str,
+        before: Option<&[u8]>,
+        after: Option<&[u8]>,
+        before_mode: Option<u32>,
+    ) -> Result<()> {
         // Blobs first and outside the writer lock: a journal row never points at a
         // missing blob, and file I/O never blocks other writers.
         let after_hash = after.map(|bytes| self.put_blob(bytes)).transpose()?;
@@ -1748,7 +1783,7 @@ impl Journal for SqliteStore {
             let updated = tx
                 .prepare_cached(SQL_JOURNAL_UPDATE)
                 .map_err(db)?
-                .execute(params![after_hash, session_id, turn_id, path])
+                .execute(params![after_hash, session_id, turn_id, path, before_hash])
                 .map_err(db)?;
             if updated == 0 {
                 if known && let (Some(bytes), Some(hash)) = (before, &before_hash) {
@@ -1764,7 +1799,8 @@ impl Journal for SqliteStore {
                         path,
                         before_hash,
                         after_hash,
-                        now_ms()
+                        now_ms(),
+                        before_mode
                     ])
                     .map_err(db)?;
             }
@@ -1805,6 +1841,58 @@ impl Journal for SqliteStore {
         let hash = sha256_hex(bytes);
         self.write_blob(&hash, bytes)?;
         Ok(hash)
+    }
+
+    fn record_restore(
+        &self,
+        session_id: &str,
+        restore_id: &str,
+        item: &RestoreItem,
+        after_hash: Option<&str>,
+    ) -> Result<()> {
+        self.writer()
+            .prepare_cached(SQL_JOURNAL_RESTORE)
+            .map_err(db)?
+            .execute(params![
+                session_id,
+                restore_id,
+                item.path,
+                item.from_hash,
+                after_hash,
+                now_ms(),
+                item.from_mode
+            ])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn begin_restore(&self, intent: &RestoreIntent) -> Result<()> {
+        let text = to_json(intent)?;
+        self.writer()
+            .prepare_cached("INSERT INTO file_restores(id, intent) VALUES (?1, ?2)")
+            .map_err(db)?
+            .execute(params![intent.id, text])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn end_restore(&self, restore_id: &str) -> Result<()> {
+        self.writer()
+            .prepare_cached("DELETE FROM file_restores WHERE id = ?1")
+            .map_err(db)?
+            .execute([restore_id])
+            .map_err(db)?;
+        Ok(())
+    }
+
+    fn open_restores(&self) -> Result<Vec<RestoreIntent>> {
+        self.read(|conn| {
+            let mut stmt = conn
+                .prepare_cached("SELECT intent FROM file_restores ORDER BY seq")
+                .map_err(db)?;
+            let rows = stmt.query_map([], |row| json_col(row, 0)).map_err(db)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>().map_err(db)
+        })
     }
 }
 

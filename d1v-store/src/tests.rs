@@ -546,6 +546,58 @@ fn journal_first_before_wins() {
 }
 
 #[test]
+fn the_journal_notes_foreign_changes_modes_and_restores() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let record = |turn: &str, before: Option<&[u8]>, after: Option<&[u8]>, mode| {
+        store
+            .record_change_with_mode("s", turn, "/p/a", before, after, mode)
+            .unwrap()
+    };
+    record("t1", Some(b"v0"), Some(b"v1"), Some(0o755));
+    record("t1", Some(b"v1"), Some(b"v2"), Some(0o600));
+    let row = store.journal("s", Some("t1")).unwrap().remove(0);
+    assert_eq!((row.before_mode, row.foreign), (Some(0o755), false));
+    // The file held something else than what the turn wrote last.
+    record("t1", Some(b"other"), Some(b"v3"), None);
+    record("t1", Some(b"v3"), Some(b"v4"), None);
+    assert!(store.journal("s", Some("t1")).unwrap()[0].foreign);
+    // Deleted and created again within a turn is one unbroken chain.
+    record("t2", Some(b"v4"), None, None);
+    record("t2", None, Some(b"v5"), None);
+    assert!(!store.journal("s", Some("t2")).unwrap()[0].foreign);
+
+    let item = RestoreItem {
+        path: "/p/a".into(),
+        from_hash: Some(sha256_hex(b"v5")),
+        from_mode: Some(0o644),
+        to_hash: Some(sha256_hex(b"v4")),
+        to_mode: None,
+    };
+    let intent = RestoreIntent {
+        id: "restore_1".into(),
+        session_id: "s".into(),
+        through_seq: 3,
+        conversation: true,
+        log_end: 9,
+        items: vec![item.clone()],
+        report: Default::default(),
+    };
+    store.begin_restore(&intent).unwrap();
+    assert_eq!(store.open_restores().unwrap(), vec![intent]);
+    store
+        .record_restore("s", "restore_1", &item, item.to_hash.as_deref())
+        .unwrap();
+    store
+        .record_restore("s", "restore_1", &item, item.from_hash.as_deref())
+        .unwrap();
+    let row = store.journal("s", Some("restore_1")).unwrap().remove(0);
+    assert_eq!(row.after_hash, item.from_hash);
+    assert!(!row.foreign);
+    store.end_restore("restore_1").unwrap();
+    assert!(store.open_restores().unwrap().is_empty());
+}
+
+#[test]
 fn in_memory_blobs() {
     let store = SqliteStore::open_in_memory().unwrap();
     let hash = store.put_blob(b"hello").unwrap();
@@ -1067,7 +1119,7 @@ fn queries_use_indexes() {
         (
             "journal_update".into(),
             SQL_JOURNAL_UPDATE.into(),
-            vec![text("h"), text("s"), text("t"), text("p")],
+            vec![text("h"), text("s"), text("t"), text("p"), text("b")],
         ),
         (
             "journal_session".into(),
@@ -1342,7 +1394,7 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 6);
+    assert_eq!(MIGRATIONS.len(), 7);
     let old = store.session("ses_old").unwrap();
     // Version 4: no effort and no worktree for sessions from before.
     assert_eq!(old.effort, None);

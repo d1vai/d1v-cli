@@ -23,6 +23,7 @@ pub mod patch;
 pub mod permissions;
 mod question;
 mod read;
+pub mod restore;
 pub mod sandbox;
 mod search;
 #[doc(hidden)]
@@ -88,6 +89,13 @@ impl ToolsConfig {
             task_root: Some(paths.root.join("tasks")),
             ..Self::default()
         }
+    }
+
+    /// The folder deleted files are moved to.
+    pub fn trash(&self) -> PathBuf {
+        self.trash_dir
+            .clone()
+            .unwrap_or_else(|| fsx::default_trash_dir(&self.home))
     }
 }
 

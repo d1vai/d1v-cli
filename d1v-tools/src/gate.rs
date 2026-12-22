@@ -185,21 +185,26 @@ pub fn lease(ctx: &ToolContext, path: &Path) -> Result<(), ToolOutput> {
 }
 
 /// Records the change in the session's journal. A failure is reported, not fatal:
-/// the file has already changed.
+/// the file has already changed. The permission bits are read now: a delete is journaled
+/// before the file goes, and an edit keeps them.
 pub fn journal(
     ctx: &ToolContext,
     path: &Path,
     before: Option<&[u8]>,
     after: Option<&[u8]>,
 ) -> Option<String> {
+    let mode = before
+        .and_then(|_| std::fs::metadata(path).ok())
+        .and_then(|meta| fsx::mode_of(&meta));
     ctx.services
         .store
-        .record_change(
+        .record_change_with_mode(
             &ctx.session_id,
             &ctx.turn_id,
             &fsx::display(path),
             before,
             after,
+            mode,
         )
         .err()
         .map(|error| format!("\n(warning: the change could not be journaled for undo: {error})"))

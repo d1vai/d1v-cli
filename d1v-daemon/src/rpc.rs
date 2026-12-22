@@ -22,6 +22,7 @@ use d1v_proto::{
     ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef, SessionState,
     SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsImportParams,
     SessionsImportResult, SessionsListParams, SessionsListResult, SessionsRewindParams,
+    SessionsRewindPreviewParams, SessionsRewindPreviewResult, SessionsRewindResult,
     SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams,
     TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
 };
@@ -58,6 +59,28 @@ pub trait SessionControl: Send + Sync {
     fn rewind(&self, _session_id: &str, _through_seq: u64) -> Result<d1v_proto::Event> {
         Err(CoreError::Unavailable(
             "rewinding is not supported here".into(),
+        ))
+    }
+    /// Takes the files the session changed back to how they were after event
+    /// `through_seq`, and the conversation too when asked. Blocks on file I/O.
+    fn rewind_files(
+        &self,
+        _session_id: &str,
+        _through_seq: u64,
+        _conversation: bool,
+    ) -> Result<SessionsRewindResult> {
+        Err(CoreError::Unavailable(
+            "restoring files is not supported here".into(),
+        ))
+    }
+    /// What [`SessionControl::rewind_files`] would do. Changes nothing.
+    fn rewind_preview(
+        &self,
+        _session_id: &str,
+        _through_seq: u64,
+    ) -> Result<SessionsRewindPreviewResult> {
+        Err(CoreError::Unavailable(
+            "restoring files is not supported here".into(),
         ))
     }
     /// Compacts the session's history now; refused while a turn runs. False when there
@@ -141,6 +164,7 @@ const DISPATCHED: &[&str] = &[
     methods::SESSIONS_SIDE,
     methods::SESSIONS_COMPACT,
     methods::SESSIONS_REWIND,
+    methods::SESSIONS_REWIND_PREVIEW,
     methods::INBOX_LIST,
     methods::INBOX_CANCEL,
     methods::INBOX_PROMOTE,
@@ -203,6 +227,7 @@ fn tail_events(
                 EventBody::Message { .. }
                 | EventBody::Compacted { .. }
                 | EventBody::TaskNote { .. }
+                | EventBody::FilesRestored { .. }
                 | EventBody::Rewound { .. } => back = prev,
                 _ => return false,
             }
@@ -819,11 +844,35 @@ impl Rpc {
             methods::SESSIONS_REWIND => {
                 let params: SessionsRewindParams = parse(params)?;
                 store.session(&params.session_id)?;
+                let scope = params.restore.unwrap_or_default();
+                if scope.files() {
+                    let control = self.control.clone();
+                    let id = params.session_id.clone();
+                    let result = blocking(move || {
+                        control.rewind_files(&id, params.through_seq, scope.conversation())
+                    })
+                    .await?;
+                    if scope.conversation() {
+                        self.retitle_after_rewind(&params.session_id);
+                    }
+                    return reply(result);
+                }
                 let rewound = self
                     .control
                     .rewind(&params.session_id, params.through_seq)?;
                 self.retitle_after_rewind(&params.session_id);
                 reply(rewound)
+            }
+            methods::SESSIONS_REWIND_PREVIEW => {
+                let params: SessionsRewindPreviewParams = parse(params)?;
+                store.session(&params.session_id)?;
+                let control = self.control.clone();
+                reply(
+                    blocking(move || {
+                        control.rewind_preview(&params.session_id, params.through_seq)
+                    })
+                    .await?,
+                )
             }
             methods::INBOX_LIST => {
                 let params: SessionRef = parse(params)?;

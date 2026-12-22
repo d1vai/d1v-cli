@@ -2708,6 +2708,90 @@ async fn rewinds_and_compactions_compose_in_either_order() {
     fx.daemon.shutdown(true).await;
 }
 
+/// The real `write` and `edit` tools, then a rewind of files and conversation, then one of
+/// files only: the disk follows, the next request says what happened, and the model has
+/// no tool that rewinds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rewind_takes_back_what_the_edit_tools_wrote() {
+    let ids = Arc::new(Mutex::new(PathBuf::new()));
+    let shared = ids.clone();
+    let responder: Responder = Arc::new(move |body| {
+        if last_role(body) == "tool" {
+            return text_reply("done");
+        }
+        let path = shared.lock().unwrap().join("notes.txt");
+        let asked = last_of_role(body, "user");
+        if asked.contains("write it") {
+            unique_tool_reply("write", json!({"path": path, "content": "first\n"}))
+        } else if asked.contains("edit it") {
+            unique_tool_reply(
+                "edit",
+                json!({"path": path, "old_string": "first", "new_string": "second"}),
+            )
+        } else {
+            text_reply("ok")
+        }
+    });
+    let mut fx = fixture_on(fake_model_with(responder, no_title()).await).await;
+    *ids.lock().unwrap() = fx.project.clone();
+    let file = fx.project.join("notes.txt");
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let id = create_session(&mut fx.client, &fx.project, "Files", "accept_edits").await;
+    send_and_finish(&mut fx.client, &id, "write it").await;
+    assert_eq!(read(), "first\n");
+    let events = send_and_finish(&mut fx.client, &id, "edit it").await;
+    assert_eq!(read(), "second\n");
+    let point = user_message_seq(&events, "edit it").unwrap() - 1;
+
+    let params = |restore: &str, through: u64| json!({"session_id": id, "through_seq": through, "restore": restore});
+    let result = fx
+        .client
+        .call("sessions.rewind", params("both", point))
+        .await
+        .unwrap();
+    assert_eq!(result["files"]["files"][0]["action"], "restore", "{result}");
+    assert_eq!(read(), "first\n");
+    let events = send_and_finish(&mut fx.client, &id, "go on").await;
+    let text = last_request(&fx.model);
+    assert!(
+        !text.contains("edit it") && !text.contains("took"),
+        "{text}"
+    );
+
+    // The file guard makes the model read the restored file again before it edits.
+    send_and_finish(&mut fx.client, &id, "edit it").await;
+    assert_eq!(read(), "first\n");
+
+    // Undo the restore, files only: the conversation stays and the model is told.
+    let restored = events
+        .iter()
+        .find(|event| event["type"] == "files_restored")
+        .unwrap()["seq"]
+        .as_u64()
+        .unwrap();
+    fx.client
+        .call("sessions.rewind", params("files", restored - 1))
+        .await
+        .unwrap();
+    assert_eq!(read(), "second\n");
+    send_and_finish(&mut fx.client, &id, "go on").await;
+    let text = last_request(&fx.model);
+    assert!(text.contains("The user took files back"), "{text}");
+
+    let requests = fx.model.requests.lock().unwrap().clone();
+    for tool in requests
+        .iter()
+        .flat_map(|body| body["tools"].as_array().unwrap())
+    {
+        let name = tool["function"]["name"].as_str().unwrap();
+        assert!(
+            !name.contains("rewind") && !name.contains("restore"),
+            "{name}"
+        );
+    }
+    fx.daemon.shutdown(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_session_opens_at_its_latest_turns_and_pages_back_by_turn() {
     let mut fx = composer_fixture().await;
