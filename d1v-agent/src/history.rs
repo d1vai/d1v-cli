@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use d1v_core::{ChatMessage, ImagePart, ReasoningMeta, ToolCallRequest};
 use d1v_proto::{
     Attachment, AttachmentKind, Event, EventBody, FileRestoreReport, Mention, MessageSource,
+    TurnOutcome,
 };
 use serde_json::Value;
 
@@ -17,6 +18,10 @@ pub const OUTCOME_UNKNOWN: &str = "The tool call was interrupted after it was re
 pub const NOT_DISPATCHED: &str = "Error: tool call aborted before dispatch";
 /// DSH `TOOL_NOT_STARTED`: the model asked for the call, but it was never started.
 pub const NOT_STARTED: &str = "The tool call was interrupted before the Harness recorded it as started. Retry it if it is still needed.";
+
+/// Between a message whose turn failed before any reply and the next one. Without it both read
+/// as one request, and a "hi" after a failure starts the work of the message before it.
+pub const UNANSWERED: &str = "The turn for the message above failed before any reply, and nothing was done for it. Do not start on it now. Answer only the message that follows, unless that message asks for the earlier one (for example \"continue\" or \"try again\").";
 
 /// The text for a recorded call that has no result. `started` is whether a
 /// `ToolStarted` marker exists for it; `markers_in_turn` whether its turn has any
@@ -117,6 +122,8 @@ impl History {
             started,
             marked_turns,
         };
+        // Where a turn failed without a word, until the next message.
+        let mut unanswered = None;
         for event in live {
             match &event.body {
                 EventBody::Message {
@@ -126,6 +133,14 @@ impl History {
                     mentions,
                 } => {
                     builder.flush();
+                    if let Some(seq) = unanswered.take() {
+                        let note = render_message(&MessageSource::System, UNANSWERED, false);
+                        builder.entries.push(Entry {
+                            first_seq: seq,
+                            message: ChatMessage::user(note),
+                            media: Vec::new(),
+                        });
+                    }
                     let mut text = render_message(source, text, from_parent);
                     let blocks = composer_blocks(attachments, mentions);
                     if text.is_empty() {
@@ -206,10 +221,19 @@ impl History {
                         });
                     }
                 }
-                EventBody::ToolResult { .. }
-                | EventBody::TurnStarted { .. }
-                | EventBody::TurnFinished { .. }
-                | EventBody::Error { .. } => builder.flush(),
+                EventBody::TurnFinished { outcome, .. } => {
+                    builder.flush();
+                    let last = builder.entries.last().map(|entry| &entry.message);
+                    unanswered = (*outcome == TurnOutcome::Failed
+                        && matches!(last, Some(ChatMessage::User { .. })))
+                    .then_some(event.seq);
+                }
+                EventBody::TurnStarted { .. } => {
+                    builder.flush();
+                    // Tried again without a new message: the request still stands.
+                    unanswered = None;
+                }
+                EventBody::ToolResult { .. } | EventBody::Error { .. } => builder.flush(),
                 _ => {}
             }
         }
@@ -683,6 +707,70 @@ mod tests {
             ChatMessage::User {
                 text: "<session-message from=\"ses_x\" from-title=\"Fix &quot;login&quot;\">\nhello\n</session-message>".into(), images: Vec::new(), }
         );
+    }
+
+    #[test]
+    fn a_message_whose_turn_failed_is_not_part_of_the_next_request() {
+        let said = |text: &str| EventBody::Message {
+            source: MessageSource::User,
+            text: text.into(),
+            attachments: Vec::new(),
+            mentions: Vec::new(),
+        };
+        let started = || EventBody::TurnStarted {
+            turn_id: "t".into(),
+        };
+        let ended = |outcome| EventBody::TurnFinished {
+            turn_id: "t".into(),
+            outcome,
+            usage: Default::default(),
+            wrap_up: None,
+        };
+        let texts = |bodies: Vec<EventBody>| -> Vec<String> {
+            let events: Vec<Event> = (1..)
+                .zip(bodies)
+                .map(|(seq, b)| event(seq, &["main"], b))
+                .collect();
+            let messages = History::build(&events, &main()).messages();
+            messages
+                .into_iter()
+                .map(|message| match message {
+                    ChatMessage::User { text, .. } | ChatMessage::Assistant { text, .. } => text,
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let note = format!("{SYSTEM_PREFIX}\n{UNANSWERED}");
+        let failed = || vec![said("redo the page"), started(), ended(TurnOutcome::Failed)];
+
+        let mut next = failed();
+        next.extend([said("hi"), started()]);
+        assert_eq!(texts(next), ["redo the page", note.as_str(), "hi"]);
+        // Tried again as it is: the request stands.
+        let mut again = failed();
+        again.push(started());
+        assert_eq!(texts(again), ["redo the page"]);
+        // Stopped by the user, who may be adding to the request; or answered in part.
+        for bodies in [
+            vec![
+                said("a"),
+                started(),
+                ended(TurnOutcome::Interrupted),
+                said("b"),
+            ],
+            vec![
+                said("a"),
+                started(),
+                EventBody::AssistantText {
+                    turn_id: "t".into(),
+                    text: "partly".into(),
+                },
+                ended(TurnOutcome::Failed),
+                said("b"),
+            ],
+        ] {
+            assert!(!texts(bodies).contains(&note));
+        }
     }
 
     #[test]

@@ -42,17 +42,17 @@ pub fn binary(id: &str) -> Option<PathBuf> {
         dirs.push(home.join("AppData/Roaming/npm"));
         dirs.push(home.join("AppData/Local/Microsoft/WinGet/Links"));
     } else {
-        dirs.extend([
-            "/opt/homebrew/bin".into(),
-            "/usr/local/bin".into(),
-            "/Applications/Codex.app/Contents/Resources".into(),
-        ]);
+        dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
         dirs.extend(node_dirs(&home));
     }
     dirs.extend(
         std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
             .filter(|p| p.is_absolute()),
     );
+    #[cfg(target_os = "macos")]
+    if id == "codex" {
+        dirs.extend(codex_app_dirs(&home));
+    }
     // npm on Windows installs .cmd shims. Arguments are fixed switches or
     // validated identifiers. Conversation content is always sent over stdin.
     for dir in dirs {
@@ -79,6 +79,31 @@ pub fn binary(id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The Codex CLI inside the ChatGPT app, which took over from the Codex app: people who only
+/// installed the app have it too, with the app's sign-in. After every CLI of the user's own.
+#[cfg(target_os = "macos")]
+fn codex_app_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![];
+    for root in [PathBuf::from("/Applications"), home.join("Applications")] {
+        for app in ["ChatGPT.app", "Codex.app"] {
+            let resources = root.join(app).join("Contents/Resources");
+            dirs.extend([resources.join("codex-cli/bin"), resources]);
+        }
+    }
+    dirs
+}
+
+/// The folder of an agent's command, for a terminal whose PATH may not have it. WorkBuddy's
+/// private copy of CodeBuddy only works the way [`command`] starts it.
+pub fn command_dir(id: &str) -> Option<PathBuf> {
+    let dir = binary(id)?.parent()?.to_owned();
+    #[cfg(target_os = "macos")]
+    if dir == Path::new(WORKBUDDY_CLI) {
+        return None;
+    }
+    Some(dir)
 }
 
 /// Where Node version managers and other package managers put commands. A daemon started from
@@ -670,6 +695,16 @@ mod tests {
         let bin = home.path().join(".nvm/versions/node/v22.1.0/bin");
         std::fs::create_dir_all(&bin).unwrap();
         assert!(node_dirs(home.path()).contains(&bin));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_chatgpt_app_brings_codex() {
+        let home = Path::new("/Users/x");
+        let dirs = codex_app_dirs(home);
+        let inside = "ChatGPT.app/Contents/Resources/codex-cli/bin";
+        assert_eq!(dirs[0], Path::new("/Applications").join(inside));
+        assert!(dirs.contains(&home.join("Applications").join(inside)));
     }
 
     #[test]

@@ -5,9 +5,11 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::{LazyLock, Mutex},
     time::{Duration, Instant},
 };
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 /// A token to try, with the workspace it is for when the login names one.
 #[derive(Debug, PartialEq)]
@@ -201,14 +203,21 @@ fn windows(id: &str, v: &Value) -> Vec<Value> {
     };
     match id {
         "codex" => {
-            for (key, label) in [("primary_window", "5h"), ("secondary_window", "7d")] {
-                let w = &v["rate_limit"][key];
-                let label = match w["limit_window_seconds"].as_u64() {
+            // From the service, or from `codex app-server`, which names things differently.
+            for (key, cli_key, label) in [
+                ("primary_window", "primary", "5h"),
+                ("secondary_window", "secondary", "7d"),
+            ] {
+                let (w, cli) = (&v["rate_limit"][key], &v["rateLimits"][cli_key]);
+                let minutes = cli["windowDurationMins"].as_u64();
+                let seconds = w["limit_window_seconds"].as_u64();
+                let label = match seconds.or(minutes.map(|m| m * 60)) {
                     Some(604800) => "7d".into(),
                     Some(s) => format!("{}h", s / 3600),
                     None => label.into(),
                 };
-                add(&label, w["used_percent"].as_f64());
+                let used = w["used_percent"].as_f64();
+                add(&label, used.or_else(|| cli["usedPercent"].as_f64()));
             }
         }
         "claude" => {
@@ -314,6 +323,84 @@ async fn fetch(id: &'static str, name: &str) -> Value {
             row
         }
     }
+}
+
+/// Codex: from its login file, which is quick; otherwise it is asked itself. It also knows a
+/// login kept in the keychain, and renews one that has expired.
+async fn codex() -> Value {
+    let mut row = fetch("codex", AGENTS[0].1).await;
+    if matches!(
+        row["status"].as_str(),
+        Some("no_credentials" | "denied" | "unavailable")
+    ) && let Some(bin) = binary("codex")
+        && let Some((status, items)) = codex_limits(&bin).await
+        // Numbers from before are better than none.
+        && (!items.is_empty() || row["windows"] == json!([]))
+    {
+        row["status"] = json!(status);
+        row["windows"] = json!(items);
+    }
+    row
+}
+
+async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
+    let mut command = crate::local_agents::command(bin);
+    if active("codex") != "default" {
+        command.env("CODEX_HOME", config("codex"));
+    }
+    let mut child = command
+        .arg("app-server")
+        .current_dir(std::env::temp_dir())
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let requests = [
+        json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"d1v","title":"D1V","version":env!("CARGO_PKG_VERSION")}}}),
+        json!({"method":"initialized"}),
+        json!({"id":2,"method":"account/read","params":{"refreshToken":false}}),
+        json!({"id":3,"method":"account/rateLimits/read"}),
+    ];
+    let text: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    // Kept open until the answers are in: Codex leaves when its input ends.
+    let mut input = child.stdin.take()?;
+    let mut lines = BufReader::new(child.stdout.take()?).lines();
+    let read = async {
+        input.write_all(text.as_bytes()).await.ok()?;
+        let (mut account, mut limits) = (None, None);
+        while account.is_none() || limits.is_none() {
+            let line = lines.next_line().await.ok()??;
+            let frame: Value = serde_json::from_str(&line).unwrap_or_default();
+            match frame["id"].as_u64() {
+                Some(2) => account = Some(frame),
+                Some(3) => limits = Some(frame),
+                _ => {}
+            }
+        }
+        Some(codex_status(&account?, &limits?))
+    };
+    tokio::time::timeout(Duration::from_secs(8), read)
+        .await
+        .ok()?
+}
+
+/// What Codex said about its account and its limits. An API key has an account and no limits.
+fn codex_status(account: &Value, limits: &Value) -> (&'static str, Vec<Value>) {
+    let items = windows("codex", &limits["result"]);
+    let status = if !items.is_empty() {
+        "ok"
+    } else if account.get("error").is_some() {
+        "unavailable"
+    } else if account["result"]["account"].is_null() {
+        "no_credentials"
+    } else if account["result"]["account"]["type"] == "chatgpt" {
+        "unavailable"
+    } else {
+        "signed_in"
+    };
+    (status, items)
 }
 
 /// The agent's usage, and how long to wait when its provider refused for being asked too often.
@@ -616,19 +703,49 @@ fn antigravity_windows(answer: &Value) -> Vec<Value> {
 
 pub async fn list() -> Value {
     let (a, b, c, d, e, f) = tokio::join!(
-        fetch("codex", AGENTS[0].1),
+        codex(),
         fetch("claude", AGENTS[1].1),
         fetch("copilot", AGENTS[2].1),
         opencode(),
         codebuddy(),
         antigravity()
     );
-    json!({"providers":[a, b, c, d, e, f]})
+    let mut providers = [a, b, c, d, e, f];
+    for row in &mut providers {
+        let id = row["id"].as_str().unwrap_or_default();
+        if let Some(dir) = crate::local_agents::command_dir(id) {
+            row["command_dir"] = json!(dir);
+        }
+    }
+    json!({"providers":providers})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codex_reports_its_own_limits() {
+        let limits = json!({"id":3,"result":{"rateLimits":{
+            "primary":{"usedPercent":4,"windowDurationMins":300},
+            "secondary":{"usedPercent":79,"windowDurationMins":10080}}}});
+        let chatgpt = json!({"id":2,"result":{"account":{"type":"chatgpt"}}});
+        let (status, items) = codex_status(&chatgpt, &limits);
+        assert_eq!(status, "ok");
+        assert_eq!(
+            items,
+            [
+                json!({"label":"5h","used":4.0}),
+                json!({"label":"7d","used":79.0})
+            ]
+        );
+        let none = json!({"id":3,"error":{"code":-32600}});
+        let status = |account: Value| codex_status(&json!({"result":{"account":account}}), &none).0;
+        assert_eq!(status(Value::Null), "no_credentials");
+        assert_eq!(status(json!({"type":"apiKey"})), "signed_in");
+        assert_eq!(status(json!({"type":"chatgpt"})), "unavailable");
+        assert_eq!(codex_status(&none, &none).0, "unavailable");
+    }
+
     #[test]
     fn snapshots_only_report_known_percentages() {
         assert_eq!(

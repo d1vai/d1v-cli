@@ -42,6 +42,7 @@ while read -r line; do
     *'"session/new"'*) say '{"jsonrpc":"2.0","id":'$id',"result":{"sessionId":"conv"}}';;
     *'"session/prompt"'*)
       case "$line" in
+        *break*'"}]'*) [ -e "$HOME/broken" ] || { touch "$HOME/broken"; exit 1; };;
         *change*)
           update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Working on it."}}'
           tool='"toolCallId":"c1","kind":"edit","title":"File a.txt","locations":[{"path":"a.txt"}],"rawInput":{"Path":"a.txt","Target":"x","Replacement":"y"},"content":[{"type":"diff","path":"a.txt","oldText":"x\n","newText":"y\n"}]'
@@ -203,6 +204,27 @@ fn antigravity_works_as_its_own_agent_with_our_approvals() {
             .unwrap();
         assert!(
             last.contains("never mind") && !last.contains("once more"),
+            "{last}"
+        );
+
+        // A request that failed is not taken up by an unrelated next message.
+        let text = json!({"session_id":id,"text":"break the build"});
+        call(&mut socket, "sessions.send", text);
+        let broken = wait(&mut socket, &|s| of(s, "turn_finished").len() == 5);
+        assert_eq!(of(&broken, "turn_finished")[4]["outcome"], "failed");
+        call(
+            &mut socket,
+            "sessions.send",
+            json!({"session_id":id,"text":"hi"}),
+        );
+        wait(&mut socket, &|s| of(s, "turn_finished").len() == 6);
+        let frames = fs::read_to_string(home.join("frames")).unwrap();
+        let last = frames
+            .lines()
+            .rfind(|l| l.contains("session/prompt"))
+            .unwrap();
+        assert!(
+            last.contains("failed before any reply") && last.contains("hi\""),
             "{last}"
         );
 
