@@ -2,7 +2,10 @@
 
 # d1v-cli
 
-**`d1vd` 是用 Rust 写的本地编程 Agent 守护进程：关掉窗口会话照常运行，什么模型都能接。同一仓库里的 `d1v` 命令行还能把项目部署到 [d1v.ai](https://www.d1v.ai)。**
+**Rust 写的编程 Agent 守护进程：20 ms 出答案，空闲只占 4 MB，什么模型都能接。**
+
+关掉窗口会话照常运行，进程崩溃也不丢历史。可以用自己的 API key、本地模型，或者你已经在用的
+Codex 和 Claude Code。
 
 [![CI](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg)](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml)
 [![Release](https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag)](https://github.com/d1vai/d1v-cli/releases)
@@ -11,14 +14,29 @@
 
 **[English](README.md)** | **[简体中文](README.zh-Hans.md)**
 
-[性能](#性能) · [上手](#三步上手) · [本地模型](#ollama-和-lm-studio无需登录) · [设计](#设计) · [命令参考](docs/commands.zh-Hans.md)
+[性能](#性能) · [上手](#三步上手) · [无头模式](docs/headless.md) · [本地模型](#ollama-和-lm-studio无需登录) · [MCP](docs/mcp.md) · [设计](#设计) · [命令参考](docs/commands.zh-Hans.md)
 
 </div>
 
-守护进程支持 macOS、Windows 和 Linux。“什么模型都能接”指的是：只要接口兼容 OpenAI Chat
-Completions、OpenAI Responses 或 Anthropic Messages，云端的、自己机器上的都行。
-[D1V 桌面应用](https://github.com/d1vai/d1vai_app)（Mac 和 Windows）是它的图形界面，安装包里
-已经带上了守护进程。
+```sh
+curl -fsSL https://d1v.ai/install/d1v-cli.sh | bash
+git diff | d1v agent run -p "Review this change" --provider agent:claude --model sonnet
+```
+
+- **又小又快。** 回答一个问题 20 ms，内存 14–17 MB；同一台机器、同一个脚本化模型下，Claude Code
+  是 247 ms、约 130 MB（[测试方法](#性能)）。
+- **不依赖窗口。** 关掉应用或终端，会话和它的后台任务仍在 `d1vd` 里运行。被 `kill -9` 之后，
+  历史保留，没跑完的工具调用标为中断，不会被偷偷重放。
+- **什么模型都能接。** 兼容 OpenAI Chat Completions、OpenAI Responses 或 Anthropic Messages
+  的接口；不用登录的 Ollama 和 LM Studio；也可以把本机装好的 Codex、Claude Code、Copilot、
+  OpenCode 命令行当作模型来用。
+- **该有的都有。** 支持 stdio 和 Streamable HTTP 的 MCP 服务器、能恢复文件的回退、给脚本和 CI
+  用的无头模式。
+- **不需要账号。** 本地 Agent 不用登录 d1v.ai。需要时，同一个 `d1v` 命令还能把项目部署到
+  [d1v.ai](https://www.d1v.ai)。
+
+守护进程支持 macOS、Windows 和 Linux。[D1V 桌面应用](https://github.com/d1vai/d1vai_app)
+（Mac 和 Windows）是它的图形界面，安装包里已经带上了守护进程。
 
 ## 性能
 

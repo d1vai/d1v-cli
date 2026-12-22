@@ -2,7 +2,10 @@
 
 # d1v-cli
 
-**`d1vd`, a local coding-agent daemon in Rust whose sessions outlive the window and which works with any model, plus the `d1v` CLI that deploys to [d1v.ai](https://www.d1v.ai).**
+**A coding-agent daemon in Rust: 20 ms to answer, 4 MB at idle, any model.**
+
+Sessions keep running after you close the window and survive a crash. Bring your own API
+key, a local model, or the Codex and Claude Code you already use.
 
 [![CI](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml/badge.svg)](https://github.com/d1vai/d1v-cli/actions/workflows/ci.yaml)
 [![Release](https://img.shields.io/github/v/release/d1vai/d1v-cli?display_name=tag)](https://github.com/d1vai/d1v-cli/releases)
@@ -11,14 +14,32 @@
 
 **[English](README.md)** | **[简体中文](README.zh-Hans.md)**
 
-[Performance](#performance) · [Start](#start-in-three-steps) · [Local models](#ollama-and-lm-studio-no-login) · [Design](#design) · [Command reference](docs/commands.md)
+[Performance](#performance) · [Start](#start-in-three-steps) · [Headless](docs/headless.md) · [Local models](#ollama-and-lm-studio-no-login) · [MCP](docs/mcp.md) · [Design](#design) · [Command reference](docs/commands.md)
 
 </div>
 
-The daemon runs on macOS, Windows and Linux. "Any model" means any endpoint that speaks
-OpenAI Chat Completions, OpenAI Responses or Anthropic Messages, hosted or on your own
-machine. The [D1V desktop app](https://github.com/d1vai/d1vai_app) for Mac and Windows is
-its graphical client and ships with the daemon inside.
+```sh
+curl -fsSL https://d1v.ai/install/d1v-cli.sh | bash
+git diff | d1v agent run -p "Review this change" --provider agent:claude --model sonnet
+```
+
+- **Small and fast.** 20 ms to answer and 14–17 MB of memory, against 247 ms and about
+  130 MB for Claude Code, on the same machine with the same scripted model
+  ([method](#performance)).
+- **Outlives the window.** Close the app or the terminal and the session and its background
+  tasks keep running in `d1vd`. After `kill -9`, the history is kept and unfinished tool
+  calls are marked interrupted, not replayed.
+- **Any model.** Endpoints that speak OpenAI Chat Completions, OpenAI Responses or
+  Anthropic Messages; Ollama and LM Studio with no login; or an installed Codex,
+  Claude Code, Copilot or OpenCode CLI used as the model.
+- **The parts you expect.** MCP servers over stdio and Streamable HTTP, rewind that
+  restores files, and headless runs for scripts and CI.
+- **No account needed.** The local agent works without a d1v.ai login. The same `d1v`
+  command deploys to [d1v.ai](https://www.d1v.ai) when you want it to.
+
+The daemon runs on macOS, Windows and Linux. The
+[D1V desktop app](https://github.com/d1vai/d1vai_app) for Mac and Windows is its graphical
+client and ships with the daemon inside.
 
 ## Performance
 
