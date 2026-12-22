@@ -3,7 +3,7 @@ use d1v_core::{
     CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, LlmClient,
     LlmError, ResolvedModel, ToolCallRequest,
 };
-use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels, StreamChannel};
+use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels, StreamChannel, ToolDescriptor};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -438,7 +438,7 @@ fn prompt(r: &ChatRequest) -> Result<String, LlmError> {
  });
     }
     Ok(format!(
-        "Continue this D1V conversation. Do not use your own tools. For a tool request return ONLY a JSON object with d1v_tool (name) and arguments (object). Otherwise return the answer directly.\nTools: {}\nConversation: {}",
+        "Continue this D1V conversation. Do not use your own tools. To use a tool of D1V, end the reply with a JSON object of d1v_tool (name) and arguments (object), without a code fence or tags, and nothing after it. A reply without one ends your turn: do not announce a step without requesting it. When no tool is needed, return the answer directly.\nTools: {}\nConversation: {}",
         json!(r.tools),
         json!(lines)
     ))
@@ -583,18 +583,11 @@ impl LlmClient for Cli {
                 decode(&self.id, &raw)?
             };
             let mut tool_calls = vec![];
-            if let Ok(v) = serde_json::from_str::<Value>(&text)
-                && let Some(name) = v["d1v_tool"].as_str()
-                && r.tools.iter().any(|t| t.name == name)
-                && v["arguments"].is_object()
-            {
-                tool_calls.push(ToolCallRequest {
-                    id: d1v_core::new_id("call"),
-                    name: name.into(),
-                    arguments: v["arguments"].to_string(),
-                });
-                text.clear();
-            } else {
+            if let Some((before, calls)) = tool_requests(&text, &r.tools) {
+                tool_calls = calls;
+                text = before;
+            }
+            if !text.is_empty() {
                 let _ = deltas.send((StreamChannel::Text, text.clone()));
             }
             Ok(ChatResponse {
@@ -612,6 +605,121 @@ impl LlmClient for Cli {
         };
         tokio::select! {biased; _=cancel.cancelled()=>Err(LlmError::Cancelled), res=tokio::time::timeout(Duration::from_secs(300),task)=>res.map_err(|_|error())?}
     }
+}
+
+/// The tool requests a reply ends with, and what it says before them. Models are asked for a
+/// bare JSON object, but some explain themselves first, add a code fence, or fall back to the
+/// tags they were trained on. A request that is cut short, or that text follows, is not one.
+fn tool_requests(text: &str, tools: &[ToolDescriptor]) -> Option<(String, Vec<ToolCallRequest>)> {
+    let (before, calls) = json_requests(text).or_else(|| tagged_requests(text, tools))?;
+    // An unknown name goes through as well: the reply to it tells the model what there is.
+    if calls.is_empty() {
+        return None;
+    }
+    let calls = calls
+        .into_iter()
+        .map(|(name, arguments)| ToolCallRequest {
+            id: d1v_core::new_id("call"),
+            name,
+            arguments: Value::Object(arguments).to_string(),
+        })
+        .collect();
+    Some((before.trim().to_string(), calls))
+}
+
+type Requests<'a> = (&'a str, Vec<(String, serde_json::Map<String, Value>)>);
+
+/// One or more `{"d1v_tool": …, "arguments": {…}}`, each starting a line, fenced or not.
+fn json_requests(text: &str) -> Option<Requests<'_>> {
+    if !text.contains("d1v_tool") {
+        return None;
+    }
+    let mut start = 0;
+    // Where the code block opened, while nothing but the request has followed.
+    let mut fence = None;
+    let mut in_code = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            fence = in_code.then_some(start);
+        } else if trimmed.starts_with('{') {
+            // A JSON string has no line breaks, so no line of a request looks like a fence.
+            let rest: String = text[start..]
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("```"))
+                .flat_map(|line| [line, "\n"])
+                .collect();
+            let calls: Option<Vec<_>> = serde_json::Deserializer::from_str(&rest)
+                .into_iter::<Value>()
+                .map(|value| {
+                    let value = value.ok()?;
+                    let name = value["d1v_tool"].as_str()?.to_string();
+                    Some((name, value["arguments"].as_object()?.clone()))
+                })
+                .collect();
+            if let Some(calls) = calls {
+                return Some((&text[..fence.unwrap_or(start)], calls));
+            }
+            fence = None;
+        } else if !trimmed.is_empty() {
+            fence = None;
+        }
+        start += line.len();
+    }
+    None
+}
+
+/// `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`, where every tag
+/// may carry the same `:suffix` and the opening `<arg_value>` may be missing.
+fn tagged_requests<'a>(text: &'a str, tools: &[ToolDescriptor]) -> Option<Requests<'a>> {
+    let start = text.find("<tool_call")?;
+    let (open, _) = text[start..].split_once('>')?;
+    let suffix = open
+        .strip_prefix("<tool_calls")
+        .or_else(|| open.strip_prefix("<tool_call"))?;
+    let mark = suffix.strip_prefix(':').unwrap_or(suffix);
+    if !mark.chars().all(|c| c.is_ascii_alphanumeric()) || suffix.is_empty() != mark.is_empty() {
+        return None;
+    }
+    let tag = |name: &str| format!("<{name}{suffix}>");
+    let mut rest = text[start..].trim();
+    if let Some(inner) = rest.strip_prefix(tag("tool_calls").as_str()) {
+        rest = inner.strip_suffix(tag("/tool_calls").as_str())?.trim();
+    }
+    let mut calls = vec![];
+    while !rest.is_empty() {
+        let (call, after) = rest
+            .strip_prefix(tag("tool_call").as_str())?
+            .split_once(tag("/tool_call").as_str())?;
+        rest = after.trim_start();
+        let key = tag("arg_key");
+        let mut parts = call.split(key.as_str());
+        let name = parts.next()?.trim();
+        let types = tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .map(|tool| &tool.parameters["properties"]);
+        let mut arguments = serde_json::Map::new();
+        for part in parts {
+            let (key, value) = part.split_once(tag("/arg_key").as_str())?;
+            let value = value.trim_end().strip_suffix(tag("/arg_value").as_str())?;
+            let value = value
+                .trim_start()
+                .strip_prefix(tag("arg_value").as_str())
+                .unwrap_or(value);
+            let key = key.trim();
+            // Text is written as it is, everything else as JSON.
+            let is_text = types.is_some_and(|types| types[key]["type"] == "string");
+            let value = (!is_text)
+                .then(|| serde_json::from_str(value.trim()).ok())
+                .flatten()
+                .unwrap_or_else(|| json!(value));
+            arguments.insert(key.to_string(), value);
+        }
+        calls.push((name.to_string(), arguments));
+    }
+    Some((&text[..start], calls))
 }
 
 fn decode(id: &str, raw: &str) -> Result<String, LlmError> {
@@ -736,6 +844,94 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn tool_requests_are_found_however_the_model_writes_them() {
+        let tool = |name: &str, parameters: Value| ToolDescriptor {
+            name: name.into(),
+            description: String::new(),
+            parameters,
+            read_only: false,
+        };
+        let tools = [
+            tool(
+                "shell",
+                json!({"properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}}),
+            ),
+            tool(
+                "more_tools",
+                json!({"properties": {"names": {"type": "array"}}}),
+            ),
+        ];
+        let read = |text: &str| {
+            tool_requests(text, &tools).map(|(before, calls)| {
+                let calls: Vec<_> = calls
+                    .iter()
+                    .map(|c| json!([c.name, serde_json::from_str::<Value>(&c.arguments).unwrap()]))
+                    .collect();
+                (before, json!(calls))
+            })
+        };
+        let ls = json!([["shell", {"command": "ls"}]]);
+        let request = r#"{"d1v_tool": "shell", "arguments": {"command": "ls"}}"#;
+        assert_eq!(read(request), Some((String::new(), ls.clone())));
+
+        // Both replies hy4flash-free gave through CodeBuddy.
+        assert_eq!(
+            read(&format!("Let me check.\n\n```json\n{request}\n```")),
+            Some(("Let me check.".into(), ls.clone()))
+        );
+        let tagged = r#"<tool_calls:6124c78e><tool_call:6124c78e>more_tools<arg_key:6124c78e>names</arg_key:6124c78e>["task_output", "task_stop"]</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>"#;
+        assert_eq!(
+            read(tagged),
+            Some((
+                String::new(),
+                json!([["more_tools", {"names": ["task_output", "task_stop"]}]])
+            ))
+        );
+
+        // Several at once, without a suffix, text kept as written.
+        assert_eq!(
+            read(&format!("```json\n{request}\n```\n```json\n{request}\n```"))
+                .unwrap()
+                .1,
+            json!([["shell", {"command": "ls"}], ["shell", {"command": "ls"}]])
+        );
+        assert_eq!(
+            read(
+                "Now:\n<tool_call>shell<arg_key>command</arg_key><arg_value>42</arg_value><arg_key>timeout</arg_key><arg_value>7</arg_value></tool_call>"
+            ),
+            Some((
+                "Now:".into(),
+                json!([["shell", {"command": "42", "timeout": 7}]])
+            ))
+        );
+        // An earlier code block belongs to the answer.
+        assert_eq!(
+            read(&format!("```js\n{{ a: 1 }}\n```\n{request}")),
+            Some(("```js\n{ a: 1 }\n```".into(), ls))
+        );
+
+        // The agent answers this one with the tools there are.
+        assert_eq!(
+            read(r#"{"d1v_tool": "unknown", "arguments": {}}"#)
+                .unwrap()
+                .1,
+            json!([["unknown", {}]])
+        );
+
+        for text in [
+            "The answer is 42.",
+            &format!("Send this:\n{request}\nand it lists the files."),
+            r#"{"d1v_tool": "shell", "arguments": {"command": "rm -rf bu"#,
+            "<tool_call>shell<arg_key>command</arg_key><arg_value>rm -rf bu",
+            "<tool_call>shell<arg_key>command</arg_key><arg_value>rm -rf bu</tool_call>",
+            "<tool_call:a1>shell<arg_key:b2>command</arg_key:b2></tool_call:b2>",
+            "`<tool_call>` is a tag",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
     }
 
     #[test]
