@@ -528,9 +528,13 @@ mod tests {
                 );
             }
         }
-        let start = Instant::now();
-        files.search(&cwd, "module_042.rs", Some(50)).await.unwrap();
-        let warm_named = start.elapsed();
+        // The best of a few: one run also measures what else the machine is doing.
+        let mut warm_named = Duration::MAX;
+        for _ in 0..5 {
+            let start = Instant::now();
+            files.search(&cwd, "module_042.rs", Some(50)).await.unwrap();
+            warm_named = warm_named.min(start.elapsed());
+        }
         eprintln!(
             "files.search over 50,500 entries: cold {cold:?}, warm {warm:?} (best), named {warm_named:?}"
         );

@@ -57,7 +57,7 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     // validated identifiers. Conversation content is always sent over stdin.
     for dir in dirs {
         let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        if exe.is_file() {
+        if exe.is_file() && (id != "codex" || !broken_codex(&exe)) {
             return Some(exe);
         }
         #[cfg(windows)]
@@ -79,6 +79,63 @@ pub fn binary(id: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// npm's `codex` is a script that starts a program from another package. When that program is
+/// gone (an interrupted update, a removed quarantined file) the script stays and only fails, and
+/// would hide a working Codex further down the list. Looking for the program is cheap; only when
+/// it is not where npm versions so far put it does running the script decide.
+fn broken_codex(exe: &Path) -> bool {
+    let Ok(script) = exe.canonicalize() else {
+        return true;
+    };
+    if !script.ends_with("@openai/codex/bin/codex.js") {
+        return false;
+    }
+    let package = script.ancestors().nth(2).unwrap_or(&script);
+    let entries = |dir: PathBuf| {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+    };
+    let siblings = package.parent().map(Path::to_owned).unwrap_or_default();
+    let program = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    let found = std::iter::once(package.to_owned())
+        .chain(entries(package.join("node_modules/@openai")))
+        .chain(entries(siblings))
+        .flat_map(|root| entries(root.join("vendor")))
+        .any(|target| {
+            ["bin", "codex"]
+                .iter()
+                .any(|dir| target.join(dir).join(&program).is_file())
+        });
+    !found && !runs(exe)
+}
+
+/// True when `exe --version` succeeds within a few seconds.
+fn runs(exe: &Path) -> bool {
+    let mut probe = command(exe);
+    let probe = probe.as_std_mut().arg("--version");
+    let Ok(mut child) = probe
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    for _ in 0..150 {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// The Codex CLI inside the ChatGPT app, which took over from the Codex app: people who only
@@ -705,6 +762,45 @@ mod tests {
         let inside = "ChatGPT.app/Contents/Resources/codex-cli/bin";
         assert_eq!(dirs[0], Path::new("/Applications").join(inside));
         assert!(dirs.contains(&home.join("Applications").join(inside)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_codex_without_its_program_is_passed_over() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let write = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let node = tempfile::tempdir().unwrap();
+        let modules = node.path().join("lib/node_modules/@openai");
+        let script = modules.join("codex/bin/codex.js");
+        write(&script, "#!/bin/sh\nexit 1\n");
+        let exe = node.path().join("bin/codex");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        symlink(&script, &exe).unwrap();
+        assert!(broken_codex(&exe));
+
+        // Every place npm versions put the program.
+        for place in [
+            "codex/vendor/aarch64-apple-darwin/codex/codex",
+            "codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+            "codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+        ] {
+            let program = modules.join(place);
+            write(&program, "");
+            assert!(!broken_codex(&exe), "{place}");
+            std::fs::remove_file(program).unwrap();
+        }
+        // Somewhere new: the script itself knows.
+        write(&script, "#!/bin/sh\nexit 0\n");
+        assert!(!broken_codex(&exe));
+
+        // Not npm's script: taken as it is.
+        let own = node.path().join("own/codex");
+        write(&own, "#!/bin/sh\nexit 1\n");
+        assert!(!broken_codex(&own));
     }
 
     #[test]
