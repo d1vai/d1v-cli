@@ -88,7 +88,7 @@ approval checks. CLI output is buffered until completion.
 | `models.list` | `{"include_agents":true}` | Adds `kind: "agent"` entries to the regular catalogue. No provider profile is created. |
 | `sessions.update` | `{"session_id":"…","provider":"agent:opencode","model":"deepseek/chat"}` | Sets the route for subsequent messages. Use an ID returned by the catalogue. |
 | `sessions.send` | `{"session_id":"…","text":"Continue","target":{"provider":"agent:opencode","model":"deepseek/chat"}}` | Atomically rejects a mismatched selection before enqueue. Older clients may omit target. |
-| `usage.list` | `{}` | Returns providers with id, name, account, accounts, status and windows. Each window contains a label and used percentage. Missing data has an empty list. |
+| `usage.list` | `{}` | Returns providers with id, name, account, accounts, status and windows. Each window contains a label and used percentage, and `left` and `total` where the provider counts credits. Missing data has an empty list and a status: `denied`, `no_credentials`, `not_installed`, `no_plan` (signed in, without the plan) or `unavailable`. |
 | `account.switch` | `{"id":"codex","account":"work"}` | Chooses a device-wide CLI home for future launches. Returns a conflict while a matching session is running or waiting. |
 
 The inbox saves the explicit provider and model with each entry. Consecutive
