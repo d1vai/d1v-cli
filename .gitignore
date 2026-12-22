@@ -1,4 +1,5 @@
 /target
+/bench/tbench/d1v-run/target
 
 # Python caches and test artifacts
 __pycache__/
