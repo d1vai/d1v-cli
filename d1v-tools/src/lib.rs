@@ -44,6 +44,7 @@ mod testkit;
 #[cfg(test)]
 mod tool_tests;
 
+pub use fsx::unified_diff;
 pub use gate::authorize_mcp;
 pub use permissions::{Action, Request, Verdict, evaluate};
 pub use sandbox::{sandboxed_command, sandboxed_read_only_command, seatbelt_profile};

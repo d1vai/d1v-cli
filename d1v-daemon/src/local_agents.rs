@@ -13,12 +13,13 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command, sync::mpsc::UnboundedSender};
 
-pub const AGENTS: [(&str, &str); 5] = [
+pub const AGENTS: [(&str, &str); 6] = [
     ("codex", "Codex · ChatGPT"),
     ("claude", "Claude Code"),
     ("copilot", "GitHub Copilot"),
     ("opencode", "OpenCode"),
     ("codebuddy", "CodeBuddy · WorkBuddy"),
+    ("antigravity", "Google Antigravity"),
 ];
 
 #[cfg(target_os = "macos")]
@@ -29,8 +30,14 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     if !AGENTS.iter().any(|a| a.0 == id) {
         return None;
     }
+    let name = if id == "antigravity" { "agy" } else { id };
     let home = d1v_core::home_dir()?;
-    let mut dirs = vec![home.join(".local/bin"), home.join(".opencode/bin")];
+    // The Antigravity app keeps its own copy of the CLI in `.gemini/bin`.
+    let mut dirs = vec![
+        home.join(".local/bin"),
+        home.join(".opencode/bin"),
+        home.join(".gemini/bin"),
+    ];
     if cfg!(windows) {
         dirs.push(home.join("AppData/Roaming/npm"));
         dirs.push(home.join("AppData/Local/Microsoft/WinGet/Links"));
@@ -49,13 +56,13 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     // npm on Windows installs .cmd shims. Arguments are fixed switches or
     // validated identifiers. Conversation content is always sent over stdin.
     for dir in dirs {
-        let exe = dir.join(format!("{id}{}", std::env::consts::EXE_SUFFIX));
+        let exe = dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if exe.is_file() {
             return Some(exe);
         }
         #[cfg(windows)]
         {
-            let shim = dir.join(format!("{id}.cmd"));
+            let shim = dir.join(format!("{name}.cmd"));
             if shim.is_file() {
                 return Some(shim);
             }
@@ -146,7 +153,11 @@ fn valid(id: &str) -> bool {
 }
 
 async fn capture(bin: &Path, args: &[&str]) -> Option<String> {
-    let timeout = if args == ["--help"] { 10 } else { 4 };
+    let timeout = match args {
+        ["--help"] => 10,
+        ["models"] if bin.file_stem().is_some_and(|name| name == "agy") => 10,
+        _ => 4,
+    };
     let out = tokio::time::timeout(
         Duration::from_secs(timeout),
         command(bin)
@@ -171,6 +182,15 @@ fn open_models(raw: &str) -> Vec<String> {
                     .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
         })
         .map(String::from)
+        .collect()
+}
+
+/// `agy models` prints an id, a tab and a name per line.
+fn antigravity_models(raw: &str) -> Vec<(String, String)> {
+    raw.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(id, name)| (id.trim().to_owned(), name.trim().to_owned()))
+        .filter(|(id, name)| valid(id) && !name.is_empty())
         .collect()
 }
 
@@ -206,17 +226,19 @@ pub fn config(id: &str) -> PathBuf {
 }
 
 pub async fn catalog() -> Vec<ProviderModels> {
-    let (mut providers, claude, copilot, opencode, codebuddy) = tokio::join!(
+    let (mut providers, claude, copilot, opencode, codebuddy, antigravity) = tokio::join!(
         catalog_for(Some("codex")),
         catalog_for(Some("claude")),
         catalog_for(Some("copilot")),
         catalog_for(Some("opencode")),
-        catalog_for(Some("codebuddy"))
+        catalog_for(Some("codebuddy")),
+        catalog_for(Some("antigravity"))
     );
     providers.extend(claude);
     providers.extend(copilot);
     providers.extend(opencode);
     providers.extend(codebuddy);
+    providers.extend(antigravity);
     providers
 }
 
@@ -227,6 +249,7 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
             continue;
         }
         let Some(bin) = binary(id) else { continue };
+        let mut names = std::collections::HashMap::new();
         let ids = match id {
             "codex" => read(config(id).join("models_cache.json"))["models"]
                 .as_array()
@@ -237,6 +260,12 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
                 .collect(),
             "codebuddy" => codebuddy_models(&capture(&bin, &["--help"]).await.unwrap_or_default()),
             "claude" => vec!["sonnet".into(), "opus".into(), "haiku".into()],
+            "antigravity" => {
+                let raw = capture(&bin, &["models"]).await.unwrap_or_default();
+                let models = antigravity_models(&raw);
+                names.extend(models.iter().cloned());
+                models.into_iter().map(|(id, _)| id).collect()
+            }
             "copilot" => crate::acp::copilot_models(&bin)
                 .await
                 .into_iter()
@@ -255,7 +284,7 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
         let mut models: Vec<_> = ids
             .iter()
             .map(|m| {
-                let mut entry = super::models::entry(m, None);
+                let mut entry = super::models::entry(m, names.get(m).cloned());
                 entry.supports_effort = false;
                 entry
             })
@@ -292,6 +321,12 @@ struct Cli {
 }
 
 pub fn resolve(id: &str, s: &d1v_proto::SessionInfo) -> d1v_core::Result<ResolvedModel> {
+    // Antigravity only runs whole turns of its own (see `antigravity`), never as a bare model.
+    if id == "antigravity" {
+        return Err(CoreError::Unavailable(
+            "Antigravity cannot be used as a bare model".into(),
+        ));
+    }
     let bin = binary(id).ok_or_else(|| CoreError::NotFound(format!("Local agent {id}")))?;
     if !valid(&s.model) || id == "opencode" && open_models(&s.model).is_empty() {
         return Err(CoreError::Invalid("Select an agent model".into()));
@@ -618,6 +653,14 @@ mod tests {
                 r#"[{"type":"result","is_error":true,"result":"failed"}]"#
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn antigravity_models_are_the_first_column() {
+        assert_eq!(
+            antigravity_models("Fetching available models...\ngemini-x-high\tGemini X (High)\n"),
+            [("gemini-x-high".to_owned(), "Gemini X (High)".to_owned())]
         );
     }
 

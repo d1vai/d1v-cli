@@ -1,10 +1,12 @@
 //! Credentials and raw provider responses never cross the daemon boundary.
-use crate::local_agents::{AGENTS, accounts, active, binary, config, read};
+use crate::local_agents::{AGENTS, accounts, active, binary, command, config, read};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 
 /// A token to try, with the workspace it is for when the login names one.
@@ -247,7 +249,76 @@ fn windows(id: &str, v: &Value) -> Vec<Value> {
     rows
 }
 
+/// What a provider last answered, by agent and account.
+struct Answer {
+    at: Instant,
+    row: Value,
+    /// The provider asked not to be asked again before this.
+    wait_until: Option<Instant>,
+}
+
+static ANSWERS: LazyLock<Mutex<HashMap<String, Answer>>> = LazyLock::new(Mutex::default);
+/// Opening the usage panel again within this does not ask the provider again.
+const FRESH: Duration = Duration::from_secs(60);
+/// How long numbers stand in for an answer that did not come.
+const STALE: Duration = Duration::from_secs(3 * 60 * 60);
+
+impl Answer {
+    /// The row to show without asking, if there is one.
+    fn ready(&self) -> Option<Value> {
+        let waiting = self.wait_until.is_some_and(|until| until > Instant::now());
+        (self.at.elapsed() < FRESH && self.row["status"] == "ok" || waiting)
+            .then(|| self.standing_in(if waiting { "rate_limited" } else { "ok" }))
+    }
+
+    /// The last numbers under a new status, or no numbers once they are old.
+    fn standing_in(&self, status: &str) -> Value {
+        let mut row = self.row.clone();
+        row["status"] = json!(status);
+        if self.at.elapsed() > STALE {
+            row["windows"] = json!([]);
+        }
+        row
+    }
+}
+
+/// [`ask`], asking no more often than it helps: a passing failure keeps the last numbers.
 async fn fetch(id: &'static str, name: &str) -> Value {
+    let key = format!("{id}/{}", active(id));
+    if let Some(row) = ANSWERS.lock().unwrap().get(&key).and_then(Answer::ready) {
+        return row;
+    }
+    let (row, wait) = ask(id, name).await;
+    let mut answers = ANSWERS.lock().unwrap();
+    let status = row["status"].as_str().unwrap_or_default().to_owned();
+    let last = answers.remove(&key);
+    let wait_until = wait.map(|wait| Instant::now() + wait);
+    match (status.as_str(), last) {
+        ("rate_limited" | "unavailable", Some(mut last)) if last.row["windows"] != json!([]) => {
+            last.wait_until = wait_until;
+            let row = last.standing_in(&status);
+            answers.insert(key, last);
+            row
+        }
+        _ => {
+            let at = Instant::now();
+            let kept = row.clone();
+            answers.insert(
+                key,
+                Answer {
+                    at,
+                    row: kept,
+                    wait_until,
+                },
+            );
+            row
+        }
+    }
+}
+
+/// The agent's usage, and how long to wait when its provider refused for being asked too often.
+async fn ask(id: &'static str, name: &str) -> (Value, Option<Duration>) {
+    let mut wait = None;
     let mut row = json!({"id":id,"name":name,"status":"unavailable","windows":[],"account":active(id),"accounts":accounts(id)});
     if id == "copilot"
         && let Some(bin) = binary(id)
@@ -258,7 +329,7 @@ async fn fetch(id: &'static str, name: &str) -> Value {
             row["windows"] = json!(items);
             row["status"] = json!("ok");
         }
-        return row;
+        return (row, None);
     }
     let Ok(Ok(Some(logins))) = tokio::time::timeout(
         Duration::from_secs(4),
@@ -273,10 +344,10 @@ async fn fetch(id: &'static str, name: &str) -> Value {
         } else {
             "not_installed"
         });
-        return row;
+        return (row, None);
     };
     let Some(client) = client() else {
-        return row;
+        return (row, None);
     };
     for login in logins {
         let mut request = match id {
@@ -294,20 +365,25 @@ async fn fetch(id: &'static str, name: &str) -> Value {
             continue;
         };
         let status = response.status().as_u16();
+        if status == 429 {
+            let after = response.headers().get("retry-after");
+            let seconds = after.and_then(|v| v.to_str().ok()?.trim().parse().ok());
+            wait = Some(Duration::from_secs(seconds.unwrap_or(60).clamp(30, 900)));
+        }
         let body = response.json::<Value>().await.unwrap_or_default();
         if status == 200 {
             let data = windows(id, &body);
             if !data.is_empty() {
                 row["windows"] = json!(data);
                 row["status"] = json!("ok");
-                return row;
+                return (row, None);
             }
         }
         if let Some(reason) = refusal(status, &body) {
             row["status"] = json!(reason);
         }
     }
-    row
+    (row, wait)
 }
 
 /// OpenCode: the Go plan's limits when there is one, otherwise what it is signed in to; and in
@@ -362,6 +438,7 @@ fn refusal(status: u16, body: &Value) -> Option<&'static str> {
     match status {
         403 if body["error"]["type"] == "EntitlementError" => Some("no_plan"),
         401 | 403 => Some("denied"),
+        429 => Some("rate_limited"),
         _ => None,
     }
 }
@@ -464,15 +541,89 @@ async fn codebuddy() -> Value {
     row
 }
 
+/// Google Antigravity through its own documented command (`agy usage --json`): there is no public
+/// quota API, and its credentials may not be used by other software. A good answer is kept for
+/// a while, so opening the usage panel again does not ask Google again.
+async fn antigravity() -> Value {
+    static LAST: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
+    if let Some((at, row)) = &*LAST.lock().unwrap()
+        && at.elapsed() < Duration::from_secs(120)
+    {
+        return row.clone();
+    }
+    let mut row = json!({
+        "id": "antigravity", "name": AGENTS[5].1,
+        "status": "not_installed", "windows": [],
+        "account": "default", "accounts": ["default"]
+    });
+    let Some(bin) = binary("antigravity") else {
+        return row;
+    };
+    let run = command(&bin)
+        .args(["usage", "--json"])
+        .current_dir(std::env::temp_dir())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    row["status"] = json!("unavailable");
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), run).await else {
+        return row;
+    };
+    let windows = antigravity_windows(&serde_json::from_slice(&out.stdout).unwrap_or_default());
+    if !windows.is_empty() {
+        row["status"] = json!("ok");
+        row["windows"] = json!(windows);
+        *LAST.lock().unwrap() = Some((Instant::now(), row.clone()));
+    } else if String::from_utf8_lossy(&out.stderr).contains("sign in") {
+        row["status"] = json!("no_credentials");
+    }
+    row
+}
+
+/// Each group of models has its own weekly limit and, on paid plans, a 5-hour one.
+fn antigravity_windows(answer: &Value) -> Vec<Value> {
+    let groups = answer["command"]["data"]["groups"].as_array();
+    let mut windows = vec![];
+    for group in groups.into_iter().flatten() {
+        let name = group["name"].as_str().unwrap_or_default();
+        let name = name.strip_suffix(" Models").unwrap_or(name);
+        let name = name.strip_suffix(" models").unwrap_or(name);
+        let mut limits = vec![];
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let window = format!("{} {}", bucket["window"], bucket["name"]).to_lowercase();
+            let label = if window.contains("week") {
+                "7d"
+            } else if ["5h", "5-h", "5_h", "5 h", "five", "hour"]
+                .iter()
+                .any(|word| window.contains(word))
+            {
+                "5h"
+            } else {
+                continue;
+            };
+            if let Some(left) = bucket["remaining_fraction"]
+                .as_f64()
+                .filter(|left| (0.0..=1.0).contains(left))
+            {
+                limits.push(json!({"label":label,"group":name,"used":(1.0-left)*100.0}));
+            }
+        }
+        limits.sort_by_key(|limit| limit["label"] != "5h");
+        windows.extend(limits);
+    }
+    windows
+}
+
 pub async fn list() -> Value {
-    let (a, b, c, d, e) = tokio::join!(
+    let (a, b, c, d, e, f) = tokio::join!(
         fetch("codex", AGENTS[0].1),
         fetch("claude", AGENTS[1].1),
         fetch("copilot", AGENTS[2].1),
         opencode(),
-        codebuddy()
+        codebuddy(),
+        antigravity()
     );
-    json!({"providers":[a, b, c, d, e]})
+    json!({"providers":[a, b, c, d, e, f]})
 }
 
 #[cfg(test)]
@@ -572,6 +723,42 @@ mod tests {
         assert_eq!(working_logins(logins(), "no_plan"), ["groq", "opencode"]);
         assert_eq!(working_logins(logins(), "denied"), ["groq"]);
         assert_eq!(working_logins(logins(), "ok").len(), 3);
+    }
+
+    #[test]
+    fn antigravity_groups_have_their_own_limits() {
+        let answer = json!({"command":{"data":{"groups":[
+            {"name":"Gemini Models","buckets":[
+                {"window":"weekly","remaining_fraction":0.25},
+                {"window":"5h","name":"Five Hour Limit Remaining","remaining_fraction":1}]},
+            {"name":"Claude and GPT models","buckets":[
+                {"window":"weekly","remaining_fraction":2},
+                {"window":"weekly","remaining_fraction":0}]}
+        ]}}});
+        assert_eq!(
+            antigravity_windows(&answer),
+            [
+                json!({"label":"5h","group":"Gemini","used":0.0}),
+                json!({"label":"7d","group":"Gemini","used":75.0}),
+                json!({"label":"7d","group":"Claude and GPT","used":100.0}),
+            ]
+        );
+        assert!(antigravity_windows(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn a_passing_failure_keeps_the_last_numbers() {
+        assert_eq!(refusal(429, &Value::Null), Some("rate_limited"));
+        let answer = |status: &str, wait: Option<u64>| Answer {
+            at: Instant::now(),
+            row: json!({"status":status,"windows":[1]}),
+            wait_until: wait.map(|s| Instant::now() + Duration::from_secs(s)),
+        };
+        assert_eq!(answer("ok", None).ready().unwrap()["status"], "ok");
+        // A login that failed is asked about again at once: the user may just have signed in.
+        assert_eq!(answer("denied", None).ready(), None);
+        let waiting = answer("ok", Some(60)).ready().unwrap();
+        assert_eq!(waiting, json!({"status":"rate_limited","windows":[1]}));
     }
 
     #[test]

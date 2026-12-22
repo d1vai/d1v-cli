@@ -83,12 +83,24 @@ The CLI is a trusted local program running as the current user. D1V advertises i
 own tools in the prompt and routes structured tool requests through its usual
 approval checks. CLI output is buffered until completion.
 
+Google Antigravity (`agent:antigravity`, the `agy` CLI) is the exception. Google's terms allow a
+third-party interface around the unmodified CLI over the Agent Client Protocol, and forbid using
+it as a bare model behind another agent's loop or using its credentials in other software. So one
+step is one whole `agy acp` turn (`d1v-daemon/src/antigravity.rs`): it works in the session's
+folder with its own tools and keeps its own conversation, which `antigravity.json` in the daemon's
+folder maps to the session. D1V's prompt and tools are not sent. Its tool calls are logged as
+`shell`, `edit`, `write` and `read` calls, and what it asks permission for becomes an approval
+under the session's preset (read-only refuses changes, full access allows them). Permission rules
+set in Antigravity itself come first. It is not used for titles or compaction, and files it
+changes are not in the file journal, so a rewind does not restore them. Do not route it through
+`local_agents::Cli`.
+
 | RPC | Example parameters | Effect |
 | --- | --- | --- |
 | `models.list` | `{"include_agents":true}` | Adds `kind: "agent"` entries to the regular catalogue. No provider profile is created. |
 | `sessions.update` | `{"session_id":"…","provider":"agent:opencode","model":"deepseek/chat"}` | Sets the route for subsequent messages. Use an ID returned by the catalogue. |
 | `sessions.send` | `{"session_id":"…","text":"Continue","target":{"provider":"agent:opencode","model":"deepseek/chat"}}` | Atomically rejects a mismatched selection before enqueue. Older clients may omit target. |
-| `usage.list` | `{}` | Returns providers with id, name, account, accounts, status and windows. Each window contains a label and used percentage, and `left` and `total` where the provider counts credits. Missing data has an empty list and a status: `denied`, `no_credentials`, `not_installed`, `no_plan` (signed in, without the plan), `signed_in` (works, but the provider has no limits to report) or `unavailable`. OpenCode adds `connected` (ids of everything it is signed in to) and `week` (`tokens` and `cost` it recorded locally in 7 days). |
+| `usage.list` | `{}` | Returns providers with id, name, account, accounts, status and windows. Each window contains a label and used percentage, `group` where groups of models have separate limits (Antigravity, read with its own `agy usage --json` at most every 2 minutes), and `left` and `total` where the provider counts credits. Missing data has an empty list and a status: `denied`, `no_credentials`, `not_installed`, `no_plan` (signed in, without the plan), `signed_in` (works, but the provider has no limits to report), `rate_limited` (asked too often) or `unavailable`. The last two keep the last numbers, when there are any, for up to 3 hours. OpenCode adds `connected` (ids of everything it is signed in to) and `week` (`tokens` and `cost` it recorded locally in 7 days). |
 | `account.switch` | `{"id":"codex","account":"work"}` | Chooses a device-wide CLI home for future launches. Returns a conflict while a matching session is running or waiting. |
 
 The inbox saves the explicit provider and model with each entry. Consecutive
