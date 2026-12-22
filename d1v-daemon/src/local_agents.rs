@@ -629,45 +629,44 @@ fn tool_requests(text: &str, tools: &[ToolDescriptor]) -> Option<(String, Vec<To
 
 type Requests<'a> = (&'a str, Vec<(String, serde_json::Map<String, Value>)>);
 
-/// One or more `{"d1v_tool": …, "arguments": {…}}`, each starting a line, fenced or not.
+/// One or more `{"d1v_tool": …, "arguments": {…}}`, fenced or not, on a line of their own or
+/// right after the text.
 fn json_requests(text: &str) -> Option<Requests<'_>> {
-    if !text.contains("d1v_tool") {
-        return None;
-    }
-    let mut start = 0;
-    // Where the code block opened, while nothing but the request has followed.
-    let mut fence = None;
-    let mut in_code = false;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_code = !in_code;
-            fence = in_code.then_some(start);
-        } else if trimmed.starts_with('{') {
-            // A JSON string has no line breaks, so no line of a request looks like a fence.
-            let rest: String = text[start..]
-                .lines()
-                .filter(|line| !line.trim_start().starts_with("```"))
-                .flat_map(|line| [line, "\n"])
-                .collect();
-            let calls: Option<Vec<_>> = serde_json::Deserializer::from_str(&rest)
-                .into_iter::<Value>()
-                .map(|value| {
-                    let value = value.ok()?;
-                    let name = value["d1v_tool"].as_str()?.to_string();
-                    Some((name, value["arguments"].as_object()?.clone()))
-                })
-                .collect();
-            if let Some(calls) = calls {
-                return Some((&text[..fence.unwrap_or(start)], calls));
-            }
-            fence = None;
-        } else if !trimmed.is_empty() {
-            fence = None;
+    let is_fence = |line: &&str| line.trim_start().starts_with("```");
+    let (start, calls) = text.match_indices('{').find_map(|(start, _)| {
+        let inside = text[start + 1..].trim_start();
+        if !inside.starts_with("\"d1v_tool\"") && !inside.starts_with("\"arguments\"") {
+            return None;
         }
-        start += line.len();
-    }
-    None
+        // A JSON string has no line breaks, so no line of a request looks like a fence.
+        let rest: String = text[start..]
+            .lines()
+            .filter(|line| !is_fence(line))
+            .flat_map(|line| [line, "\n"])
+            .collect();
+        let calls: Option<Vec<_>> = serde_json::Deserializer::from_str(&rest)
+            .into_iter::<Value>()
+            .map(|value| {
+                let value = value.ok()?;
+                let name = value["d1v_tool"].as_str()?.to_string();
+                Some((name, value["arguments"].as_object()?.clone()))
+            })
+            .collect();
+        Some((start, calls?))
+    })?;
+    let before = text[..start].trim_end();
+    // The code block opened for the request goes with it.
+    let before = if before.lines().filter(is_fence).count() % 2 == 1 {
+        let line = before.rfind('\n').map_or(0, |end| end + 1);
+        if is_fence(&&before[line..]) {
+            &before[..line]
+        } else {
+            before
+        }
+    } else {
+        before
+    };
+    Some((before, calls))
 }
 
 /// `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`, where every tag
@@ -877,7 +876,11 @@ mod tests {
         let request = r#"{"d1v_tool": "shell", "arguments": {"command": "ls"}}"#;
         assert_eq!(read(request), Some((String::new(), ls.clone())));
 
-        // Both replies hy4flash-free gave through CodeBuddy.
+        // Replies hy4flash-free gave through CodeBuddy.
+        assert_eq!(
+            read(&format!("我先确认模拟器的情况。{request}")),
+            Some(("我先确认模拟器的情况。".into(), ls.clone()))
+        );
         assert_eq!(
             read(&format!("Let me check.\n\n```json\n{request}\n```")),
             Some(("Let me check.".into(), ls.clone()))
@@ -929,6 +932,7 @@ mod tests {
             "<tool_call>shell<arg_key>command</arg_key><arg_value>rm -rf bu</tool_call>",
             "<tool_call:a1>shell<arg_key:b2>command</arg_key:b2></tool_call:b2>",
             "`<tool_call>` is a tag",
+            &format!("A request looks like `{request}`."),
         ] {
             assert_eq!(read(text), None, "{text}");
         }
