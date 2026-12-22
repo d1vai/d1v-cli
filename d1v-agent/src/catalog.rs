@@ -313,11 +313,15 @@ pub fn supports_images(model: &str) -> bool {
         || name.starts_with("gpt-4o")
         || name.starts_with("gpt-4.1")
         || name.starts_with("gpt-5")
+        || name.starts_with("gpt-6")
         || name.starts_with("o1")
         || name.starts_with("o3")
         || name.starts_with("o4")
         || name.contains("vision")
         || name.contains("-vl")
+        // What Claude Code calls its models, and the choice of a local agent itself. One that
+        // cannot take a picture says so to the model instead of sending it.
+        || matches!(name.as_str(), "sonnet" | "opus" | "haiku" | "default")
 }
 
 /// Models known to read PDF documents sent inline (Claude, Gemini and OpenAI's
@@ -341,6 +345,9 @@ mod image_tests {
             "claude-sonnet-4-5",
             "anthropic/claude-opus-4-1",
             "gpt-5.1",
+            "gpt-6-luna",
+            "sonnet",
+            "default",
             "o4-mini",
             "gemini-2.5-pro",
             "qwen-vl-max",

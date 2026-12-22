@@ -19,6 +19,7 @@ pub mod runner;
 pub mod server;
 mod sys;
 pub mod titles;
+mod tool_text;
 mod usage;
 pub mod worktree;
 mod zcode;

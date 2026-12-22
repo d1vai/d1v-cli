@@ -33,7 +33,7 @@ fn local_agents_keep_history_and_wait_for_acp_confirmation() {
     let claude = r#"#!/bin/sh
 case "$*" in *"--model sonnet"*) ;; *) exit 1;; esac
 cat > "$HOME/first"
-echo '{"result":"previous-answer"}'
+echo '{"type":"result","result":"previous-answer {\"d1v_done\":true}"}'
 "#;
     let opencode = r#"#!/bin/sh
 case "$1" in
@@ -41,6 +41,8 @@ case "$1" in
   acp) ;;
   *) exit 1;;
 esac
+# Its own tools are off through the folder it is started in.
+grep -q '"permission":{"\*":"deny"}' opencode.json || exit 2
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}'
 read -r new
@@ -50,16 +52,14 @@ echo "$selection" >> "$HOME/selections"
 echo '{"jsonrpc":"2.0","id":3,"result":{"configOptions":[{"id":"model","currentValue":"deepseek/chat"}]}}'
 read -r prompt || exit 0
 printf '%s\n' "$prompt" >> "$HOME/prompts"
-echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-answer"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"second-answer {\"d1v_done\":true}"}}}}'
 echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
 "#;
     let codebuddy = r#"#!/bin/sh
-[ "$1" = "-p" ] && [ "$2" = "--output-format" ] && [ "$3" = "json" ] || exit 1
-[ "$4" = "--tools" ] && [ -z "$5" ] && [ "$6" = "--strict-mcp-config" ] || exit 2
-[ "$7" = "--setting-sources" ] && [ -z "$8" ] && [ "$9" = "--no-session-persistence" ] || exit 3
+case "$*" in *"--tools  --strict-mcp-config --setting-sources  --no-session-persistence"*) ;; *) exit 1;; esac
 [ "$PWD" != "$HOME" ] || exit 4
 cat > "$HOME/codebuddy-input"
-echo '{"result":"codebuddy-answer","is_error":false}'
+echo '{"type":"result","result":"codebuddy-answer {\"d1v_done\":true}","is_error":false}'
 "#;
     for (name, script) in [
         ("claude", claude),
@@ -141,6 +141,7 @@ echo '{"result":"codebuddy-answer","is_error":false}'
         assert!(codebuddy.contains("third") && codebuddy.contains("second-answer"));
         let events = call(&mut socket, "events.list", json!({"session_id":id}));
         assert!(events.to_string().contains("codebuddy-answer"));
+        assert!(!events.to_string().contains("d1v_done"), "{events}");
     });
     let _ = proc.kill();
     let _ = proc.wait();

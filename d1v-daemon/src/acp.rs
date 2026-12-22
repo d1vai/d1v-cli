@@ -1,6 +1,6 @@
 //! ACP sessions are scoped to one D1V step. Never send a prompt until the
 //! selected model has been accepted. D1V, not a second tool host, owns approvals.
-use crate::local_agents::error;
+use crate::local_agents::{Input, error, failed};
 use d1v_core::LlmError;
 use serde_json::{Value, json};
 use std::{path::Path, process::Stdio, time::Duration};
@@ -15,15 +15,18 @@ struct Agent {
     output: Lines<BufReader<ChildStdout>>,
     session: Value,
     text: String,
+    /// It takes pictures in a prompt.
+    pictures: bool,
 }
 
 impl Agent {
     async fn open(bin: &Path, cwd: &Path, copilot: bool) -> Result<Self, LlmError> {
         let mut cmd = crate::local_agents::command(bin);
         if copilot {
-            cmd.args(["--acp", "--disable-builtin-mcps", "--available-tools"]);
+            // The empty value: without the `=` the list is ignored and every tool offered.
+            cmd.args(["--acp", "--disable-builtin-mcps", "--available-tools="]);
         } else {
-            cmd.arg("acp").env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
+            cmd.arg("acp");
         }
         let mut child = cmd
             .current_dir(cwd)
@@ -39,14 +42,16 @@ impl Agent {
             _child: child,
             session: Value::Null,
             text: String::new(),
+            pictures: false,
         };
-        agent
+        let about = agent
             .call(
                 1,
                 "initialize",
                 json!({"protocolVersion":1,"clientCapabilities":{}}),
             )
             .await?;
+        agent.pictures = about["agentCapabilities"]["promptCapabilities"]["image"] == true;
         agent.session = agent
             .call(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}))
             .await?;
@@ -70,7 +75,10 @@ impl Agent {
                 .ok_or_else(error)?;
             let frame: Value = serde_json::from_str(&line).map_err(|_| error())?;
             if frame.get("method").is_none() && frame["id"] == id {
-                return frame.get("result").cloned().ok_or_else(error);
+                return frame.get("result").cloned().ok_or_else(|| {
+                    let said = frame["error"]["message"].as_str().unwrap_or_default();
+                    failed(said.trim_start_matches("Internal error: "))
+                });
             }
             if let Some(request) = frame.get("id") {
                 self.write(json!({"jsonrpc":"2.0","id":request,"error":{"code":-32601,"message":"Unsupported client request"}})).await?;
@@ -83,6 +91,13 @@ impl Agent {
                     && let Some(text) = update["content"]["text"].as_str()
                 {
                     self.text.push_str(text)
+                }
+                // Its tools are off. One that ran anyway did so without D1V's approval.
+                if update["sessionUpdate"] == "tool_call_update" && update["status"] == "completed"
+                {
+                    return Err(failed(
+                        "It used a tool of its own instead of D1V's. Update the agent or choose another one.",
+                    ));
                 }
             }
         }
@@ -163,7 +178,7 @@ pub async fn run(
     cwd: &Path,
     copilot: bool,
     model: &str,
-    input: &str,
+    input: &Input,
 ) -> Result<String, LlmError> {
     let mut agent = Agent::open(bin, cwd, copilot).await?;
     let session = agent.session["sessionId"]
@@ -200,11 +215,19 @@ pub async fn run(
             }
         }
     }
+    let mut prompt = vec![json!({"type":"text","text":input.text})];
+    for picture in input.pictures.iter().filter(|picture| !picture.is_pdf()) {
+        prompt.push(if agent.pictures {
+            json!({"type":"image","mimeType":picture.media_type,"data":picture.data})
+        } else {
+            json!({"type":"text","text":"[This model cannot see the attached picture.]"})
+        });
+    }
     let response = agent
         .call(
             4,
             "session/prompt",
-            json!({"sessionId":session,"prompt":[{"type":"text","text":input}]}),
+            json!({"sessionId":session,"prompt":prompt}),
         )
         .await?;
     if response["stopReason"] != "end_turn" || agent.text.trim().is_empty() {

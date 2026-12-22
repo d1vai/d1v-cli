@@ -74,14 +74,34 @@ in through `/login`. D1V does not extract WorkBuddy credentials or query CodeBud
 Use Settings → Model Providers → Local agent usage to request a new snapshot.
 The D1V wallet remains in Account.
 
-D1V owns the conversation. Each CLI step receives the model-visible text history
+D1V owns the conversation. Each CLI step receives the model-visible history
 (including earlier tool results) on stdin in a temporary directory. Switching
-providers therefore shares that context with the selected service. This adapter
-supports text only. It replays the conversation for each step and can consume
-more quota than a persistent native session. It does not import external threads.
-The CLI is a trusted local program running as the current user. D1V advertises its
-own tools in the prompt and routes structured tool requests through its usual
-approval checks. CLI output is buffered until completion.
+providers therefore shares that context with the selected service. It replays the
+conversation for each step and can consume more quota than a persistent native
+session. It does not import external threads. Pictures go along to Claude Code,
+Codex, Copilot, OpenCode and CodeBuddy when the model is known to read them
+(`supports_images`); PDFs only to Claude Code. The CLI is a trusted local program
+running as the current user. Its output is buffered until completion.
+
+The agents' own tools are off, since they would run without D1V's approvals, and so are the
+tool servers and account connectors the user set up for them. How differs per agent and has
+changed between releases, so check it again when one is updated: Claude Code and CodeBuddy
+`--tools "" --strict-mcp-config`, Codex a read-only sandbox with its features and servers
+disabled, Copilot `--available-tools=` (without the `=` every tool is offered), OpenCode an
+`opencode.json` in the step's folder (version 2 runs in a background service that does not see
+our environment).
+
+D1V's tools are described in the prompt, and a model asks for one by ending its reply with
+`{"d1v_tool": name, "arguments": {...}}`. These go through the usual approval checks. Models
+drift from any form, so (`d1v-daemon/src/tool_text.rs`, `Cli::chat`):
+
+- earlier requests are shown exactly in the form that is asked for, not escaped or renamed;
+- the forms models were trained on (`name`/`arguments`, `tool_calls`, `<tool_call>`, `<invoke>`)
+  are read too, for tools that exist;
+- after a request, anything that carries on the conversation (a result, the next request) was
+  made up and is dropped;
+- a finished reply ends with `{"d1v_done":true}`. One with neither a request nor that line, or
+  with a request that cannot be read, is asked about once.
 
 Four agents are the exception and run as the complete agents they are, over the Agent Client
 Protocol (`d1v-daemon/src/acp_agents.rs`): Google Antigravity (`agent:antigravity`, `agy acp`),

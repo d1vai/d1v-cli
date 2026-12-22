@@ -1,9 +1,10 @@
 //! One non-interactive CLI invocation per step. D1V owns history and tool approvals.
+use crate::tool_text;
 use d1v_core::{
-    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, LlmClient,
-    LlmError, ResolvedModel, ToolCallRequest,
+    CancellationToken, ChatMessage, ChatRequest, ChatResponse, CoreError, FinishReason, ImagePart,
+    LlmClient, LlmError, ResolvedModel,
 };
-use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels, StreamChannel, ToolDescriptor};
+use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels, StreamChannel};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -461,56 +462,270 @@ pub(crate) fn error() -> LlmError {
     LlmError::Unreachable("Local agent failed. Check its login and selected model.".into())
 }
 
-fn prompt(r: &ChatRequest) -> Result<String, LlmError> {
-    let mut lines = vec![];
-    for m in &r.messages {
-        lines.push(match m{
- ChatMessage::System{text}=>json!({"system":text}),
- ChatMessage::User{text,images} if images.is_empty()=>json!({"user":text}),
- ChatMessage::Assistant{text,tool_calls,..}=>json!({"assistant":text,"calls":tool_calls.iter().map(|c|json!([c.id,c.name,c.arguments])).collect::<Vec<_>>()}),
- ChatMessage::Tool{call_id,content,image:None}=>json!({"result":content,"id":call_id}),
- _=>return Err(LlmError::Unreachable("Local agents currently accept text only.".into()))
- });
+/// [`error`] with what the agent itself said about it.
+pub(crate) fn failed(reason: &str) -> LlmError {
+    let reason: String = reason.trim().chars().take(400).collect();
+    if reason.is_empty() {
+        return error();
     }
-    Ok(format!(
-        "Continue this D1V conversation. Do not use your own tools. To use a tool of D1V, end the reply with a JSON object of d1v_tool (name) and arguments (object), without a code fence or tags, and nothing after it. A reply without one ends your turn: do not announce a step without requesting it. When no tool is needed, return the answer directly.\nTools: {}\nConversation: {}",
-        json!(r.tools),
-        json!(lines)
-    ))
+    LlmError::Unreachable(format!("Local agent failed: {reason}"))
 }
 
-#[async_trait::async_trait]
-impl LlmClient for Cli {
-    async fn chat(
-        &self,
-        r: ChatRequest,
-        deltas: UnboundedSender<(StreamChannel, String)>,
-        cancel: CancellationToken,
-    ) -> Result<ChatResponse, LlmError> {
-        // Reject stale choices before any conversation text reaches a CLI.
-        let copilot = self.id == "copilot";
-        let use_acp = copilot
-            || (self.id == "opencode"
+/// What one step sends to an agent.
+pub(crate) struct Input {
+    pub text: String,
+    /// In the order the text names them.
+    pub pictures: Vec<ImagePart>,
+}
+
+/// Replaces the agent's own instructions where it lets us.
+const ROLE: &str = "You are the model behind D1V, a coding agent. D1V sends you its conversation and carries out the tool requests you write in your reply. You have no other tools.";
+
+fn prompt(r: &ChatRequest) -> Input {
+    let mut lines = vec![];
+    let mut pictures = vec![];
+    let mut names = std::collections::HashMap::new();
+    let mut attach = |line: &mut Value, images: &[ImagePart]| {
+        if images.is_empty() {
+            return;
+        }
+        let shown: Vec<_> = images
+            .iter()
+            .map(|image| {
+                pictures.push(image.clone());
+                format!("attachment {}", pictures.len())
+            })
+            .collect();
+        line["attached"] = json!(shown);
+    };
+    for m in &r.messages {
+        lines.push(match m {
+            ChatMessage::System { text } => json!({"system": text}),
+            ChatMessage::User { text, images } => {
+                let mut line = json!({"user": text});
+                attach(&mut line, images);
+                line
+            }
+            // Earlier requests look exactly like the ones asked for: a model writes the next
+            // one the way it sees the last.
+            ChatMessage::Assistant {
+                text, tool_calls, ..
+            } => {
+                let mut said = text.trim_end().to_string();
+                for call in tool_calls {
+                    names.insert(call.id.as_str(), call.name.as_str());
+                    if !said.is_empty() {
+                        said.push('\n');
+                    }
+                    let arguments = serde_json::from_str(&call.arguments).unwrap_or(json!({}));
+                    said.push_str(&tool_text::written(&call.name, &arguments));
+                }
+                // As it was written: inside JSON its quotes would be escaped, and a model
+                // copies that too.
+                Value::String(said)
+            }
+            ChatMessage::Tool {
+                call_id,
+                content,
+                image,
+            } => {
+                let mut line = json!({"result": content});
+                if let Some(name) = names.get(call_id.as_str()) {
+                    line["of"] = json!(name);
+                }
+                attach(&mut line, image.as_slice());
+                line
+            }
+        });
+    }
+    let tools: Vec<_> = r
+        .tools
+        .iter()
+        .map(|tool| {
+            json!({"d1v_tool": tool.name, "description": tool.description, "arguments": tool.parameters})
+        })
+        .collect();
+    let mut text = format!(
+        "Continue this D1V conversation with the next assistant message.\n\nConversation, oldest first:\n{}\n",
+        lines
+            .iter()
+            .map(|line| match line {
+                Value::String(said) => format!("assistant:\n{said}\n"),
+                line => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    if !tools.is_empty() {
+        let example = r
+            .tools
+            .iter()
+            .find(|tool| tool.name == "read")
+            .unwrap_or(&r.tools[0]);
+        let arguments = if example.name == "read" {
+            json!({"path": "README.md"})
+        } else {
+            json!({})
+        };
+        // Last, where it weighs most.
+        text.push_str(&format!(
+            "\nD1V's tools, with the JSON Schema of their arguments:\n{}\n\nReply with plain text for the user. To use a tool, end the reply with a line of exactly this form, with the keys d1v_tool and arguments, no code fence and no tags:\n{}\nThen stop: D1V runs it and sends the result in the next message. Never write a result yourself. Use only these tools, never tools of your own.\n\nWhen everything is done, or you need the user before you can go on, end the reply with this line instead:\n{}\nEvery reply ends with one of the two lines. Saying what you will do next is not enough: request it.",
+            json!(tools),
+            tool_text::written(&example.name, &arguments),
+            tool_text::DONE
+        ));
+    }
+    Input { text, pictures }
+}
+
+/// Asks again after a reply that ended neither with a request nor with [`tool_text::DONE`].
+fn correction(input: &Input, reply: &str, unreadable: bool) -> Input {
+    let what = if unreadable {
+        "D1V could not run it: the tool request is cut short, in another form, or followed by more text. Write the reply again with the request as its last line, in the form given above, and nothing after it. If you did not mean to use a tool, write your answer again and end it with the done line."
+    } else {
+        "It ends with neither a tool request nor the done line. If work is left, reply with the request for the next step now. If the reply was complete, answer with the done line alone; do not repeat it."
+    };
+    Input {
+        text: format!(
+            "{}\n\nYour reply to this was:\n{reply}\n\n{what}",
+            input.text
+        ),
+        pictures: input.pictures.clone(),
+    }
+}
+
+/// The user's Codex tool servers by name. They would run without D1V's approvals.
+fn codex_servers(config: &str) -> Vec<String> {
+    let mut names: Vec<String> = config
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("[mcp_servers."))
+        .filter_map(|rest| rest.split([']', '.']).next())
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        })
+        .map(String::from)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// One user message in the JSON lines Claude Code and CodeBuddy read.
+fn message(input: &Input) -> String {
+    let mut content = vec![json!({"type": "text", "text": input.text})];
+    for picture in &input.pictures {
+        content.push(json!({
+            "type": if picture.is_pdf() { "document" } else { "image" },
+            "source": {"type": "base64", "media_type": picture.media_type, "data": picture.data},
+        }));
+    }
+    format!(
+        "{}\n",
+        json!({"type": "user", "message": {"role": "user", "content": content}})
+    )
+}
+
+impl Cli {
+    /// Whether this agent runs over the Agent Client Protocol.
+    async fn uses_acp(&self) -> bool {
+        self.id == "copilot"
+            || self.id == "opencode"
                 && capture(&self.bin, &["--version"])
                     .await
-                    .is_some_and(|v| v.trim_start_matches('v').starts_with("2.")));
-        if !use_acp {
-            let check = catalog_for(Some(&self.id));
-            let providers = tokio::select! {_=cancel.cancelled()=>return Err(LlmError::Cancelled), list=check=>list};
-            let models = providers.iter().flat_map(|provider| &provider.models);
-            let listed = models.clone().any(|model| model.id == r.model);
-            // A missing CodeBuddy help catalogue can be a transient CLI startup timeout.
-            // The model is still a validated argument and CodeBuddy validates its own IDs.
-            let codebuddy_discovery_failed =
-                self.id == "codebuddy" && models.clone().all(|model| model.id == "default");
-            if !listed && !codebuddy_discovery_failed {
-                return Err(LlmError::Unreachable(
-                    "The selected agent model is unavailable. Refresh the model list.".into(),
-                ));
+                    .is_some_and(|v| opencode_2(&v))
+    }
+
+    fn arguments(&self, cmd: &mut Command) {
+        match self.id.as_str() {
+            "codex" => {
+                cmd.args([
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--json",
+                ]);
+                // Its own tools: the model is to ask for D1V's.
+                for feature in [
+                    "shell_tool",
+                    "apps",
+                    "plugins",
+                    "multi_agent",
+                    "image_generation",
+                    "browser_use",
+                    "computer_use",
+                ] {
+                    cmd.args(["-c", &format!("features.{feature}=false")]);
+                }
+                let user = std::fs::read_to_string(config("codex").join("config.toml"));
+                for server in codex_servers(&user.unwrap_or_default()) {
+                    cmd.args(["-c", &format!("mcp_servers.{server}.enabled=false")]);
+                }
+            }
+            "claude" => {
+                cmd.args([
+                    "-p",
+                    "--tools",
+                    "",
+                    // Also leaves out the connectors of the Claude account.
+                    "--strict-mcp-config",
+                    "--no-session-persistence",
+                    "--system-prompt",
+                    ROLE,
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                ]);
+            }
+            "codebuddy" => {
+                cmd.args([
+                    "-p",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--tools",
+                    "",
+                    "--strict-mcp-config",
+                    "--setting-sources",
+                    "",
+                    "--no-session-persistence",
+                    "--max-turns",
+                    "1",
+                    "--system-prompt",
+                    ROLE,
+                ])
+                .env_remove("CODEBUDDY_IS_SANDBOX");
+            }
+            _ => {
+                cmd.args(["run", "--format", "json"]);
             }
         }
+    }
+
+    /// One reply of the agent, in an empty folder of its own.
+    async fn reply(&self, model: &str, input: &Input, use_acp: bool) -> Result<String, LlmError> {
         // Keep CLI project-specific hooks and configuration out of the tool loop.
         let isolated = tempfile::tempdir().map_err(|_| error())?;
+        if self.id == "opencode" {
+            // OpenCode 2 works in a background service, which sees this file but not our
+            // environment. Without it the agent runs its own tools, past D1V's approvals.
+            std::fs::write(
+                isolated.path().join("opencode.json"),
+                r#"{"permission":{"*":"deny"},"tools":{"*":false}}"#,
+            )
+            .map_err(|_| error())?;
+        }
+        if use_acp {
+            let copilot = self.id == "copilot";
+            return crate::acp::run(&self.bin, isolated.path(), copilot, model, input).await;
+        }
         let mut cmd = command(&self.bin);
         if matches!(self.id.as_str(), "claude" | "codex") && active(&self.id) != "default" {
             let dir = config(&self.id);
@@ -528,286 +743,246 @@ impl LlmClient for Cli {
                     .env_remove("CODEX_API_KEY");
             }
         }
-        match self.id.as_str() {
+        self.arguments(&mut cmd);
+        if model != "default" {
+            cmd.args(["--model", model]);
+        }
+        let stdin = match self.id.as_str() {
+            "claude" | "codebuddy" => message(input),
             "codex" => {
-                cmd.args([
-                    "exec",
-                    "--ephemeral",
-                    "--skip-git-repo-check",
-                    "--sandbox",
-                    "read-only",
-                    "--json",
-                ]);
+                for (index, picture) in input.pictures.iter().enumerate() {
+                    if picture.is_pdf() {
+                        continue;
+                    }
+                    let kind = picture.media_type.rsplit('/').next().unwrap_or("png");
+                    let file = isolated.path().join(format!("{}.{kind}", index + 1));
+                    std::fs::write(&file, unbase64(&picture.data)).map_err(|_| error())?;
+                    cmd.arg("-i").arg(file);
+                }
+                cmd.arg("-");
+                format!("{ROLE}\n\n{}", input.text)
             }
-            "claude" => {
-                cmd.args([
-                    "-p",
-                    "--tools",
-                    "",
-                    "--no-session-persistence",
-                    "--output-format",
-                    "json",
-                ]);
-            }
-            "codebuddy" => {
-                cmd.args([
-                    "-p",
-                    "--output-format",
-                    "json",
-                    "--tools",
-                    "",
-                    "--strict-mcp-config",
-                    "--setting-sources",
-                    "",
-                    "--no-session-persistence",
-                    "--max-turns",
-                    "1",
-                ])
-                .env_remove("CODEBUDDY_IS_SANDBOX");
-            }
-            _ => {
-                cmd.args(["run", "--format", "json"])
-                    .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#);
-            }
-        }
-        if r.model != "default" {
-            cmd.args(["--model", &r.model]);
-        }
-        if self.id == "codex" {
-            cmd.arg("-");
-        }
-        let input = prompt(&r)?;
-        let task = async {
-            let mut text = if use_acp {
-                crate::acp::run(&self.bin, isolated.path(), copilot, &r.model, &input).await?
+            _ => format!("{ROLE}\n\n{}", input.text),
+        };
+        let mut child = cmd
+            .current_dir(isolated.path())
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if self.id == "codebuddy" {
+                Stdio::piped()
             } else {
-                let mut child = cmd
-                    .current_dir(isolated.path())
-                    .kill_on_drop(true)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(if self.id == "codebuddy" {
-                        Stdio::piped()
-                    } else {
-                        Stdio::null()
-                    })
-                    .spawn()
-                    .map_err(|_| error())?;
-                let mut stdin = child.stdin.take().ok_or_else(error)?;
-                let (_, out) = tokio::try_join!(
-                    async move { stdin.write_all(input.as_bytes()).await },
-                    child.wait_with_output()
-                )
-                .map_err(|_| error())?;
-                if self.id == "codebuddy"
-                    && [&out.stdout, &out.stderr].into_iter().any(|stream| {
-                        String::from_utf8_lossy(stream)
-                            .contains("Authentication required. Please use /login")
-                    })
-                {
-                    return Err(LlmError::Unreachable("CodeBuddy requires sign-in. Open Sign In to CodeBuddy below the conversation.".into()));
-                }
-                if !out.status.success() {
-                    return Err(if self.id == "codebuddy" {
-                        LlmError::Unreachable("CodeBuddy could not complete the request. Check the WorkBuddy sign-in or run CodeBuddy and use /login.".into())
-                    } else {
-                        error()
-                    });
-                }
-                let raw = String::from_utf8(out.stdout).map_err(|_| error())?;
-                decode(&self.id, &raw)?
-            };
-            let mut tool_calls = vec![];
-            if let Some((before, calls)) = tool_requests(&text, &r.tools) {
-                tool_calls = calls;
-                text = before;
-            }
-            if !text.is_empty() {
-                let _ = deltas.send((StreamChannel::Text, text.clone()));
-            }
-            Ok(ChatResponse {
-                text,
-                reasoning: None,
-                reasoning_meta: Default::default(),
-                finish: if tool_calls.is_empty() {
-                    FinishReason::Stop
-                } else {
-                    FinishReason::ToolCalls
-                },
-                tool_calls,
-                usage: Default::default(),
+                Stdio::null()
             })
-        };
-        tokio::select! {biased; _=cancel.cancelled()=>Err(LlmError::Cancelled), res=tokio::time::timeout(Duration::from_secs(300),task)=>res.map_err(|_|error())?}
-    }
-}
-
-/// The tool requests a reply ends with, and what it says before them. Models are asked for a
-/// bare JSON object, but some explain themselves first, add a code fence, or fall back to the
-/// tags they were trained on. A request that is cut short, or that text follows, is not one.
-fn tool_requests(text: &str, tools: &[ToolDescriptor]) -> Option<(String, Vec<ToolCallRequest>)> {
-    let (before, calls) = json_requests(text).or_else(|| tagged_requests(text, tools))?;
-    // An unknown name goes through as well: the reply to it tells the model what there is.
-    if calls.is_empty() {
-        return None;
-    }
-    let calls = calls
-        .into_iter()
-        .map(|(name, arguments)| ToolCallRequest {
-            id: d1v_core::new_id("call"),
-            name,
-            arguments: Value::Object(arguments).to_string(),
-        })
-        .collect();
-    Some((before.trim().to_string(), calls))
-}
-
-type Requests<'a> = (&'a str, Vec<(String, serde_json::Map<String, Value>)>);
-
-/// One or more `{"d1v_tool": …, "arguments": {…}}`, fenced or not, on a line of their own or
-/// right after the text.
-fn json_requests(text: &str) -> Option<Requests<'_>> {
-    let is_fence = |line: &&str| line.trim_start().starts_with("```");
-    let (start, calls) = text.match_indices('{').find_map(|(start, _)| {
-        let inside = text[start + 1..].trim_start();
-        if !inside.starts_with("\"d1v_tool\"") && !inside.starts_with("\"arguments\"") {
-            return None;
-        }
-        // A JSON string has no line breaks, so no line of a request looks like a fence.
-        let rest: String = text[start..]
-            .lines()
-            .filter(|line| !is_fence(line))
-            .flat_map(|line| [line, "\n"])
-            .collect();
-        let calls: Option<Vec<_>> = serde_json::Deserializer::from_str(&rest)
-            .into_iter::<Value>()
-            .map(|value| {
-                let value = value.ok()?;
-                let name = value["d1v_tool"].as_str()?.to_string();
-                Some((name, value["arguments"].as_object()?.clone()))
+            .spawn()
+            .map_err(|_| error())?;
+        let mut pipe = child.stdin.take().ok_or_else(error)?;
+        let (_, out) = tokio::join!(
+            // An agent that gives up early closes its input; what it printed says why.
+            async move {
+                let _ = pipe.write_all(stdin.as_bytes()).await;
+            },
+            child.wait_with_output()
+        );
+        let out = out.map_err(|_| error())?;
+        if self.id == "codebuddy"
+            && [&out.stdout, &out.stderr].into_iter().any(|stream| {
+                String::from_utf8_lossy(stream)
+                    .contains("Authentication required. Please use /login")
             })
-            .collect();
-        Some((start, calls?))
-    })?;
-    let before = text[..start].trim_end();
-    // The code block opened for the request goes with it.
-    let before = if before.lines().filter(is_fence).count() % 2 == 1 {
-        let line = before.rfind('\n').map_or(0, |end| end + 1);
-        if is_fence(&&before[line..]) {
-            &before[..line]
-        } else {
-            before
-        }
-    } else {
-        before
-    };
-    Some((before, calls))
-}
-
-/// `<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`, where every tag
-/// may carry the same `:suffix` and the opening `<arg_value>` may be missing.
-fn tagged_requests<'a>(text: &'a str, tools: &[ToolDescriptor]) -> Option<Requests<'a>> {
-    let start = text.find("<tool_call")?;
-    let (open, _) = text[start..].split_once('>')?;
-    let suffix = open
-        .strip_prefix("<tool_calls")
-        .or_else(|| open.strip_prefix("<tool_call"))?;
-    let mark = suffix.strip_prefix(':').unwrap_or(suffix);
-    if !mark.chars().all(|c| c.is_ascii_alphanumeric()) || suffix.is_empty() != mark.is_empty() {
-        return None;
-    }
-    let tag = |name: &str| format!("<{name}{suffix}>");
-    let mut rest = text[start..].trim();
-    if let Some(inner) = rest.strip_prefix(tag("tool_calls").as_str()) {
-        rest = inner.strip_suffix(tag("/tool_calls").as_str())?.trim();
-    }
-    let mut calls = vec![];
-    while !rest.is_empty() {
-        let (call, after) = rest
-            .strip_prefix(tag("tool_call").as_str())?
-            .split_once(tag("/tool_call").as_str())?;
-        rest = after.trim_start();
-        let key = tag("arg_key");
-        let mut parts = call.split(key.as_str());
-        let name = parts.next()?.trim();
-        let types = tools
-            .iter()
-            .find(|tool| tool.name == name)
-            .map(|tool| &tool.parameters["properties"]);
-        let mut arguments = serde_json::Map::new();
-        for part in parts {
-            let (key, value) = part.split_once(tag("/arg_key").as_str())?;
-            let value = value.trim_end().strip_suffix(tag("/arg_value").as_str())?;
-            let value = value
-                .trim_start()
-                .strip_prefix(tag("arg_value").as_str())
-                .unwrap_or(value);
-            let key = key.trim();
-            // Text is written as it is, everything else as JSON.
-            let is_text = types.is_some_and(|types| types[key]["type"] == "string");
-            let value = (!is_text)
-                .then(|| serde_json::from_str(value.trim()).ok())
-                .flatten()
-                .unwrap_or_else(|| json!(value));
-            arguments.insert(key.to_string(), value);
-        }
-        calls.push((name.to_string(), arguments));
-    }
-    Some((&text[..start], calls))
-}
-
-fn decode(id: &str, raw: &str) -> Result<String, LlmError> {
-    if id == "codebuddy" {
-        let data: Value = serde_json::from_str(raw).map_err(|_| error())?;
-        let payload = match data.as_array() {
-            Some(events) => events
-                .iter()
-                .rev()
-                .find(|event| matches!(event["type"].as_str(), Some("result" | "error")))
-                .ok_or_else(error)?,
-            None => &data,
-        };
-        if payload["is_error"] == true || payload["type"] == "error" || payload["success"] == false
         {
-            return Err(error());
+            return Err(LlmError::Unreachable(
+                "CodeBuddy requires sign-in. Open Sign In to CodeBuddy below the conversation."
+                    .into(),
+            ));
         }
-        return payload["result"]
-            .as_str()
-            .or_else(|| payload["response"].as_str())
-            .filter(|text| !text.trim().is_empty())
-            .map(String::from)
-            .ok_or_else(error);
-    }
-    let mut text = String::new();
-    {
-        for line in raw.lines() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if event["is_error"] == true
-                || event["type"] == "error"
-                || event["type"] == "turn.failed"
-            {
-                return Err(error());
-            }
-            let part = match id {
-                "codex"
-                    if event["type"] == "item.completed"
-                        && event["item"]["type"] == "agent_message" =>
-                {
-                    &event["item"]["text"]
-                }
-                "claude" => &event["result"],
-                "opencode" if event["type"] == "text" => &event["part"]["text"],
-                _ => continue,
-            };
-            if let Some(s) = part.as_str() {
-                text.push_str(s)
-            }
+        let text = decode(&self.id, &String::from_utf8_lossy(&out.stdout));
+        if out.status.success() || text.is_err() {
+            return text;
         }
-    }
-    if text.trim().is_empty() {
         Err(error())
+    }
+}
+
+/// `v2.5.1`, `opencode v2.5.1` or `2.5.1`.
+fn opencode_2(version: &str) -> bool {
+    version
+        .split_whitespace()
+        .any(|word| word.trim_start_matches('v').starts_with("2."))
+}
+
+/// The bytes of standard base64 without line breaks.
+fn unbase64(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    let (mut bits, mut count) = (0u32, 0);
+    for byte in text.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        bits = bits << 6 | u32::from(value);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push((bits >> count) as u8);
+        }
+    }
+    out
+}
+
+#[async_trait::async_trait]
+impl LlmClient for Cli {
+    async fn chat(
+        &self,
+        r: ChatRequest,
+        deltas: UnboundedSender<(StreamChannel, String)>,
+        cancel: CancellationToken,
+    ) -> Result<ChatResponse, LlmError> {
+        let use_acp = self.uses_acp().await;
+        // Reject stale choices before any conversation text reaches a CLI.
+        if !use_acp {
+            let check = catalog_for(Some(&self.id));
+            let providers = tokio::select! {_=cancel.cancelled()=>return Err(LlmError::Cancelled), list=check=>list};
+            let models = providers.iter().flat_map(|provider| &provider.models);
+            let listed = models.clone().any(|model| model.id == r.model);
+            // A missing CodeBuddy help catalogue can be a transient CLI startup timeout.
+            // The model is still a validated argument and CodeBuddy validates its own IDs.
+            let codebuddy_discovery_failed =
+                self.id == "codebuddy" && models.clone().all(|model| model.id == "default");
+            if !listed && !codebuddy_discovery_failed {
+                return Err(LlmError::Unreachable(
+                    "The selected agent model is unavailable. Refresh the model list.".into(),
+                ));
+            }
+        }
+        let input = prompt(&r);
+        let ask = async |input: &Input| {
+            let reply = self.reply(&r.model, input, use_acp);
+            tokio::time::timeout(Duration::from_secs(300), reply)
+                .await
+                .map_err(|_| failed("It did not answer within 5 minutes."))?
+        };
+        let task = async {
+            let text = ask(&input).await?;
+            // Without tools (a title, a summary) every reply is an answer.
+            if r.tools.is_empty() {
+                return Ok((text, vec![]));
+            }
+            let said = |text: &str| tool_text::done(text).unwrap_or(text).to_string();
+            let read = |text: &str| {
+                let said = said(text);
+                if let Some(found) = tool_text::requests(&said, &r.tools) {
+                    return Some(found);
+                }
+                if let Some(first) = tool_text::first_requests(&said, &r.tools) {
+                    // What follows did not happen, whatever it claims.
+                    return Some(first).filter(|(_, c)| tool_text::makes_up(&said, c.len()));
+                }
+                tool_text::done(text).map(|_| (said, vec![]))
+            };
+            let unreadable = |text: &str| {
+                let said = said(text);
+                tool_text::done(text).is_none() && tool_text::seems_to_request(&said, &r.tools)
+                    || tool_text::first_requests(&said, &r.tools).is_some()
+            };
+            if let Some(found) = read(&text) {
+                return Ok(found);
+            }
+            // Ending the turn here could leave the work undone.
+            let was_unreadable = unreadable(&text);
+            let first = tool_text::first_requests(&text, &r.tools);
+            let again = match ask(&correction(&input, &text, was_unreadable)).await {
+                Ok(again) => again,
+                Err(_) => return Ok(first.unwrap_or((text, vec![]))),
+            };
+            let found = read(&again)
+                .or_else(|| tool_text::first_requests(&again, &r.tools))
+                .unwrap_or((again, vec![]));
+            // Its first answer stands: the second reply only says whether that was all.
+            if !was_unreadable {
+                return Ok(match found {
+                    (_, calls) if calls.is_empty() => (text, calls),
+                    (said, calls) if said.is_empty() => (text, calls),
+                    found => found,
+                });
+            }
+            Ok(found)
+        };
+        let (text, tool_calls) = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(LlmError::Cancelled),
+            found = task => found?,
+        };
+        if !text.is_empty() {
+            let _ = deltas.send((StreamChannel::Text, text.clone()));
+        }
+        Ok(ChatResponse {
+            text,
+            reasoning: None,
+            reasoning_meta: Default::default(),
+            finish: if tool_calls.is_empty() {
+                FinishReason::Stop
+            } else {
+                FinishReason::ToolCalls
+            },
+            tool_calls,
+            usage: Default::default(),
+        })
+    }
+}
+
+/// The reply in what an agent printed: JSON lines, or one JSON value from older CodeBuddy.
+fn decode(id: &str, raw: &str) -> Result<String, LlmError> {
+    let events: Vec<Value> = match serde_json::from_str(raw) {
+        Ok(Value::Array(events)) => events,
+        Ok(event) => vec![event],
+        Err(_) => raw
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect(),
+    };
+    let mut parts: Vec<&str> = vec![];
+    // Codex also reports what it recovers from (a reconnect) as an error.
+    let mut reason = None;
+    for event in &events {
+        let said = [
+            &event["error"]["message"],
+            &event["error"]["data"]["message"],
+            &event["message"],
+            &event["result"],
+            &event["error"],
+        ];
+        let said = said.into_iter().find_map(Value::as_str).unwrap_or_default();
+        if event["is_error"] == true || event["type"] == "turn.failed" || event["success"] == false
+        {
+            return Err(failed(said));
+        }
+        if event["type"] == "error" {
+            reason = Some(said);
+            continue;
+        }
+        let part = match id {
+            "codex"
+                if event["type"] == "item.completed"
+                    && event["item"]["type"] == "agent_message" =>
+            {
+                &event["item"]["text"]
+            }
+            "claude" => &event["result"],
+            "codebuddy" if event["result"].is_string() => &event["result"],
+            "codebuddy" => &event["response"],
+            "opencode" if event["type"] == "text" => &event["part"]["text"],
+            _ => continue,
+        };
+        parts.extend(part.as_str());
+    }
+    let text = parts.join(if id == "codex" { "\n\n" } else { "" });
+    if text.trim().is_empty() {
+        Err(failed(reason.unwrap_or_default()))
     } else {
         Ok(text)
     }
@@ -881,96 +1056,95 @@ mod tests {
     }
 
     #[test]
-    fn tool_requests_are_found_however_the_model_writes_them() {
-        let tool = |name: &str, parameters: Value| ToolDescriptor {
-            name: name.into(),
-            description: String::new(),
-            parameters,
-            read_only: false,
+    fn a_failure_says_what_the_agent_said() {
+        let reason = |id: &str, raw: &str| decode(id, raw).unwrap_err().to_string();
+        assert_eq!(
+            reason(
+                "claude",
+                "{\"type\":\"system\"}\n{\"type\":\"result\",\"is_error\":true,\"result\":\"Usage limit reached.\"}"
+            ),
+            "Local agent failed: Usage limit reached."
+        );
+        assert_eq!(
+            reason(
+                "codex",
+                r#"{"type":"turn.failed","error":{"message":"The model is not supported."}}"#
+            ),
+            "Local agent failed: The model is not supported."
+        );
+        assert!(reason("claude", "").contains("Check its login"));
+        // Codex went on after this one.
+        let recovered = "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"ok\"}}";
+        assert_eq!(decode("codex", recovered).unwrap(), "ok");
+    }
+
+    #[test]
+    fn the_conversation_shows_requests_the_way_they_are_asked_for() {
+        let picture = ImagePart {
+            media_type: "image/png".into(),
+            data: d1v_core::base64(b"\x89PNG picture"),
         };
-        let tools = [
-            tool(
-                "shell",
-                json!({"properties": {"command": {"type": "string"}, "timeout": {"type": "integer"}}}),
-            ),
-            tool(
-                "more_tools",
-                json!({"properties": {"names": {"type": "array"}}}),
-            ),
-        ];
-        let read = |text: &str| {
-            tool_requests(text, &tools).map(|(before, calls)| {
-                let calls: Vec<_> = calls
-                    .iter()
-                    .map(|c| json!([c.name, serde_json::from_str::<Value>(&c.arguments).unwrap()]))
-                    .collect();
-                (before, json!(calls))
-            })
+        let request = ChatRequest {
+            model: "haiku".into(),
+            messages: vec![
+                ChatMessage::User {
+                    text: "Look".into(),
+                    images: vec![picture.clone()],
+                },
+                ChatMessage::Assistant {
+                    text: "Reading.".into(),
+                    reasoning: None,
+                    reasoning_meta: Default::default(),
+                    tool_calls: vec![d1v_core::ToolCallRequest {
+                        id: "c1".into(),
+                        name: "read".into(),
+                        arguments: r#"{"path":"a.txt"}"#.into(),
+                    }],
+                },
+                ChatMessage::Tool {
+                    call_id: "c1".into(),
+                    content: "1: a".into(),
+                    image: Some(picture.clone()),
+                },
+            ],
+            tools: vec![d1v_proto::ToolDescriptor {
+                name: "read".into(),
+                description: "Reads a file".into(),
+                parameters: json!({"type": "object"}),
+                read_only: true,
+            }],
+            ..Default::default()
         };
-        let ls = json!([["shell", {"command": "ls"}]]);
-        let request = r#"{"d1v_tool": "shell", "arguments": {"command": "ls"}}"#;
-        assert_eq!(read(request), Some((String::new(), ls.clone())));
+        let input = prompt(&request);
+        let said =
+            "assistant:\nReading.\n{\"d1v_tool\":\"read\",\"arguments\":{\"path\":\"a.txt\"}}\n";
+        assert!(input.text.contains(said), "{}", input.text);
+        assert!(!input.text.contains(r#""name":"read""#), "{}", input.text);
+        assert!(
+            input
+                .text
+                .contains(r#"{"attached":["attachment 2"],"of":"read","result":"1: a"}"#),
+            "{}",
+            input.text
+        );
+        assert_eq!(input.pictures.len(), 2);
+        assert_eq!(unbase64(&picture.data), b"\x89PNG picture");
+        let sent: Value = serde_json::from_str(&message(&input)).unwrap();
+        assert_eq!(sent["message"]["content"][2]["type"], "image");
+    }
 
-        // Replies hy4flash-free gave through CodeBuddy.
-        assert_eq!(
-            read(&format!("我先确认模拟器的情况。{request}")),
-            Some(("我先确认模拟器的情况。".into(), ls.clone()))
-        );
-        assert_eq!(
-            read(&format!("Let me check.\n\n```json\n{request}\n```")),
-            Some(("Let me check.".into(), ls.clone()))
-        );
-        let tagged = r#"<tool_calls:6124c78e><tool_call:6124c78e>more_tools<arg_key:6124c78e>names</arg_key:6124c78e>["task_output", "task_stop"]</arg_value:6124c78e></tool_call:6124c78e></tool_calls:6124c78e>"#;
-        assert_eq!(
-            read(tagged),
-            Some((
-                String::new(),
-                json!([["more_tools", {"names": ["task_output", "task_stop"]}]])
-            ))
-        );
+    #[test]
+    fn the_users_codex_servers_are_found_by_name() {
+        let config = "model = \"a\"\n[mcp_servers.node_repl]\ncommand = \"x\"\n[mcp_servers.node_repl.env]\nA = \"1\"\n [mcp_servers.my-docs]\n";
+        assert_eq!(codex_servers(config), ["my-docs", "node_repl"]);
+    }
 
-        // Several at once, without a suffix, text kept as written.
-        assert_eq!(
-            read(&format!("```json\n{request}\n```\n```json\n{request}\n```"))
-                .unwrap()
-                .1,
-            json!([["shell", {"command": "ls"}], ["shell", {"command": "ls"}]])
-        );
-        assert_eq!(
-            read(
-                "Now:\n<tool_call>shell<arg_key>command</arg_key><arg_value>42</arg_value><arg_key>timeout</arg_key><arg_value>7</arg_value></tool_call>"
-            ),
-            Some((
-                "Now:".into(),
-                json!([["shell", {"command": "42", "timeout": 7}]])
-            ))
-        );
-        // An earlier code block belongs to the answer.
-        assert_eq!(
-            read(&format!("```js\n{{ a: 1 }}\n```\n{request}")),
-            Some(("```js\n{ a: 1 }\n```".into(), ls))
-        );
-
-        // The agent answers this one with the tools there are.
-        assert_eq!(
-            read(r#"{"d1v_tool": "unknown", "arguments": {}}"#)
-                .unwrap()
-                .1,
-            json!([["unknown", {}]])
-        );
-
-        for text in [
-            "The answer is 42.",
-            &format!("Send this:\n{request}\nand it lists the files."),
-            r#"{"d1v_tool": "shell", "arguments": {"command": "rm -rf bu"#,
-            "<tool_call>shell<arg_key>command</arg_key><arg_value>rm -rf bu",
-            "<tool_call>shell<arg_key>command</arg_key><arg_value>rm -rf bu</tool_call>",
-            "<tool_call:a1>shell<arg_key:b2>command</arg_key:b2></tool_call:b2>",
-            "`<tool_call>` is a tag",
-            &format!("A request looks like `{request}`."),
-        ] {
-            assert_eq!(read(text), None, "{text}");
+    #[test]
+    fn opencode_says_its_version_in_several_ways() {
+        for version in ["2.0.0", "v2.5.1", "opencode v2.5.1\n"] {
+            assert!(opencode_2(version), "{version}");
         }
+        assert!(!opencode_2("1.2.30"));
     }
 
     #[test]
