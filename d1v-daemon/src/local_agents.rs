@@ -4,9 +4,11 @@ use d1v_core::{CoreError, ResolvedModel};
 use d1v_proto::{ModelProtocol, ProviderKind, ProviderModels};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{LazyLock, Mutex},
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -346,6 +348,106 @@ pub async fn catalog() -> Vec<ProviderModels> {
     providers
 }
 
+/// The model ids an agent offers, with a name where the id does not say enough.
+type Listed = Vec<(String, Option<String>)>;
+
+/// Asking takes up to ten seconds for some agents, and the model picker waits for all of
+/// them. So the last answer is given at once, also after a restart, and renewed behind it.
+/// An agent that offered nothing is asked every time: a sign-in shows right away.
+async fn listed(id: &'static str, bin: &Path) -> Listed {
+    static ASKED: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Mutex::default);
+    static SAVING: Mutex<()> = Mutex::new(());
+    let file = d1v_core::Paths::default_root().join("agent-models.json");
+    let key = format!("{id} {} {}", active(id), bin.display());
+    let last: Option<Listed> = serde_json::from_value(read(file.clone())[&key].take()).ok();
+    let fresh = ASKED
+        .lock()
+        .unwrap()
+        .get(&key)
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(30));
+    if fresh && let Some(last) = last {
+        return last;
+    }
+    ASKED.lock().unwrap().insert(key.clone(), Instant::now());
+    let bin = bin.to_owned();
+    let asking = tokio::spawn(async move {
+        let found = ask_models(id, &bin).await;
+        if !found.is_empty() {
+            let _guard = SAVING.lock().unwrap();
+            let mut all = read(file.clone());
+            if !all.is_object() {
+                all = json!({});
+            }
+            all[&key] = json!(found);
+            if let Err(error) = super::models::write_private(&file, all.to_string().as_bytes()) {
+                tracing::debug!(%error, "could not remember an agent's models");
+            }
+        }
+        found
+    });
+    match last {
+        Some(last) => last,
+        None => asking.await.unwrap_or_default(),
+    }
+}
+
+async fn ask_models(id: &str, bin: &Path) -> Listed {
+    let mut names = std::collections::HashMap::new();
+    let ids: Vec<String> = match id {
+        "codex" => read(config(id).join("models_cache.json"))["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|v| v["visibility"] != "hide")
+            .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
+            .collect(),
+        "codebuddy" => codebuddy_models(&capture(&bin, &["--help"]).await.unwrap_or_default()),
+        // Claude Code names them with their versions; its aliases do when it cannot be asked.
+        "claude" => match crate::acp_agents::offer(id).await {
+            crate::acp_agents::Offer::Models(mut models) => {
+                models.retain(|(id, _)| valid(id));
+                names.extend(models.iter().cloned());
+                models.into_iter().map(|(id, _)| id).collect()
+            }
+            _ => vec!["sonnet".into(), "opus".into(), "haiku".into()],
+        },
+        "antigravity" => {
+            let raw = capture(&bin, &["models"]).await.unwrap_or_default();
+            let models = antigravity_models(&raw);
+            names.extend(models.iter().cloned());
+            models.into_iter().map(|(id, _)| id).collect()
+        }
+        "dsh" | "mcode" | "zcode" => match crate::acp_agents::offer(id).await {
+            crate::acp_agents::Offer::Models(mut models) => {
+                models.retain(|(id, _)| valid(id));
+                names.extend(models.iter().cloned());
+                models.into_iter().map(|(id, _)| id).collect()
+            }
+            _ => vec![],
+        },
+        "copilot" => crate::acp::copilot_models(&bin)
+            .await
+            .into_iter()
+            .filter(|m| valid(m))
+            .collect(),
+        _ => {
+            let raw = match capture(&bin, &["models"]).await {
+                Some(s) => s,
+                None => capture(&bin, &["models", "--verbose"])
+                    .await
+                    .unwrap_or_default(),
+            };
+            open_models(&raw)
+        }
+    };
+    ids.into_iter()
+        .map(|id| {
+            let name = names.get(&id).cloned();
+            (id, name)
+        })
+        .collect()
+}
+
 async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
     let mut providers = vec![];
     for (id, name) in AGENTS {
@@ -353,56 +455,19 @@ async fn catalog_for(only: Option<&str>) -> Vec<ProviderModels> {
             continue;
         }
         let Some(bin) = binary(id) else { continue };
-        let mut names = std::collections::HashMap::new();
-        let ids = match id {
-            "codex" => read(config(id).join("models_cache.json"))["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|v| v["visibility"] != "hide")
-                .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
-                .collect(),
-            "codebuddy" => codebuddy_models(&capture(&bin, &["--help"]).await.unwrap_or_default()),
-            "claude" => vec!["sonnet".into(), "opus".into(), "haiku".into()],
-            "antigravity" => {
-                let raw = capture(&bin, &["models"]).await.unwrap_or_default();
-                let models = antigravity_models(&raw);
-                names.extend(models.iter().cloned());
-                models.into_iter().map(|(id, _)| id).collect()
-            }
-            "dsh" | "mcode" | "zcode" => match crate::acp_agents::offer(id).await {
-                crate::acp_agents::Offer::Models(mut models) => {
-                    models.retain(|(id, _)| valid(id));
-                    names.extend(models.iter().cloned());
-                    models.into_iter().map(|(id, _)| id).collect()
-                }
-                _ => vec![],
-            },
-            "copilot" => crate::acp::copilot_models(&bin)
-                .await
-                .into_iter()
-                .filter(|m| valid(m))
-                .collect(),
-            _ => {
-                let raw = match capture(&bin, &["models"]).await {
-                    Some(s) => s,
-                    None => capture(&bin, &["models", "--verbose"])
-                        .await
-                        .unwrap_or_default(),
-                };
-                open_models(&raw)
-            }
-        };
-        let mut models: Vec<_> = ids
+        let listed = listed(id, &bin).await;
+        let mut models: Vec<_> = listed
             .iter()
-            .map(|m| {
-                let mut entry = super::models::entry(m, names.get(m).cloned());
+            .map(|(m, name)| {
+                let mut entry = super::models::entry(m, name.clone());
                 entry.supports_effort = false;
                 entry
             })
             .collect();
         // The default of DeepSeek Harness is a route that may have no key, and ZCode may have none.
-        if !matches!(id, "opencode" | "dsh" | "zcode") {
+        if !matches!(id, "opencode" | "dsh" | "zcode")
+            && !listed.iter().any(|(m, _)| m == "default")
+        {
             models.insert(
                 0,
                 super::models::entry("default", Some(format!("{name} · Default"))),

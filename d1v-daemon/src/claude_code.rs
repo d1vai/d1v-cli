@@ -347,12 +347,32 @@ impl Bridge {
     }
 
     fn opened(&self, id: &Value, about: &Value) -> Value {
-        let models: Vec<Value> = about["models"]
+        let listed = about["models"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|model| model["value"].is_string() && model["value"] != "default")
-            .map(|model| json!({"modelId":model["value"],"name":model["displayName"]}))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // "Default (recommended)" does not say which one that is today.
+        let default = listed
+            .iter()
+            .find(|model| model["value"] == "default")
+            .and_then(|default| {
+                listed.iter().find(|model| {
+                    model["value"] != "default"
+                        && model["resolvedModel"] == default["resolvedModel"]
+                })
+            })
+            .and_then(|model| model["displayName"].as_str())
+            .map(|name| format!("Claude Code · Default ({name})"));
+        let models: Vec<Value> = listed
+            .iter()
+            .filter(|model| model["value"].is_string())
+            .filter_map(|model| {
+                let name = match model["value"] == "default" {
+                    true => json!(default.as_ref()?),
+                    false => model["displayName"].clone(),
+                };
+                Some(json!({"modelId":model["value"],"name":name}))
+            })
             .collect();
         json!({"id":id,"result":{"sessionId":self.session,"models":{"availableModels":models}}})
     }
