@@ -75,9 +75,11 @@ git diff | d1v agent run -p "Review this change" --provider agent:claude --model
 WorkBuddy 底层的命令行工具。
 \* pi 的数字来自当天较早、机器更空闲时的一轮；正式记录的那一轮是 2.6 秒。
 
+接真实模型时差距会小很多。按估算（未实测），模型回复需要 3 秒时，d1vd 约 3.0 秒得到回答，Claude Code 约 3.25 秒，Codex 约 3.7 秒。
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/bench/agents-dark.svg">
-  <img alt="d1vd、Claude Code、Codex、pi、OpenCode、CodeBuddy 的回答耗时、峰值内存、每次请求固定体积和长会话恢复对比" src="docs/bench/agents-light.svg" width="100%">
+  <img alt="d1vd、Claude Code、Codex、pi、OpenCode、CodeBuddy 的每个问题自身开销（不含模型时间）、峰值内存、每次请求固定体积和长会话恢复对比" src="docs/bench/agents-light.svg" width="100%">
 </picture>
 
 - **空闲：** 120 秒内占 4.0 MB 内存，CPU 0.00%。10 个会话加 20 个后台任务，守护进程只多用

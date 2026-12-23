@@ -25,7 +25,7 @@ FONT = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-se
 
 # (label, value, value text, is D1V)
 AGENT_PANELS = [
-    ("Time to answer one question", "milliseconds, scripted local model", [
+    ("Agent overhead per question", "ms · model time not included (the test model replies at once)", [
         ("D1V (d1vd)", 20, "20 ms", True),
         ("Claude Code", 247, "247 ms", False),
         ("Codex", 698, "698 ms", False),
@@ -49,7 +49,7 @@ AGENT_PANELS = [
         ("Claude Code", 12.7, "12.7k · 12 tools", False),
         ("CodeBuddy", 25.8, "25.8k · 23 tools", False),
     ]),
-    ("Resume a 50,000-event session", "ms to the first model request", [
+    ("Resume a 50,000-event session", "ms to the first request · other CLIs include start-up", [
         ("D1V (d1vd)", 174, "174 ms", True),
         ("Codex", 976, "976 ms", False),
         ("Claude Code", 1028, "1.0 s", False),
