@@ -1,6 +1,6 @@
 {
   "extName": {
-    "message": "D1V Browser-Bridge",
+    "message": "D1V for Chrome",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
@@ -12,7 +12,7 @@
     "description": "Tooltip of the toolbar icon."
   },
   "appName": {
-    "message": "D1V Browser-Bridge",
+    "message": "D1V for Chrome",
     "description": "Title of the side panel."
   },
   "starting": {
