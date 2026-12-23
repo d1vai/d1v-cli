@@ -325,6 +325,13 @@ pub struct ProvidersRegisterParams {
     /// `chrome`, `simulator`, `desktop`, `terminal`.
     pub provider: String,
     pub tools: Vec<ToolDescriptor>,
+    /// Which one of several of its kind this is, e.g. the browser a `chrome` provider
+    /// runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
+    /// Tells instances with the same name apart, and stays the same across connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

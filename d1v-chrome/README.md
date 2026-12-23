@@ -81,6 +81,16 @@ it first only controls, headings and landmarks, then a map of headings and landm
 line per stretch left out. A 5,000-element page went from 30,441 bytes cut off after
 the first 117 items to 9,099 bytes covering the whole page.
 
+## Several browsers
+
+Each browser (and each profile) runs its own bridge; the daemon keeps them all under the
+provider `chrome` (`d1v-daemon/src/external.rs`), told apart by the name from the
+extension's `hello` and a random install id. A new task starts in the browser whose
+window was focused last and stays there. With more than one connected, every tool takes
+an optional `browser`, for when the user names one. If a task's browser goes away its
+next call fails instead of acting in another one, where tab ids and refs mean something
+else; the call after that starts over.
+
 ## Working group: which tabs the agent is using right now
 
 Sharing and showing are separate (`extension/taskgroups.js`). While a session's turn

@@ -117,7 +117,7 @@ function connect() {
     changed();
     scheduleReconnect();
   });
-  post({ type: 'hello', version: chrome.runtime.getManifest().version, control: state.controlEnabled });
+  post({ type: 'hello', version: chrome.runtime.getManifest().version, control: state.controlEnabled, browser: browserName(), install_id: installId });
   changed();
 }
 
@@ -465,6 +465,20 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
 });
 
+let installId;
+
+// "Google Chrome", "Microsoft Edge", "Brave"…: how D1V tells connected browsers apart.
+function browserName() {
+  const brands = navigator.userAgentData?.brands ?? [];
+  const own = brands.find((b) => b.brand !== 'Chromium' && !/not.?a.?brand/i.test(b.brand));
+  return own?.brand ?? 'Chromium';
+}
+
+// New tasks start in the browser the user was last in.
+chrome.windows.onFocusChanged.addListener((windowId) => {
+  if (windowId !== chrome.windows.WINDOW_ID_NONE && state.port) post({ type: 'focus' });
+});
+
 // The toolbar icon opens the side panel.
 function panelOnClick() {
   chrome.sidePanel?.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -473,7 +487,12 @@ function panelOnClick() {
 async function init() {
   panelOnClick();
   settings = await Settings.load();
-  const stored = await chrome.storage.local.get('controlEnabled').catch(() => ({}));
+  const stored = await chrome.storage.local.get(['controlEnabled', 'installId']).catch(() => ({}));
+  installId = stored.installId;
+  if (!installId) {
+    installId = crypto.randomUUID();
+    await chrome.storage.local.set({ installId }).catch(() => {});
+  }
   if (stored.controlEnabled === false) state.controlEnabled = false;
   // A restarted worker picks up where the previous one stopped.
   const saved = await chrome.storage.session.get(['pendingSites', 'deniedSites', 'activity', 'session']).catch(() => ({}));

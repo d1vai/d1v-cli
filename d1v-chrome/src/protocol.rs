@@ -83,7 +83,15 @@ pub enum FromExtension {
         /// False when the user has stopped agent control.
         #[serde(default = "yes")]
         control: bool,
+        /// The browser the extension runs in, e.g. "Microsoft Edge".
+        #[serde(default)]
+        browser: Option<String>,
+        /// Random, made once per installed extension, so once per browser profile.
+        #[serde(default)]
+        install_id: Option<String>,
     },
+    /// A window of this browser was focused: new tasks start here.
+    Focus,
     Result {
         id: u64,
         ok: bool,
@@ -203,7 +211,9 @@ mod tests {
             hello,
             FromExtension::Hello {
                 version: None,
-                control: true
+                control: true,
+                browser: None,
+                install_id: None
             }
         );
     }

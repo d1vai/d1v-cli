@@ -87,10 +87,12 @@ struct Shared {
     next_call: AtomicU64,
     /// False after the user pressed "Stop agent control" in the extension.
     control: AtomicBool,
-    control_changed: Notify,
+    reregister: Notify,
     shutdown: CancellationToken,
     state: Mutex<Option<(DaemonState, Option<String>)>>,
     last_session: Mutex<Option<String>>,
+    /// The browser's name and the extension's install id.
+    browser: Mutex<(Option<String>, Option<String>)>,
     /// Sessions that used the browser during their current turn: their state changes go
     /// to the extension until the turn ends.
     working: Mutex<HashSet<String>>,
@@ -123,10 +125,11 @@ where
         pending: Mutex::default(),
         next_call: AtomicU64::new(1),
         control: AtomicBool::new(true),
-        control_changed: Notify::new(),
+        reregister: Notify::new(),
         shutdown: CancellationToken::new(),
         state: Mutex::default(),
         last_session: Mutex::default(),
+        browser: Mutex::default(),
         working: Mutex::default(),
     });
     let writer = tokio::spawn(
@@ -220,10 +223,22 @@ async fn ext_reader<R: AsyncRead + Unpin>(reader: R, shared: Arc<Shared>) {
                     });
                 }
             }
-            Ok(FromExtension::Hello { version, control }) => {
-                tracing::info!(?version, control, "extension said hello");
+            Ok(FromExtension::Hello {
+                version,
+                control,
+                browser,
+                install_id,
+            }) => {
+                tracing::info!(?version, control, ?browser, "extension said hello");
+                let browser = (browser, install_id);
+                let known =
+                    std::mem::replace(&mut *shared.browser.lock().unwrap(), browser.clone());
                 set_control(&shared, control);
+                if known != browser {
+                    shared.reregister.notify_one();
+                }
             }
+            Ok(FromExtension::Focus) => shared.reregister.notify_one(),
             Ok(FromExtension::Control { enabled }) => set_control(&shared, enabled),
             Ok(FromExtension::Ping) => {}
             Ok(FromExtension::Log { level, message }) => {
@@ -238,7 +253,7 @@ async fn ext_reader<R: AsyncRead + Unpin>(reader: R, shared: Arc<Shared>) {
 fn set_control(shared: &Shared, enabled: bool) {
     if shared.control.swap(enabled, Ordering::SeqCst) != enabled {
         tracing::info!(enabled, "agent control changed in Chrome");
-        shared.control_changed.notify_one();
+        shared.reregister.notify_one();
     }
 }
 
@@ -379,8 +394,11 @@ async fn hello_and_register(conn: &DaemonConn, shared: &Shared) -> Result<(), St
 /// a newer registration of the same provider replaces the older one.
 async fn register(conn: &DaemonConn, shared: &Shared) -> Result<(), String> {
     let enabled = shared.control.load(Ordering::SeqCst);
+    let (instance, instance_id) = shared.browser.lock().unwrap().clone();
     let params = ProvidersRegisterParams {
         provider: tools::PROVIDER.to_string(),
+        instance,
+        instance_id,
         tools: if enabled {
             tools::descriptors()
         } else {
@@ -431,7 +449,7 @@ async fn serve_daemon(stream: ipc::Stream, shared: &Arc<Shared>) -> (bool, Strin
                 }
                 Err(error) => break format!("the d1v daemon refused the bridge: {error}"),
             },
-            _ = shared.control_changed.notified(), if registered => {
+            _ = shared.reregister.notified(), if registered => {
                 let (conn, shared) = (conn.clone(), shared.clone());
                 tokio::spawn(async move {
                     if let Err(error) = register(&conn, &shared).await {

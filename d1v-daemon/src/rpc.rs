@@ -663,8 +663,7 @@ impl Rpc {
             }
             methods::PROVIDERS_REGISTER => {
                 let params: ProvidersRegisterParams = parse(params)?;
-                self.externals
-                    .register(conn.id, params.provider, params.tools);
+                self.externals.register(conn.id, params);
                 reply(json!({}))
             }
             methods::ACCOUNT_SWITCH => {
