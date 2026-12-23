@@ -183,7 +183,10 @@ impl Bridge {
             call["status"] = json!("in_progress");
         }
         self.connection.complete(call);
+        let shell = call["name"] == "Bash";
         each_text(call, |text| {
+            let plain = if shell { streams(text) } else { None };
+            let text = plain.as_deref().unwrap_or(text);
             if text.contains("\"data:image/") {
                 return "(picture)".into();
             }
@@ -216,9 +219,31 @@ fn without_reminders(text: &str) -> String {
     kept.trim_end().into()
 }
 
+/// What a command wrote, without the headings CodeBuddy puts around it.
+fn streams(text: &str) -> Option<String> {
+    let (out, rest) = text.strip_prefix("Stdout: ")?.split_once("\nStderr: ")?;
+    let tail = ["\nExit Code: ", "\nSignal: ", "\nWall Time"];
+    let end = tail.iter().filter_map(|mark| rest.find(mark)).min()?;
+    let kept = [out, &rest[..end]].map(str::trim_end);
+    let kept = kept
+        .into_iter()
+        .filter(|part| !matches!(*part, "" | "(empty)"));
+    Some(kept.collect::<Vec<_>>().join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commands_output_loses_its_headings() {
+        let said = "Stdout: a\nb\n\nStderr: (empty)\nExit Code: 0\nSignal: (none)";
+        assert_eq!(streams(said).as_deref(), Some("a\nb"));
+        let both = "Stdout: (empty)\nStderr: no\nSignal: (none)\nWall Time: 1s";
+        assert_eq!(streams(both).as_deref(), Some("no"));
+        // Not that shape: left as it is.
+        assert_eq!(streams("Stdout: just text"), None);
+    }
 
     fn running() -> Bridge {
         let mut bridge = Bridge {

@@ -292,6 +292,8 @@ impl LlmClient for WholeAgent {
             aliases: HashMap::new(),
             refused: false,
             refused_at: 0,
+            message: String::new(),
+            unnamed: HashMap::new(),
             lending: &lending,
             files: TurnFiles::new(&self.session.cwd),
             users: vec![],
@@ -1132,6 +1134,10 @@ struct Turn<'a> {
     refused: bool,
     /// How much text there was by then.
     refused_at: usize,
+    /// The id of the message being written.
+    message: String,
+    /// Calls announced before anything about them is known.
+    unnamed: HashMap<String, Value>,
     lending: &'a Lending,
     files: TurnFiles,
     /// The user messages the agent's conversation holds.
@@ -1293,6 +1299,19 @@ impl Turn<'_> {
         let chunk = update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str() {
             Some("agent_message_chunk") => {
+                // Another message, not more of the one before: they must not run together.
+                let message = update["messageId"].as_str().unwrap_or_default();
+                if !message.is_empty() && message != self.message {
+                    if !self.text.is_empty()
+                        && !self.text.ends_with('\n')
+                        && !chunk.starts_with('\n')
+                    {
+                        self.text.push_str("\n\n");
+                        self.sent += 2;
+                        let _ = self.deltas.send((StreamChannel::Text, "\n\n".into()));
+                    }
+                    self.message = message.into();
+                }
                 self.text.push_str(chunk);
                 self.sent += chunk.len();
                 let _ = self.deltas.send((StreamChannel::Text, chunk.into()));
@@ -1313,6 +1332,26 @@ impl Turn<'_> {
             }
             // The first word on a call can also be its last.
             Some("tool_call" | "tool_call_update") => {
+                let announced = update["toolCallId"].as_str().unwrap_or_default();
+                if self.kind == Kind::MiniMax
+                    && update["sessionUpdate"] == "tool_call"
+                    && update["rawInput"].is_null()
+                    && update["status"].is_null()
+                {
+                    self.unnamed.insert(announced.into(), update.clone());
+                    return;
+                }
+                let mut whole;
+                let update = match self.unnamed.get(announced) {
+                    None => update,
+                    // Nothing about it yet.
+                    Some(_) if update["rawInput"].is_null() && update["status"].is_null() => return,
+                    Some(_) => {
+                        whole = self.unnamed.remove(announced).unwrap_or_default();
+                        merge(&mut whole, update);
+                        &whole
+                    }
+                };
                 self.begin(update, false).await;
                 let id = self.logged_id(update);
                 let id = id.as_str();
