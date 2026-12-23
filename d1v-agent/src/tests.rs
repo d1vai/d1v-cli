@@ -6,14 +6,14 @@ use std::{
 };
 
 use d1v_core::{
-    CancellationToken, ChatMessage, EventLog, FinishReason, Inbox, LlmError, SessionStore, Tool,
-    ToolRegistry,
+    CancellationToken, ChatMessage, EventLog, FinishReason, Inbox, LlmError, SessionPatch,
+    SessionStore, Tool, ToolContext, ToolRegistry,
 };
 use d1v_proto::{
     EventBody, Lifetime, MessageSource, TaskKind, TaskState, ToolDescriptor, ToolStatus,
     TurnOutcome, Wake,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
     agent::{Agent, AgentConfig, LENGTH_PROMPT, MAX_STEPS_PROMPT, TOOLS_DISABLED},
@@ -1042,6 +1042,70 @@ async fn a_finished_subagent_takes_a_follow_up_by_id_with_its_context() {
         .follow_up_for_tests(&harness.session.id, "plan#9", "hi")
         .await;
     assert!(refusal.output.contains("No subagent \"plan#9\""));
+}
+
+/// The user picks another model while a tool of the subagent is running.
+struct SwitchModelTool(Arc<MemStore>);
+
+#[async_trait::async_trait]
+impl Tool for SwitchModelTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: "switch".into(),
+            description: "switch".into(),
+            parameters: json!({"type":"object"}),
+            read_only: true,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, _: Value) -> d1v_core::ToolOutput {
+        let patch = SessionPatch {
+            model: Some("newer".into()),
+            ..SessionPatch::default()
+        };
+        self.0.update_session(&ctx.session_id, patch).unwrap();
+        d1v_core::ToolOutput::ok("switched")
+    }
+}
+
+#[tokio::test]
+async fn a_running_subagent_keeps_its_model_and_a_new_round_takes_the_current_one() {
+    let harness = Harness::new(ScriptedLlm::with_child(
+        vec![
+            calls(&[(
+                "c1",
+                "subagent",
+                "{\"description\":\"Find x\",\"prompt\":\"find x\"}",
+            )]),
+            text("started"),
+            calls(&[(
+                "c2",
+                "subagent",
+                "{\"id\":\"general#1\",\"prompt\":\"and y?\"}",
+            )]),
+            text("asked"),
+        ],
+        vec![calls(&[("s1", "switch", "{}")]), text("x"), text("y")],
+    ));
+    let mut registry = ToolRegistry::new();
+    registry.register(Arc::new(SwitchModelTool(harness.store.clone())));
+    let agent = agent(&harness, registry, AgentConfig::default());
+    for (round, message) in ["go", "more"].into_iter().enumerate() {
+        harness.send(message);
+        agent
+            .run_turn(&harness.session.id, CancellationToken::new())
+            .await;
+        finished_rounds(&harness, round + 1).await;
+    }
+    let models: Vec<String> = harness
+        .llm
+        .requests()
+        .iter()
+        .filter(|request| is_child_request(request))
+        .map(|request| request.model.clone())
+        .collect();
+    let first = harness.session.model.clone();
+    assert_eq!(models, [first.clone(), first, "newer".into()]);
 }
 
 #[tokio::test]

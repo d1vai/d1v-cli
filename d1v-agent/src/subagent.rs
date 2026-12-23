@@ -325,8 +325,16 @@ impl Agent {
         // Each round has its own turn id: the tasks it starts end with the round, not
         // with the parent's turn.
         let round_turn = new_id("turn");
+        // A round stays on the model it started with: a change of the session's model
+        // reaches the subagents started after it.
+        let route = self
+            .services
+            .store
+            .session(&ctx.session_id)
+            .ok()
+            .map(|session| (session.provider, session.model));
         let run = Run {
-            route: None,
+            route,
             session_id: ctx.session_id.clone(),
             turn_id: round_turn.clone(),
             path: path.clone(),
