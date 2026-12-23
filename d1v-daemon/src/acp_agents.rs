@@ -9,6 +9,8 @@
 //! folder with its own tools, D1V records what it does as the usual steps, and what it asks
 //! permission for goes through D1V's approvals. D1V's prompt and tools are not sent, and the
 //! agent's credentials are never read.
+use d1v_agent::connect_browser::{self, CONNECT_BROWSER_TOOL};
+
 use crate::{
     agent_tools::{AgentTools, Key, Lending},
     local_agents::{binary, command},
@@ -1097,6 +1099,8 @@ struct Call {
     allowed: bool,
     /// One of D1V's own tools, which asks by itself.
     own: bool,
+    /// What the app draws with the result, when the call is one of D1V's that says so.
+    card: Option<Value>,
     /// What its files held before it.
     looks: Looks,
 }
@@ -1326,7 +1330,7 @@ impl Turn<'_> {
                     let call = self.calls.remove(index);
                     let changed = self.changed(&call, status == "failed").await;
                     let (output, detail) = result(&call.data, &self.session.cwd);
-                    let detail = with_changed(detail, changed);
+                    let detail = with_changed(call.card.clone().or(detail), changed);
                     self.append(EventBody::ToolResult {
                         turn_id: self.turn_id.clone(),
                         call_id: call.id,
@@ -1370,6 +1374,11 @@ impl Turn<'_> {
             .insert(self.session.id.clone(), self.sent);
         let own = self.lending.own(call);
         let ours = own.is_some();
+        // The agent records the result, so what the app draws is added here.
+        let shown = own
+            .as_ref()
+            .filter(|(name, _)| name == CONNECT_BROWSER_TOOL)
+            .map(|_| connect_browser::card());
         let (name, arguments) = own.unwrap_or_else(|| card(call, &self.session.cwd, self.kind));
         self.append(EventBody::ToolCall {
             turn_id: self.turn_id.clone(),
@@ -1385,6 +1394,7 @@ impl Turn<'_> {
             denied: false,
             allowed: false,
             own: ours,
+            card: shown,
             looks: Looks::new(),
         });
     }

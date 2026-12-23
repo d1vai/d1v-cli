@@ -649,6 +649,46 @@ async fn external_tools_are_offered_and_called() {
     assert_eq!(results(&harness.events())[0].2, "external browser_open");
 }
 
+#[tokio::test]
+async fn connect_browser_is_offered_only_while_no_browser_is_connected() {
+    use std::sync::atomic::Ordering;
+
+    let harness = Harness::new(ScriptedLlm::new(vec![
+        calls(&[("c1", "connect_browser", "{}")]),
+        text("please connect it"),
+        text("ok"),
+    ]));
+    harness.external.no_browser.store(true, Ordering::SeqCst);
+    let agent = agent(&harness, ToolRegistry::new(), AgentConfig::default());
+    let offered = |request: usize| {
+        harness.llm.requests()[request]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "connect_browser")
+    };
+    harness.send("go");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert!(offered(0));
+    let detail = harness
+        .events()
+        .into_iter()
+        .find_map(|event| match event.body {
+            EventBody::ToolResult { detail, .. } => detail,
+            _ => None,
+        });
+    assert_eq!(detail, Some(json!({"connect_browser": true})));
+    assert!(harness.external.calls.lock().unwrap().is_empty());
+
+    harness.external.no_browser.store(false, Ordering::SeqCst);
+    harness.send("it is connected");
+    agent
+        .run_turn(&harness.session.id, CancellationToken::new())
+        .await;
+    assert!(!offered(2));
+}
+
 /// A picture from a client tool reaches a model that can see pictures, on the request after
 /// the call; a text-only model is told there was one instead.
 #[tokio::test]

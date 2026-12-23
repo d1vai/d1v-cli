@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::{
     agent::{Action, Agent, MAIN_AGENT, Planned},
     bus::{SESSION_READ_TOOL, SESSION_SEND_TOOL, SESSIONS_LIST_TOOL},
+    connect_browser::CONNECT_BROWSER_TOOL,
 };
 
 /// `shell` in the background. A command the agent leaves running ends with its process,
@@ -101,6 +102,9 @@ impl Agent {
                 .is_ok_and(|all| !all.is_empty())
         {
             names.extend(SESSION_TOOLS);
+        }
+        if !self.services.external.browser_connected() {
+            names.push(CONNECT_BROWSER_TOOL);
         }
         let known = names.into_iter().filter_map(|name| own.get(name));
         found.extend(known.map(|tool| tool.descriptor()));

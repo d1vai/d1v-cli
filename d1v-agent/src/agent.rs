@@ -28,6 +28,7 @@ use crate::{
         SessionSendTool, SessionsListTool,
     },
     catalog, compaction,
+    connect_browser::{CONNECT_BROWSER_TOOL, ConnectBrowserTool},
     history::{self, History, NOT_DISPATCHED, SYSTEM_PREFIX},
     prompt::{self, Environment, PromptRole},
     repair,
@@ -277,6 +278,7 @@ impl Agent {
             // parent, which decides what leaves the session.
             let base_tools = tools.filtered(|tool| {
                 tool.name != WRAP_UP_TOOL
+                    && tool.name != CONNECT_BROWSER_TOOL
                     && tool.name != crate::subagent::SUBAGENT_TOOL
                     && tool.name != SESSIONS_LIST_TOOL
                     && tool.name != SESSION_SEND_TOOL
@@ -286,6 +288,7 @@ impl Agent {
             let mut main_tools = base_tools.clone();
             main_tools.register(Arc::new(SubagentTool::new(weak.clone())));
             main_tools.register(Arc::new(WrapUpTool));
+            main_tools.register(Arc::new(ConnectBrowserTool));
             main_tools.register(Arc::new(SessionsListTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionSendTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionReadTool::new(bus.clone())));
@@ -783,6 +786,9 @@ impl Agent {
 
     fn descriptors(&self, run: &Run) -> Vec<ToolDescriptor> {
         let mut tools = run.tools.descriptors();
+        if self.services.external.browser_connected() {
+            tools.retain(|tool| tool.name != CONNECT_BROWSER_TOOL);
+        }
         let local: HashSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         for tool in self.services.external.descriptors() {
             // The MCP names are the daemon's own: a client cannot stand in for a server.

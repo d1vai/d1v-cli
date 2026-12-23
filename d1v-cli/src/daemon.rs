@@ -77,24 +77,12 @@ pub async fn run(ctx: &Context, command: DaemonCommand) -> Result {
         DaemonCommand::Status => status(ctx).await,
         DaemonCommand::Tasks { all } => tasks(ctx, all).await,
         DaemonCommand::Chrome { command } => chrome(ctx, command),
-        DaemonCommand::ChromeBridge { origin, .. } => chrome_bridge(origin).await,
+        DaemonCommand::ChromeBridge { origin, .. } => d1v_chrome::host::serve(origin).await,
     }
 }
 
-#[cfg(not(windows))]
 fn home_dir() -> anyhow::Result<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("HOME is not set"))
-}
-
-#[cfg(windows)]
-fn home_dir() -> anyhow::Result<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)
-        .ok_or_else(|| anyhow::anyhow!("USERPROFILE is not set"))
+    d1v_chrome::host::home_dir().ok_or_else(|| anyhow::anyhow!("the home folder is not known"))
 }
 
 fn chrome_launcher_dir() -> PathBuf {
@@ -136,10 +124,12 @@ fn chrome(ctx: &Context, command: ChromeCommand) -> Result {
             let options = InstallOptions {
                 home,
                 launcher_dir: launcher_dir.clone(),
-                d1v,
+                program: d1v,
+                host_args: manifest::D1V_HOST_ARGS,
                 local_home: DaemonConfig::default().paths.root,
                 extra_ids: extension_ids,
                 all: all_browsers,
+                only: None,
             };
             let report = manifest::install(&options).map_err(|e| anyhow::anyhow!(e))?;
             let installed = report
@@ -194,67 +184,6 @@ fn chrome(ctx: &Context, command: ChromeCommand) -> Result {
                         "launcher_exists": launcher.is_file(), "browsers": report}),
             )
         }
-    }
-}
-
-/// Chrome reads stdout as native messaging frames, so nothing else may go there:
-/// logs go to `<local home>/logs/chrome-bridge.log`, and the process exits directly
-/// instead of returning an error the CLI would print.
-async fn chrome_bridge(origin: Option<String>) -> Result {
-    use tracing::instrument::WithSubscriber;
-
-    let paths = DaemonConfig::default().paths;
-    let dispatch = bridge_log(&paths.logs());
-    let extra_ids = manifest::extra_ids_from_env();
-    let origin = origin.unwrap_or_default();
-    let code = async {
-        if !manifest::origin_allowed(&origin, &extra_ids) {
-            tracing::error!(%origin, "refused: not the D1V extension");
-            return 2;
-        }
-        tracing::info!(%origin, version = env!("CARGO_PKG_VERSION"), "chrome bridge starting");
-        let mut config = d1v_chrome::BridgeConfig::new(paths.endpoint());
-        if let Ok(home) = home_dir() {
-            config.browsers = manifest::browser_states(&home);
-        }
-        match d1v_chrome::run_stdio(config).await {
-            Ok(()) => 0,
-            Err(error) => {
-                tracing::error!(%error, "chrome bridge failed");
-                1
-            }
-        }
-    }
-    .with_subscriber(dispatch)
-    .await;
-    std::process::exit(code);
-}
-
-/// A file-only subscriber for the bridge; rotated once past 5 MiB.
-fn bridge_log(dir: &std::path::Path) -> tracing::Dispatch {
-    use tracing_subscriber::{EnvFilter, fmt};
-
-    let path = dir.join("chrome-bridge.log");
-    let file = std::fs::create_dir_all(dir).ok().and_then(|()| {
-        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > 5 * 1024 * 1024) {
-            let _ = std::fs::rename(&path, dir.join("chrome-bridge.log.1"));
-        }
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()
-    });
-    let filter =
-        EnvFilter::try_from_env("D1V_CHROME_LOG").unwrap_or_else(|_| EnvFilter::new("info"));
-    match file {
-        Some(file) => fmt()
-            .with_writer(std::sync::Mutex::new(file))
-            .with_ansi(false)
-            .with_env_filter(filter)
-            .finish()
-            .into(),
-        None => tracing::Dispatch::none(),
     }
 }
 

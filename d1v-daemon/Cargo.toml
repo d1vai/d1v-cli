@@ -12,6 +12,7 @@ name = "d1vd"
 path = "src/main.rs"
 
 [dependencies]
+d1v-chrome.workspace = true
 d1v-core.workspace = true
 d1v-proto.workspace = true
 d1v-store.workspace = true

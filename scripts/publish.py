@@ -24,8 +24,8 @@ DEFAULT_CRATES = [
     "d1v-tasks",
     "d1v-tools",
     "d1v-agent",
-    "d1v-daemon",
     "d1v-chrome",
+    "d1v-daemon",
     "d1v-cli",
 ]
 PUBLISH_TIMEOUT_SECONDS = 300

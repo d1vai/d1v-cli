@@ -70,6 +70,16 @@ impl Externals {
         });
     }
 
+    /// The connected instances of `provider`, by the names a model picks them by.
+    pub fn instances(&self, provider: &str) -> Vec<String> {
+        let providers = self.providers.lock().unwrap();
+        let entries: Vec<&Registered> = providers.get(provider).into_iter().flatten().collect();
+        let mut names: Vec<String> = labels(&entries).into_iter().map(|(_, name)| name).collect();
+        let unnamed = entries.len() - names.len();
+        names.extend(std::iter::repeat_n("Browser".to_string(), unnamed));
+        names
+    }
+
     /// True when `provider` is registered and offers `tool`.
     pub fn has_tool(&self, provider: &str, tool: &str) -> bool {
         self.providers
@@ -190,6 +200,11 @@ impl Externals {
 
 #[async_trait]
 impl ExternalTools for Externals {
+    fn browser_connected(&self) -> bool {
+        let providers = self.providers.lock().unwrap();
+        providers.contains_key(crate::chrome::PROVIDER)
+    }
+
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         let providers = self.providers.lock().unwrap();
         providers

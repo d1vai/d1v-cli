@@ -17,6 +17,10 @@ pub const HOST_NAME: &str = "ai.d1v.chrome_bridge";
 pub const EXTENSION_ID: &str = "pmgjgahooincifekbjadabibajipjdnc";
 /// Extra extension ids the launcher allows (comma separated), for development builds.
 pub const EXTRA_IDS_ENV: &str = "D1V_CHROME_EXTENSION_IDS";
+/// How `d1v` is started as the bridge.
+pub const D1V_HOST_ARGS: &[&str] = &["daemon", "chrome-bridge"];
+/// How `d1vd` is started as the bridge.
+pub const D1VD_HOST_ARGS: &[&str] = &["--chrome-bridge"];
 
 /// A Chromium-based browser and where it keeps per-user data, relative to `$HOME`.
 #[derive(Debug, Clone, Copy)]
@@ -174,14 +178,18 @@ pub struct InstallOptions {
     pub home: PathBuf,
     /// Where the launcher script goes (`<local home>/chrome`).
     pub launcher_dir: PathBuf,
-    /// The `d1v` binary the launcher runs.
-    pub d1v: PathBuf,
+    /// The binary the launcher runs, `d1v` or `d1vd`.
+    pub program: PathBuf,
+    /// What makes it the bridge: [`D1V_HOST_ARGS`] or [`D1VD_HOST_ARGS`].
+    pub host_args: &'static [&'static str],
     /// The daemon's local home, baked into the launcher so the bridge finds the socket.
     pub local_home: PathBuf,
     /// Extension ids allowed in addition to [`EXTENSION_ID`].
     pub extra_ids: Vec<String>,
     /// Install for every known browser, even ones that look unused.
     pub all: bool,
+    /// Install for this browser only ([`Browser::id`]), whether or not it looks used.
+    pub only: Option<String>,
 }
 
 /// One browser's state, for `install`, `uninstall` and `status`.
@@ -220,10 +228,15 @@ fn shell_quote(s: &str) -> String {
 /// Windows: a batch file Chrome runs through `cmd.exe`. `%` is doubled so a path
 /// that contains one is not expanded; paths cannot contain `"`.
 #[cfg(windows)]
-pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> String {
+pub fn launcher_script(
+    program: &Path,
+    host_args: &[&str],
+    local_home: &Path,
+    extra_ids: &[String],
+) -> String {
     let escape = |path: &Path| path.to_string_lossy().replace('%', "%%");
     let mut script = String::from(
-        "@echo off\r\nrem Started by Chrome for the D1V extension. Written by `d1v daemon chrome install`.\r\n",
+        "@echo off\r\nrem Started by Chrome for the D1V extension. Written by D1V.\r\n",
     );
     script.push_str(&format!(
         "set \"D1V_LOCAL_HOME={}\"\r\n",
@@ -235,16 +248,24 @@ pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> S
             extra_ids.join(",")
         ));
     }
-    script.push_str(&format!("\"{}\" daemon chrome-bridge %*\r\n", escape(d1v)));
+    script.push_str(&format!(
+        "\"{}\" {} %*\r\n",
+        escape(program),
+        host_args.join(" ")
+    ));
     script
 }
 
 /// Chrome cannot pass arguments to a host, so the manifest points at this script.
 #[cfg(not(windows))]
-pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> String {
-    let mut script = String::from(
-        "#!/bin/sh\n# Started by Chrome for the D1V extension. Written by `d1v daemon chrome install`.\n",
-    );
+pub fn launcher_script(
+    program: &Path,
+    host_args: &[&str],
+    local_home: &Path,
+    extra_ids: &[String],
+) -> String {
+    let mut script =
+        String::from("#!/bin/sh\n# Started by Chrome for the D1V extension. Written by D1V.\n");
     script.push_str(&format!(
         "D1V_LOCAL_HOME={}\nexport D1V_LOCAL_HOME\n",
         shell_quote(&local_home.to_string_lossy())
@@ -256,8 +277,9 @@ pub fn launcher_script(d1v: &Path, local_home: &Path, extra_ids: &[String]) -> S
         ));
     }
     script.push_str(&format!(
-        "exec {} daemon chrome-bridge \"$@\"\n",
-        shell_quote(&d1v.to_string_lossy())
+        "exec {} {} \"$@\"\n",
+        shell_quote(&program.to_string_lossy()),
+        host_args.join(" ")
     ));
     script
 }
@@ -387,7 +409,12 @@ pub fn install(options: &InstallOptions) -> io::Result<Vec<BrowserStatus>> {
     }
     std::fs::create_dir_all(&options.launcher_dir)?;
     let launcher = launcher_path(&options.launcher_dir);
-    let script = launcher_script(&options.d1v, &options.local_home, &options.extra_ids);
+    let script = launcher_script(
+        &options.program,
+        options.host_args,
+        &options.local_home,
+        &options.extra_ids,
+    );
     write_atomic(&launcher, script.as_bytes())?;
     #[cfg(unix)]
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755))?;
@@ -396,7 +423,10 @@ pub fn install(options: &InstallOptions) -> io::Result<Vec<BrowserStatus>> {
         .map_err(io::Error::other)?;
     let mut report = Vec::new();
     for browser in browsers() {
-        let wanted = options.all || browser.detected(&options.home);
+        let wanted = match &options.only {
+            Some(only) => browser.id == only,
+            None => options.all || browser.detected(&options.home),
+        };
         let action = if wanted {
             let path = browser.manifest_path(&options.home);
             std::fs::create_dir_all(path.parent().expect("manifest has a parent"))?;
@@ -533,7 +563,7 @@ mod registry {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)
@@ -547,10 +577,12 @@ mod tests {
         InstallOptions {
             home: home.to_path_buf(),
             launcher_dir: home.join("local dir/chrome"),
-            d1v: PathBuf::from("/opt/it's d1v/bin/d1v"),
+            program: PathBuf::from("/opt/it's d1v/bin/d1v"),
+            host_args: D1V_HOST_ARGS,
             local_home: home.join("local dir"),
             extra_ids: vec![],
             all,
+            only: None,
         }
     }
 
@@ -639,6 +671,25 @@ mod tests {
         let after = status(home.path());
         assert!(after.iter().all(|entry| entry.installed && !entry.ok));
         assert!(after[0].problem.as_deref().unwrap().contains("missing"));
+    }
+
+    #[test]
+    fn one_browser_can_be_chosen_and_d1vd_is_started_with_its_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let mut options = options(home.path(), false);
+        options.only = Some("edge".into());
+        options.program = PathBuf::from("/Applications/D1V.app/Contents/Helpers/d1vd");
+        options.host_args = D1VD_HOST_ARGS;
+        let report = install(&options).unwrap();
+        let installed: Vec<&str> = report
+            .iter()
+            .filter(|entry| entry.action.as_deref() == Some("installed"))
+            .map(|entry| entry.browser.as_str())
+            .collect();
+        assert_eq!(installed, ["edge"]);
+        let script = std::fs::read_to_string(launcher_path(&options.launcher_dir)).unwrap();
+        assert!(script.contains("/d1vd"), "{script}");
+        assert!(script.contains(" --chrome-bridge "), "{script}");
     }
 
     #[test]
