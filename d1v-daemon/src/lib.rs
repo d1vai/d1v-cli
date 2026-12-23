@@ -300,7 +300,19 @@ impl Daemon {
     pub async fn shutdown(self, stop_tasks: bool) {
         let stop_tasks = stop_tasks || !d1v_tasks::TASKS_OUTLIVE_DAEMON;
         self.runner.interrupt_all();
+        // A stopped turn closes its agent, and a kept agent is closed here. Either must be
+        // given the time to end its commands before the runtime goes away.
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let pause = std::time::Duration::from_millis(20);
+        while self.runner.any_running() && std::time::Instant::now() < limit {
+            tokio::time::sleep(pause).await;
+        }
         self.warm.clear();
+        while acp_agents::CLOSING.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && std::time::Instant::now() < limit
+        {
+            tokio::time::sleep(pause).await;
+        }
         self.stop.cancel();
         let _ = self.server.await;
         self.supervisor.shutdown(stop_tasks).await;

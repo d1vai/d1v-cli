@@ -53,6 +53,7 @@ while read -r line; do
       fi;; esac
       say '{"id":'$id',"result":{"thread":{"id":"conv"},"approvalPolicy":'"$policy"',"approvalsReviewer":"user","sandbox":'"$sandbox"'}}';;
     *'"turn/interrupt"'*) say '{"id":'$id',"result":{}}';;
+    *'"turn/steer"'*) say '{"id":'$id',"result":{"turnId":"t1"}}';;
     *'"turn/start"'*)
       say '{"method":"thread/tokenUsage/updated","params":{"threadId":"conv","turnId":"t0","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":50,"outputTokens":20},"last":{"inputTokens":100,"cachedInputTokens":50,"outputTokens":20}}}}'
       say '{"id":'$id',"result":{"turn":{"id":"t1"}}}'
@@ -338,9 +339,18 @@ fn a_refusal_reaches_codex_and_a_stop_interrupts_it() {
     let done = daemon.turn(&id, "run it", answer);
     assert_eq!(of(&done, "tool_result")[0]["status"], "denied");
     assert!(daemon.read("answers").contains(r#""decision":"decline""#));
-    let turn = daemon.sent("turn/start");
-    assert_eq!(turn["input"][0]["text"], "use c.txt");
-    assert_eq!(turn["model"], "gpt-x");
+    // The reason reaches the turn that asked, not one of its own afterwards.
+    let added = daemon.sent("turn/steer");
+    assert_eq!(added["expectedTurnId"], "t1");
+    assert_eq!(added["input"][0]["text"], "use c.txt");
+    assert_eq!(daemon.sent("turn/start")["model"], "gpt-x");
+    assert_eq!(
+        daemon
+            .read("frames")
+            .matches(r#""method":"turn/start""#)
+            .count(),
+        1
+    );
 
     let send = json!({"session_id":id,"text":"wait"});
     call(&mut daemon.socket, "sessions.send", send);

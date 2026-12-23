@@ -31,7 +31,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
     process::Stdio,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -236,17 +239,13 @@ impl LlmClient for WholeAgent {
     ) -> std::result::Result<ChatResponse, LlmError> {
         // The caller drops this future to cancel; the guards in `Turn` and `Process` clean up.
         let failed = || self.kind.failed();
-        // Told to ask, or only to plan, it still changes files without a word to us.
-        if self.kind == Kind::MiniMax
-            && matches!(
-                self.session.preset,
-                PermissionPreset::Ask | PermissionPreset::ReadOnly
-            )
-        {
+        // Whatever it is told, it changes and deletes files without a word to us, outside
+        // the folder too. No preset short of full access can be promised.
+        if self.kind == Kind::MiniMax && self.session.preset != PermissionPreset::FullAccess {
             return Err(LlmError::Unreachable(
-                "MiniMax Code changes files and runs simple commands without asking, even in its \
-                 plan mode, so it cannot ask before each step or be kept read-only. Choose accept \
-                 edits or full access for this session."
+                "MiniMax Code changes and deletes files without asking, even outside the folder, \
+                 so it can only be used with full access. Choose full access for this session, \
+                 or another agent."
                     .into(),
             ));
         }
@@ -1055,6 +1054,10 @@ impl Process {
     }
 }
 
+/// Agent processes being closed. Each ends the commands it started on its way out, so the
+/// daemon stays until they are gone: killing an agent leaves its commands running.
+pub(crate) static CLOSING: AtomicUsize = AtomicUsize::new(0);
+
 impl Drop for Process {
     fn drop(&mut self) {
         let (Some(mut child), Some(mut input)) = (self.child.take(), self.input.take()) else {
@@ -1073,6 +1076,7 @@ impl Drop for Process {
         }
         // Without a runtime (the daemon is exiting) the child is killed right here.
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            CLOSING.fetch_add(1, Ordering::SeqCst);
             runtime.spawn(async move {
                 if !cancel.is_null() {
                     let _ = input.write_all(format!("{cancel}\n").as_bytes()).await;
@@ -1080,6 +1084,7 @@ impl Drop for Process {
                 }
                 drop(input);
                 let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                CLOSING.fetch_sub(1, Ordering::SeqCst);
             });
         }
     }
@@ -1258,8 +1263,8 @@ impl Turn<'_> {
                         return Err(LlmError::Cancelled);
                     }
                     self.refused |= !allowed && said.is_none();
-                    // Claude Code has read it as the reason for the refusal.
-                    if said.is_some() && self.kind != Kind::Claude {
+                    // Claude Code and Codex have read it already, within this turn.
+                    if said.is_some() && !matches!(self.kind, Kind::Claude | Kind::Codex) {
                         feedback = said;
                         // Stopping the turn would also stop what else it is doing.
                         if self.kind == Kind::Copilot && self.calls.iter().all(|call| call.denied) {
@@ -1821,6 +1826,18 @@ fn written(call: &Value, cwd: &str) -> Option<(String, String)> {
 
 /// The files a call changes, as (first path, unified diff).
 fn diff(call: &Value, cwd: &str) -> Option<(String, String)> {
+    // MiniMax's old and new text carry line numbers; its patch is clean.
+    if let Some(patch) = call["rawOutput"]["details"]["patch"].as_str()
+        && let Some(path) = path(call, cwd).or_else(|| {
+            let items = call["content"].as_array().into_iter().flatten();
+            items
+                .filter_map(|item| item["path"].as_str())
+                .map(|path| shown(path, cwd))
+                .next()
+        })
+    {
+        return Some((path, patch.to_owned()));
+    }
     let mut first = None;
     let mut all = String::new();
     for item in call["content"].as_array().into_iter().flatten() {
@@ -1868,9 +1885,19 @@ fn result(update: &Value, cwd: &str) -> (String, Option<Value>) {
     if output.is_empty() {
         output = update["rawOutput"].as_str().unwrap_or_default().into();
     }
+    if output.is_empty() {
+        let parts = update["rawOutput"]["content"]
+            .as_array()
+            .into_iter()
+            .flatten();
+        let texts: Vec<&str> = parts.filter_map(|part| part["text"].as_str()).collect();
+        output = texts.join("\n");
+    }
     if output.len() > OUTPUT_LIMIT {
-        output.truncate(output.floor_char_boundary(OUTPUT_LIMIT));
-        output.push_str("\n… (cut)");
+        // The end is where a command says what went wrong.
+        let head = output.floor_char_boundary(OUTPUT_LIMIT / 2);
+        let tail = output.ceil_char_boundary(output.len() - OUTPUT_LIMIT / 2);
+        output = format!("{}\n… (cut) …\n{}", &output[..head], &output[tail..]);
     }
     let changed = if update["status"] == "failed" {
         None
@@ -1886,6 +1913,7 @@ fn result(update: &Value, cwd: &str) -> (String, Option<Value>) {
         }
         None => update["rawOutput"]
             .get("exit_code")
+            .or_else(|| update["rawOutput"].pointer("/details/execution/exitCode"))
             .map(|code| json!({"exit_code":code,"background":false})),
     };
     (output, detail)

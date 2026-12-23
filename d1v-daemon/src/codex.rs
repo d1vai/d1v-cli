@@ -319,6 +319,15 @@ impl Dialect for Bridge {
                         false => json!({"decision":answer}),
                     };
                     out.to_agent.push(json!({"id":id,"result":result}));
+                    // The answer has no room for the reason, and Codex goes on to its next
+                    // step at once: it is added to the running turn right behind it.
+                    if let Some(said) = frame["result"]["_meta"]["feedback"].as_str() {
+                        let parts = json!([{"type":"text","text":said}]);
+                        match self.turn.is_empty() {
+                            true => self.waiting.push(parts),
+                            false => self.steer(parts, &mut out),
+                        }
+                    }
                 }
             }
         }
@@ -1060,6 +1069,26 @@ fn change(changes: &Value, cwd: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_reason_for_a_refusal_joins_the_running_turn() {
+        let mut bridge = Bridge {
+            turn: "t1".into(),
+            prompt: Some(json!(1)),
+            ..Default::default()
+        };
+        bridge.asked.insert(json!("q").to_string(), false);
+        let frames = bridge.outgoing(json!({"id":"q","result":{
+            "outcome":{"outcome":"selected","optionId":"deny"},
+            "_meta":{"feedback":"use mv instead"}}}));
+        assert_eq!(frames.to_agent[0]["result"]["decision"], "decline");
+        assert_eq!(frames.to_agent[1]["method"], "turn/steer");
+        assert_eq!(frames.to_agent[1]["params"]["expectedTurnId"], "t1");
+        assert_eq!(
+            frames.to_agent[1]["params"]["input"][0]["text"],
+            "use mv instead"
+        );
+    }
 
     #[test]
     fn the_command_inside_the_shell_is_shown() {

@@ -191,6 +191,11 @@ impl Runner {
         }
     }
 
+    pub fn any_running(&self) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots.values().any(|slot| slot.running.is_some())
+    }
+
     pub fn is_running(&self, session_id: &str) -> bool {
         self.slots
             .lock()

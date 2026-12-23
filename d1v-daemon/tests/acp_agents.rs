@@ -524,20 +524,14 @@ fn deepseek_harness_asks_through_us() {
 }
 
 #[test]
-fn minimax_code_asks_through_us() {
+fn minimax_code_runs_only_with_full_access() {
     let mut test = Fixture::new("mcode", MCODE);
     let (models, usage) = test.agent("mcode");
     assert_eq!(models["models"][1]["id"], "minimax/m3");
     assert_eq!(usage["status"], "signed_in");
 
-    let id = test.session("mcode", "minimax/m3", "accept_edits");
-    let mut watcher = Fixture::connect(&test.path);
-    call(&mut watcher, "events.subscribe", json!({"session_id":id}));
+    let id = test.session("mcode", "minimax/m3", "full_access");
     test.call("sessions.send", json!({"session_id":id,"text":"go"}));
-    let approval = test.wait(&id, "approval_requested", 1)[0]["approval"].clone();
-    assert_eq!(approval["subject"], "ls");
-    let answer = json!({"session_id":id,"approval_id":approval["id"],"decision":"allow_once"});
-    test.call("approvals.respond", answer);
     assert_eq!(
         test.wait(&id, "turn_finished", 1)[0]["outcome"],
         "completed"
@@ -552,28 +546,29 @@ fn minimax_code_asks_through_us() {
         "{answers}"
     );
     assert!(test.read("frames").contains(r#""modelId":"minimax/m3""#));
-
-    // It was told to ask before anything else.
     let frames = test.read("frames");
-    let told = frames.find(r#""value":"default""#).unwrap();
+    let told = frames.find(r#""value":"bypassPermissions""#).unwrap();
     assert!(told < frames.find("session/prompt").unwrap());
 
-    // It would act without asking: nothing runs under a promise to ask.
+    // It did not take the setting: nothing runs under it.
     test.touch("stubborn");
-    let id = test.session("mcode", "default", "accept_edits");
+    let id = test.session("mcode", "default", "full_access");
     test.call("sessions.send", json!({"session_id":id,"text":"go"}));
     test.wait(&id, "turn_finished", 1);
     let refused = test.events(&id);
     assert!(refused.contains("nothing was run"), "{refused}");
     assert_eq!(test.read("frames").matches("session/prompt").count(), 1);
 
-    // It cannot ask before every step or be kept from writing, and D1V does not say it can.
-    for preset in ["ask", "read_only"] {
+    // It deletes without asking whatever it is told, and D1V does not say otherwise.
+    for preset in ["ask", "accept_edits", "read_only"] {
         let id = test.session("mcode", "default", preset);
         test.call("sessions.send", json!({"session_id":id,"text":"go"}));
         test.wait(&id, "turn_finished", 1);
         let refused = test.events(&id);
-        assert!(refused.contains("cannot ask before each step"), "{refused}");
+        assert!(
+            refused.contains("only be used with full access"),
+            "{refused}"
+        );
     }
     assert_eq!(test.read("frames").matches("session/prompt").count(), 1);
 }
