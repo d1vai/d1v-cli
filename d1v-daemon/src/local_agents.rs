@@ -51,6 +51,9 @@ pub fn binary(id: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         dirs.push(home.join("AppData/Roaming/npm"));
         dirs.push(home.join("AppData/Local/Microsoft/WinGet/Links"));
+        // Where the Antigravity and MiniMax Code installers put their commands.
+        dirs.push(home.join("AppData/Local/agy/bin"));
+        dirs.push(home.join(".minimax-code"));
     } else {
         dirs.extend(["/opt/homebrew/bin".into(), "/usr/local/bin".into()]);
         dirs.extend(node_dirs(&home));
