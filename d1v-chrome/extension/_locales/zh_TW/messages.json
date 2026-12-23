@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "agent 只能在這些網站上、已分享的分頁裡讀取和操作。",
+    "message": "代理程式在這些網站的分享分頁裡工作。",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -324,7 +324,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "僅限你允許的網站。需要新網站時它會先詢問，你也隨時可以撤銷任何網站。",
+    "message": "D1V 可以在分享給它的分頁裡操作任何網站。需要收緊時，使用 Chrome 的「網站存取權」設定。",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -332,7 +332,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "會變更內容的操作（點擊、輸入、瀏覽、執行指令碼）都會先經過 D1V 的核准規則。",
+    "message": "在側邊欄裡，網頁操作直接執行，不再詢問。在電腦上執行指令或變更檔案仍會先問你。其他地方依 D1V 的審核規則。",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -364,7 +364,7 @@
     "message": "瀏覽器狀態"
   },
   "chatPlaceholder": {
-    "message": "傳訊息給 D1V…"
+    "message": "今天想讓我幫你做什麼？"
   },
   "send": {
     "message": "傳送"
@@ -393,11 +393,8 @@
   "modelUnavailable": {
     "message": "{name}（無法使用）"
   },
-  "welcomeTitle": {
-    "message": "問問這個頁面"
-  },
   "welcomeHelp": {
-    "message": "代理可以在你分享的分頁中、在你允許的網站上讀取和操作。操作前會先徵求你同意。"
+    "message": "我可以在這個瀏覽器裡讀取和操作網頁。"
   },
   "addTab": {
     "message": "目前分頁"
@@ -417,44 +414,11 @@
   "approvalTitle": {
     "message": "要允許這個操作嗎？"
   },
-  "approvalSite": {
-    "message": "網站："
-  },
-  "approvalSiteUnknown": {
-    "message": "未知"
-  },
   "allowOnce": {
     "message": "允許這一次"
   },
   "approvalExpired": {
     "message": "該要求已失效。"
-  },
-  "actionClick": {
-    "message": "點擊"
-  },
-  "actionType": {
-    "message": "輸入文字"
-  },
-  "actionKey": {
-    "message": "按鍵"
-  },
-  "actionNavigate": {
-    "message": "前往頁面"
-  },
-  "actionOpen": {
-    "message": "開啟分頁"
-  },
-  "actionClose": {
-    "message": "關閉分頁"
-  },
-  "actionActivate": {
-    "message": "切換分頁"
-  },
-  "actionScript": {
-    "message": "執行 JavaScript"
-  },
-  "actionBatch": {
-    "message": "多個操作"
   },
   "turnInterrupted": {
     "message": "已停止。"
@@ -494,5 +458,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} 個字元（已隱藏）"
+  },
+  "attachFiles": {
+    "message": "新增檔案"
+  },
+  "removeFile": {
+    "message": "移除檔案"
+  },
+  "fileTooBig": {
+    "message": "{name} 太大（單一檔案最多 10 MB）"
+  },
+  "tooManyFiles": {
+    "message": "一則訊息最多 10 個檔案"
+  },
+  "steerPlaceholder": {
+    "message": "插話給代理程式，{key} 排隊"
+  },
+  "steering": {
+    "message": "傳送中…"
+  },
+  "sendNow": {
+    "message": "立即傳送"
   }
 }

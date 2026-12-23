@@ -197,6 +197,7 @@ impl Daemon {
             SupervisorConfig::default(),
         );
         let approvals = Approvals::new(store.clone(), hub.clone(), config.approval_timeout);
+        approvals.allow_browser_in(paths.root.join("chrome").join("panel"));
         let externals = Externals::new(hub.clone());
         let models = Models::new(
             paths.root.join("providers.json"),

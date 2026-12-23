@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "エージェントが読み取り・操作できるのはこれらのサイトの、共有中のタブだけです。",
+    "message": "エージェントはこれらのサイトの共有タブで作業します。",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -324,7 +324,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "対象は許可したサイトだけです。新しいサイトが必要なときは確認を求め、許可はいつでも取り消せます。",
+    "message": "D1V は共有されたタブ内のどのサイトでも操作します。制限するには Chrome の「サイトへのアクセス」を使ってください。",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -332,7 +332,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "何かを変更する操作（クリック、入力、ページ移動、スクリプトの実行）は、まず D1V の承認ルールを通ります。",
+    "message": "サイドパネルではページ上の操作を確認なしで実行します。コンピューターでのコマンド実行やファイル変更は引き続き確認します。それ以外では D1V の承認ルールに従います。",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -364,7 +364,7 @@
     "message": "ブラウザーの状態"
   },
   "chatPlaceholder": {
-    "message": "D1V にメッセージ…"
+    "message": "今日は何をお手伝いしますか？"
   },
   "send": {
     "message": "送信"
@@ -393,11 +393,8 @@
   "modelUnavailable": {
     "message": "{name}（利用不可）"
   },
-  "welcomeTitle": {
-    "message": "このページについて聞く"
-  },
   "welcomeHelp": {
-    "message": "エージェントは、共有したタブで、許可したサイトの読み取りと操作ができます。操作の前に確認します。"
+    "message": "このブラウザーのページを読み取り、操作できます。"
   },
   "addTab": {
     "message": "現在のタブ"
@@ -417,44 +414,11 @@
   "approvalTitle": {
     "message": "この操作を許可しますか？"
   },
-  "approvalSite": {
-    "message": "サイト："
-  },
-  "approvalSiteUnknown": {
-    "message": "不明"
-  },
   "allowOnce": {
     "message": "今回のみ許可"
   },
   "approvalExpired": {
     "message": "この確認はもう受け付けていません。"
-  },
-  "actionClick": {
-    "message": "クリック"
-  },
-  "actionType": {
-    "message": "テキストを入力"
-  },
-  "actionKey": {
-    "message": "キーを押す"
-  },
-  "actionNavigate": {
-    "message": "ページを移動"
-  },
-  "actionOpen": {
-    "message": "タブを開く"
-  },
-  "actionClose": {
-    "message": "タブを閉じる"
-  },
-  "actionActivate": {
-    "message": "タブを切り替える"
-  },
-  "actionScript": {
-    "message": "JavaScript を実行"
-  },
-  "actionBatch": {
-    "message": "複数の操作"
   },
   "turnInterrupted": {
     "message": "停止しました。"
@@ -494,5 +458,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} 文字（非表示）"
+  },
+  "attachFiles": {
+    "message": "ファイルを追加"
+  },
+  "removeFile": {
+    "message": "ファイルを削除"
+  },
+  "fileTooBig": {
+    "message": "{name} は大きすぎます（1 ファイル 10 MB まで）"
+  },
+  "tooManyFiles": {
+    "message": "1 件のメッセージに添付できるのは 10 個までです"
+  },
+  "steerPlaceholder": {
+    "message": "エージェントに割り込む、{key} で順番待ち"
+  },
+  "steering": {
+    "message": "送信中…"
+  },
+  "sendNow": {
+    "message": "今すぐ送信"
   }
 }

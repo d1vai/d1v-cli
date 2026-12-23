@@ -10,7 +10,7 @@
 
 import fs from 'node:fs';
 import * as L from './lib.mjs';
-import { toolReply } from './lib.mjs';
+import { toolReply, textReply } from './lib.mjs';
 import { checkLocales, checkMatching } from './check-locales.mjs';
 
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
@@ -632,10 +632,12 @@ const textOf = (selector) => side.eval(`[...document.querySelectorAll(${JSON.str
 const appears = (selector) => L.until(selector, () => count(selector));
 const gone = (selector) => L.until(`no ${selector}`, async () => !(await count(selector)));
 
-async function say(text) {
+async function say(text, { queue = false } = {}) {
   await side.eval(`(() => { const p = document.getElementById('prompt'); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event('input')); return true; })()`);
   await L.until('the send button', () => side.eval(`!document.getElementById('send').disabled`));
-  await side.click('#send');
+  // While the agent works: ⌘ or Ctrl with Enter waits, plain Enter steers.
+  if (queue) await side.eval(`(() => { document.getElementById('prompt').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true })); return true; })()`);
+  else await side.click('#send');
 }
 
 const userText = (request) => {
@@ -683,37 +685,49 @@ test('chat: pick a model, send with the current tab, streamed reply, tool steps 
   assert(await count('details.steps') === 1 && await count('details.steps[open]') === 0, 'steps are folded');
 });
 
-test('chat: approval cards show the action and site; Allow once acts, Deny does not; typed values stay out of the steps', async () => {
+test('chat: acting on the page is not asked about; files are attached; typed values stay out of the steps', async () => {
   await worker(`chrome.tabs.update(${chatTab.id}, { url: ${JSON.stringify(site.url('/small'))} })`);
   await L.until('the chip follows the page', async () => /Small fixture/.test(await textOf('#chip')));
   const inPage = (func) => worker(`chrome.scripting.executeScript({ target: { tabId: ${chatTab.id} }, world: 'MAIN', func: () => ${func} }).then((r) => r[0].result)`);
+  await side.eval(`(() => {
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWpBYgAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
+    const data = new DataTransfer();
+    data.items.add(new File([png], 'pasted.png', { type: 'image/png' }));
+    data.items.add(new File(['hello'], 'notes.txt', { type: 'text/plain' }));
+    document.getElementById('prompt').dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await L.until('both files attached', async () => await count('#files .attachment') === 2);
+  assert(await count('#files img') === 1, 'a picture shows itself');
+  // D1V_SHOTS=<folder> keeps pictures of the panel.
+  if (process.env.D1V_SHOTS) {
+    for (const scheme of ['dark', 'light']) {
+      await env.cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] }, side.session);
+      await env.cdp.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 720, deviceScaleFactor: 2, mobile: false }, side.session);
+      const shot = await env.cdp.send('Page.captureScreenshot', { format: 'png' }, side.session);
+      fs.writeFileSync(`${process.env.D1V_SHOTS}/panel-${scheme}.png`, Buffer.from(shot.data, 'base64'));
+    }
+    await env.cdp.send('Emulation.clearDeviceMetricsOverride', {}, side.session);
+  }
   await say('Press the button');
   let request = await env.model.next();
+  const body = JSON.stringify(request.body.messages);
+  // The scripted model cannot see pictures: the daemon says so where one would be.
+  assert(/attached-files/.test(body) && /pasted\.png/.test(body) && /notes\.txt/.test(body), 'the model gets the picture and the file', body.slice(-600));
+  assert(await count('#files .attachment') === 0, 'the tray empties once sent');
   env.model.answer(request, toolReply('chat_2', 'chrome_find', { tab_id: chatTab.id, query: 'Press me' }));
   request = await env.model.next();
   const ref = JSON.stringify(request.body.messages.at(-1)).match(/ref=(e\d+)/)[1];
   env.model.answer(request, toolReply('chat_3', 'chrome_click', { tab_id: chatTab.id, ref }));
-  await appears('.card.approval');
-  await L.until('site and element', async () => {
-    const card = await textOf('.card.approval');
-    return /Click/.test(card) && card.includes(new URL(site.url('/')).origin) && /button "Press me"/.test(card);
-  });
-  assert(await inPage('window.clicks') === 0, 'nothing happens before the answer');
-  await side.click('.card.approval [data-allow]');
   request = await env.model.next();
-  assert(await inPage('window.clicks') === 1, 'clicked once allowed');
-  await gone('.card.approval');
-
-  env.model.answer(request, toolReply('chat_4', 'chrome_type', { tab_id: chatTab.id, text: 'se\u200bcr\u202eet', ref: 'e1' }));
-  await appears('.card.approval');
-  const card = await textOf('.card.approval');
-  assert(card.includes('“secret”'), 'hidden characters are removed', JSON.stringify(card));
-  await side.click('.card.approval [data-reject]');
-  await gone('.card.approval');
+  assert(await inPage('window.clicks') === 1, 'clicked without being asked');
+  env.model.answer(request, toolReply('chat_4', 'chrome_type', { tab_id: chatTab.id, text: 'secret', ref: 'e1' }));
+  request = await env.model.next();
+  assert(await count('.card.approval') === 0, 'no approval cards for the browser');
+  env.model.answer(request, textReply('Done.'));
   await L.until('the turn to end', () => side.eval(`document.getElementById('stop-turn').hidden`));
   const steps = await side.eval(`[...document.querySelectorAll('details.steps')].map((e) => e.textContent).join('\\n')`);
-  assert(/6 characters \(hidden\)|8 characters \(hidden\)/.test(steps) && !/secret|se\u200bcr/.test(steps), 'typed values are not listed', steps);
-  assert(await inPage('document.getElementById("q").value') === '', 'denied: nothing typed');
+  assert(/6 characters \(hidden\)/.test(steps) && !/secret/.test(steps), 'typed values are not listed', steps);
 });
 
 test('chat: a removed chip shares nothing; queued follow-ups; Stop; new chat and history', async () => {
@@ -728,7 +742,7 @@ test('chat: a removed chip shares nothing; queued follow-ups; Stop; new chat and
   const sent = userText(request.body);
   assert(!/tab_id/.test(sent) && !/Other fixture/.test(sent), 'no tab without the chip', sent);
 
-  await say('And after that');
+  await say('And after that', { queue: true });
   await appears('.queued');
   assert(/And after that/.test(await textOf('.queued')) && !/browser-context/.test(await textOf('.queued')), 'queued text');
   await side.click('.queued [data-unqueue]');

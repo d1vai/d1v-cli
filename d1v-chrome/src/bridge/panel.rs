@@ -12,6 +12,7 @@ use std::{
     time::Duration,
 };
 
+use base64::Engine as _;
 use d1v_core::{CancellationToken, Paths};
 use d1v_proto::{methods, notifications};
 use serde::Deserialize;
@@ -31,11 +32,15 @@ pub(super) const METHODS: &[&str] = &[
     "interrupt",
     "approve",
     "unqueue",
+    "promote",
 ];
 
 /// Panel requests served at once; more are refused.
 const MAX_BUSY: usize = 16;
 const MAX_TEXT: usize = 100_000;
+/// Files of one message, and their size; the daemon checks pictures and PDFs itself.
+const MAX_FILES: usize = 10;
+const MAX_FILE_BYTES: usize = 10 * 1024 * 1024;
 /// Sessions listed in the panel's history.
 const MAX_SESSIONS: usize = 50;
 /// Events of one page of a conversation.
@@ -183,6 +188,82 @@ struct Message {
     /// The tab the user shares with this message.
     #[serde(default)]
     tab: Option<Tab>,
+    /// Read by the running turn before its next step, instead of after it.
+    #[serde(default)]
+    steer: bool,
+    #[serde(default)]
+    files: Vec<Upload>,
+}
+
+/// A file pasted, dropped or picked in the panel.
+#[derive(Deserialize)]
+struct Upload {
+    #[serde(default)]
+    name: String,
+    /// Base64.
+    data: String,
+}
+
+/// The last part of a name, without what a folder or a model would read as more.
+fn file_name(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last
+        .chars()
+        .filter(|c| !hidden(*c) && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        .collect();
+    let clean = clean.trim_start_matches('.').trim();
+    // Kept short of what file systems take, with its extension.
+    let skip = clean.chars().count().saturating_sub(80);
+    let short: String = clean.chars().skip(skip).collect();
+    if short.is_empty() {
+        "file".to_string()
+    } else {
+        short
+    }
+}
+
+/// What the daemon should do with the bytes: it sends pictures and PDFs to the model.
+fn kind(bytes: &[u8]) -> &'static str {
+    let picture = bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(b"GIF8")
+        || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP");
+    if picture {
+        "image"
+    } else if bytes.starts_with(b"%PDF-") {
+        "pdf"
+    } else {
+        "file"
+    }
+}
+
+/// Writes the files into the panel's folder, the only one the browser can write to.
+fn store_uploads(dir: &Path, files: Vec<Upload>) -> Result<Vec<Value>, Refusal> {
+    if files.len() > MAX_FILES {
+        return Err(refuse("invalid", "too many files in one message"));
+    }
+    let uploads = dir.join("uploads");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut out = Vec::new();
+    for (index, file) in files.into_iter().enumerate() {
+        let name = file_name(&file.name);
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(file.data.as_bytes())
+            .map_err(|_| refuse("invalid", format!("{name} could not be read")))?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(refuse("invalid", format!("{name} is larger than 10 MB")));
+        }
+        let folder = uploads.join(format!("{stamp}-{index}"));
+        create_dir(&folder)?;
+        let path = folder.join(&name);
+        std::fs::write(&path, &bytes)
+            .map_err(|error| refuse("daemon", format!("cannot save {name}: {error}")))?;
+        out.push(json!({"path": path, "name": name, "kind": kind(&bytes)}));
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -313,10 +394,12 @@ async fn handle(
         }
         "send" => {
             let send: Message = parse(params)?;
-            if send.text.trim().is_empty() || send.text.len() > MAX_TEXT {
+            if (send.text.trim().is_empty() && send.files.is_empty()) || send.text.len() > MAX_TEXT
+            {
                 return Err(refuse("invalid", "the message is empty or too long"));
             }
             own_session(conn, shared, &send.session_id, &dir).await?;
+            let attachments = store_uploads(&shared.config.panel_dir, send.files)?;
             // The browser the user is typing in is the one a new task starts in.
             if let Err(error) = register(conn, shared).await {
                 tracing::warn!(%error, "re-registering failed");
@@ -334,8 +417,9 @@ async fn handle(
                 json!({
                     "session_id": send.session_id,
                     "text": format!("{}\n\n{context}", send.text.trim_end()),
-                    "delivery": "queue",
+                    "delivery": if send.steer { "steer" } else { "queue" },
                     "target": target,
+                    "attachments": attachments,
                 }),
             )
             .await
@@ -347,6 +431,16 @@ async fn handle(
                 conn,
                 methods::SESSIONS_INTERRUPT,
                 json!({"session_id": session.session_id}),
+            )
+            .await
+        }
+        "promote" => {
+            let item: Unqueue = parse(params)?;
+            own_session(conn, shared, &item.session_id, &dir).await?;
+            daemon(
+                conn,
+                methods::INBOX_PROMOTE,
+                json!({"session_id": item.session_id, "id": item.item_id}),
             )
             .await
         }
@@ -633,6 +727,43 @@ pub(super) fn on_notification(shared: &Shared, method: &str, params: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_upload_stays_in_the_panel_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nrest");
+        let stored = store_uploads(
+            dir.path(),
+            vec![
+                Upload {
+                    name: "../../.zshrc".into(),
+                    data: "aGk=".into(),
+                },
+                Upload {
+                    name: "shot.png".into(),
+                    data: png,
+                },
+            ],
+        )
+        .unwrap();
+        for item in &stored {
+            let path = PathBuf::from(item["path"].as_str().unwrap());
+            assert!(path.starts_with(dir.path().join("uploads")), "{path:?}");
+        }
+        assert_eq!(stored[0]["name"], "zshrc");
+        assert_eq!(stored[0]["kind"], "file");
+        assert_eq!(stored[1]["kind"], "image");
+        assert!(
+            store_uploads(
+                dir.path(),
+                vec![Upload {
+                    name: "x".into(),
+                    data: "!".into()
+                }]
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn page_text_stays_inside_the_context_block() {

@@ -11,6 +11,7 @@ license = "MIT"
 d1v-core.workspace = true
 d1v-proto.workspace = true
 anyhow = "1.0"
+base64 = "0.22"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
@@ -23,6 +24,5 @@ windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 [dev-dependencies]
 # By path only: d1v-daemon depends on this crate, so publishing must not ask for it.
 d1v-daemon = { path = "../d1v-daemon" }
-base64 = "0.22"
 sha2 = "0.11"
 tempfile = "3"

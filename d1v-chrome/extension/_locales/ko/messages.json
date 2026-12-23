@@ -188,7 +188,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "에이전트는 이 사이트의 공유된 탭에서만 읽고 조작할 수 있습니다.",
+    "message": "에이전트는 이 사이트의 공유 탭에서 작업합니다.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -324,7 +324,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "허용한 사이트만: 새 사이트가 필요하면 먼저 요청하며, 언제든지 사이트 허용을 취소할 수 있습니다.",
+    "message": "D1V는 공유된 탭에서 모든 사이트를 조작합니다. Chrome의 ‘사이트 액세스’ 설정으로 제한할 수 있습니다.",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -332,7 +332,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "무언가를 바꾸는 작업(클릭, 입력, 페이지 이동, 스크립트 실행)은 먼저 D1V의 승인 규칙을 거칩니다.",
+    "message": "사이드 패널에서는 페이지 작업을 묻지 않고 실행합니다. 컴퓨터에서 명령을 실행하거나 파일을 바꾸는 일은 계속 묻습니다. 다른 곳에서는 D1V 승인 규칙을 따릅니다.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -364,7 +364,7 @@
     "message": "브라우저 상태"
   },
   "chatPlaceholder": {
-    "message": "D1V에 메시지 보내기…"
+    "message": "오늘 무엇을 도와드릴까요?"
   },
   "send": {
     "message": "보내기"
@@ -393,11 +393,8 @@
   "modelUnavailable": {
     "message": "{name} (사용 불가)"
   },
-  "welcomeTitle": {
-    "message": "이 페이지에 대해 물어보세요"
-  },
   "welcomeHelp": {
-    "message": "에이전트는 공유한 탭에서 허용한 사이트를 읽고 조작할 수 있습니다. 조작하기 전에 먼저 묻습니다."
+    "message": "이 브라우저의 페이지를 읽고 조작할 수 있습니다."
   },
   "addTab": {
     "message": "현재 탭"
@@ -417,44 +414,11 @@
   "approvalTitle": {
     "message": "이 작업을 허용할까요?"
   },
-  "approvalSite": {
-    "message": "사이트:"
-  },
-  "approvalSiteUnknown": {
-    "message": "알 수 없음"
-  },
   "allowOnce": {
     "message": "한 번 허용"
   },
   "approvalExpired": {
     "message": "이 요청은 더 이상 대기 중이 아닙니다."
-  },
-  "actionClick": {
-    "message": "클릭"
-  },
-  "actionType": {
-    "message": "텍스트 입력"
-  },
-  "actionKey": {
-    "message": "키 누르기"
-  },
-  "actionNavigate": {
-    "message": "페이지 이동"
-  },
-  "actionOpen": {
-    "message": "탭 열기"
-  },
-  "actionClose": {
-    "message": "탭 닫기"
-  },
-  "actionActivate": {
-    "message": "탭 전환"
-  },
-  "actionScript": {
-    "message": "JavaScript 실행"
-  },
-  "actionBatch": {
-    "message": "여러 작업"
   },
   "turnInterrupted": {
     "message": "중지했습니다."
@@ -494,5 +458,26 @@
   },
   "hiddenChars_other": {
     "message": "{count}자(숨김)"
+  },
+  "attachFiles": {
+    "message": "파일 추가"
+  },
+  "removeFile": {
+    "message": "파일 제거"
+  },
+  "fileTooBig": {
+    "message": "{name}이(가) 너무 큽니다(파일당 최대 10MB)"
+  },
+  "tooManyFiles": {
+    "message": "메시지당 파일은 최대 10개입니다"
+  },
+  "steerPlaceholder": {
+    "message": "에이전트에 끼어들기, {key}로 대기열에 추가"
+  },
+  "steering": {
+    "message": "보내는 중…"
+  },
+  "sendNow": {
+    "message": "지금 보내기"
   }
 }

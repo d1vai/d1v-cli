@@ -722,7 +722,11 @@ export function copyExtension(target, grantSites) {
   fs.cpSync(process.env.D1V_HARNESS_EXTENSION || EXTENSION_DIR, target, { recursive: true });
   const file = path.join(target, 'manifest.json');
   const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (grantSites.length) manifest.host_permissions = grantSites;
+  // Start from a narrowed "Site access", so the flow for asking for a site is exercised.
+  if (grantSites.length) {
+    manifest.optional_host_permissions = manifest.host_permissions;
+    manifest.host_permissions = grantSites;
+  }
   fs.writeFileSync(file, JSON.stringify(manifest, null, 2));
   return target;
 }

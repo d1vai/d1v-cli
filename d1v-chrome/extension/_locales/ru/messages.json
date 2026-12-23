@@ -200,7 +200,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "Агент может читать и действовать только на этих сайтах и только в общих вкладках.",
+    "message": "Агент работает в открытых ему вкладках этих сайтов.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -336,7 +336,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "Только разрешённые вами сайты. Когда нужен новый сайт, агент спрашивает, а вы можете отозвать доступ к любому сайту в любой момент.",
+    "message": "D1V работает на любых сайтах в открытых ему вкладках. Ограничить это можно настройкой Chrome «Доступ к сайтам».",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -344,7 +344,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "Действия, которые что-то меняют (нажатия, ввод текста, переходы, запуск скриптов), сначала проходят через правила подтверждения D1V.",
+    "message": "В боковой панели действия на страницах выполняются без подтверждения. Запуск команд и изменение файлов на компьютере по-прежнему требуют подтверждения. В остальных случаях действуют правила одобрения D1V.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -376,7 +376,7 @@
     "message": "Состояние браузера"
   },
   "chatPlaceholder": {
-    "message": "Сообщение для D1V…"
+    "message": "Чем помочь сегодня?"
   },
   "send": {
     "message": "Отправить"
@@ -405,11 +405,8 @@
   "modelUnavailable": {
     "message": "{name} (недоступно)"
   },
-  "welcomeTitle": {
-    "message": "Спросите об этой странице"
-  },
   "welcomeHelp": {
-    "message": "Агент может читать и действовать во вкладке, которой вы поделились, на разрешённых сайтах. Перед действием он спрашивает."
+    "message": "Я могу читать страницы в этом браузере и работать с ними."
   },
   "addTab": {
     "message": "Текущая вкладка"
@@ -429,44 +426,11 @@
   "approvalTitle": {
     "message": "Разрешить это действие?"
   },
-  "approvalSite": {
-    "message": "Сайт:"
-  },
-  "approvalSiteUnknown": {
-    "message": "неизвестно"
-  },
   "allowOnce": {
     "message": "Разрешить один раз"
   },
   "approvalExpired": {
     "message": "Этот запрос больше не ожидает ответа."
-  },
-  "actionClick": {
-    "message": "Щелчок"
-  },
-  "actionType": {
-    "message": "Ввести текст"
-  },
-  "actionKey": {
-    "message": "Нажать клавишу"
-  },
-  "actionNavigate": {
-    "message": "Перейти на страницу"
-  },
-  "actionOpen": {
-    "message": "Открыть вкладку"
-  },
-  "actionClose": {
-    "message": "Закрыть вкладку"
-  },
-  "actionActivate": {
-    "message": "Переключить вкладку"
-  },
-  "actionScript": {
-    "message": "Выполнить JavaScript"
-  },
-  "actionBatch": {
-    "message": "Несколько действий"
   },
   "turnInterrupted": {
     "message": "Остановлено."
@@ -524,5 +488,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} символа (скрыты)"
+  },
+  "attachFiles": {
+    "message": "Добавить файлы"
+  },
+  "removeFile": {
+    "message": "Убрать файл"
+  },
+  "fileTooBig": {
+    "message": "{name} слишком большой (до 10 МБ на файл)"
+  },
+  "tooManyFiles": {
+    "message": "Не более 10 файлов в сообщении"
+  },
+  "steerPlaceholder": {
+    "message": "Вмешаться в работу агента, {key} — в очередь"
+  },
+  "steering": {
+    "message": "Отправка…"
+  },
+  "sendNow": {
+    "message": "Отправить сейчас"
   }
 }

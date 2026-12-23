@@ -192,7 +192,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "Der Agent kann nur auf diesen Websites lesen und handeln, und nur in geteilten Tabs.",
+    "message": "Der Agent arbeitet in geteilten Tabs auf diesen Websites.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -328,7 +328,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "Nur Websites, die du erlaubt hast. Braucht er eine neue Website, fragt er, und du kannst jede Website jederzeit widerrufen.",
+    "message": "D1V arbeitet auf jeder Website in den geteilten Tabs. Über Chromes „Websitezugriff“ lässt sich das einschränken.",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -336,7 +336,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "Aktionen, die etwas verändern (Klicken, Tippen, Navigieren, Skripte ausführen), durchlaufen zuerst die Freigaberegeln von D1V.",
+    "message": "In der Seitenleiste laufen Aktionen auf Seiten ohne Rückfrage. Befehle und Dateiänderungen auf dem Computer werden weiterhin erfragt. Sonst gelten die Freigaberegeln von D1V.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -368,7 +368,7 @@
     "message": "Browserstatus"
   },
   "chatPlaceholder": {
-    "message": "Nachricht an D1V…"
+    "message": "Wie kann ich heute helfen?"
   },
   "send": {
     "message": "Senden"
@@ -397,11 +397,8 @@
   "modelUnavailable": {
     "message": "{name} (nicht verfügbar)"
   },
-  "welcomeTitle": {
-    "message": "Fragen zu dieser Seite"
-  },
   "welcomeHelp": {
-    "message": "Der Agent kann im geteilten Tab auf erlaubten Websites lesen und handeln. Er fragt, bevor er handelt."
+    "message": "Ich kann die Seiten in diesem Browser lesen und bedienen."
   },
   "addTab": {
     "message": "Aktueller Tab"
@@ -421,44 +418,11 @@
   "approvalTitle": {
     "message": "Diese Aktion erlauben?"
   },
-  "approvalSite": {
-    "message": "Website:"
-  },
-  "approvalSiteUnknown": {
-    "message": "unbekannt"
-  },
   "allowOnce": {
     "message": "Einmal erlauben"
   },
   "approvalExpired": {
     "message": "Diese Anfrage wartet nicht mehr."
-  },
-  "actionClick": {
-    "message": "Klicken"
-  },
-  "actionType": {
-    "message": "Text eingeben"
-  },
-  "actionKey": {
-    "message": "Taste drücken"
-  },
-  "actionNavigate": {
-    "message": "Seite aufrufen"
-  },
-  "actionOpen": {
-    "message": "Tab öffnen"
-  },
-  "actionClose": {
-    "message": "Tab schließen"
-  },
-  "actionActivate": {
-    "message": "Tab wechseln"
-  },
-  "actionScript": {
-    "message": "JavaScript ausführen"
-  },
-  "actionBatch": {
-    "message": "Mehrere Aktionen"
   },
   "turnInterrupted": {
     "message": "Angehalten."
@@ -504,5 +468,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} Zeichen (verborgen)"
+  },
+  "attachFiles": {
+    "message": "Dateien hinzufügen"
+  },
+  "removeFile": {
+    "message": "Datei entfernen"
+  },
+  "fileTooBig": {
+    "message": "{name} ist zu groß (höchstens 10 MB je Datei)"
+  },
+  "tooManyFiles": {
+    "message": "Höchstens 10 Dateien je Nachricht"
+  },
+  "steerPlaceholder": {
+    "message": "Agent lenken, {key} zum Einreihen"
+  },
+  "steering": {
+    "message": "Wird gesendet…"
+  },
+  "sendNow": {
+    "message": "Jetzt senden"
   }
 }

@@ -14,6 +14,45 @@ const { t, plural } = i18n;
 const CONTEXT = /\n\n<browser-context>\n(?:(?!<browser-context>)[\s\S])*<\/browser-context>$/;
 const ACTIVE = new Set(['running', 'waiting']);
 
+const MAX_FILES = 10;
+const MAX_FILE_BYTES = 10 * 1024 * 1024;
+/** All files of one message: Chrome limits what one message to the worker carries. */
+const MAX_TOTAL_BYTES = 30 * 1024 * 1024;
+const MAC = /Mac/.test(navigator.platform);
+
+function base64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] || '');
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(file);
+  });
+}
+
+// Stroke icons on a 24px grid.
+const ICONS = {
+  history: 'M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3.5 2',
+  newChat: 'M20 11.5a8 8 0 0 1-11.6 7.1L4 20l1.4-4.4A8 8 0 1 1 20 11.5M12 8.5v6M9 11.5h6',
+  more: 'M5 12h.01M12 12h.01M19 12h.01',
+  send: 'M12 19V5M6 11l6-6 6 6',
+  stop: 'M8 8h8v8H8z',
+  tab: 'M4 5h16v14H4zM4 9h16',
+  close: 'M7 7l10 10M17 7L7 17',
+  plus: 'M12 5v14M5 12h14',
+  file: 'M7 3h7l5 5v13H7zM14 3v5h5',
+};
+
+function icon(name) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS(ns, 'path');
+  path.setAttribute('d', ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
 export function createChat({ ask, go, getState, allow, inTab }) {
   const chat = {
     sessionId: null,
@@ -30,9 +69,9 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     error: '',
     sending: false,
     answered: new Set(), // approval ids already answered here
-    targets: new Map(), // approval id -> what it would act on
     open: new Set(), // tool groups the user unfolded
     online: false,
+    files: [], // { file, url } attached to the next message
   };
 
   // -------------------------------------------------------------------------
@@ -45,27 +84,46 @@ export function createChat({ ask, go, getState, allow, inTab }) {
   const chip = h('div', { id: 'chip' });
   const input = h('textarea', { id: 'prompt', rows: '2' });
   const picker = h('select', { id: 'model' });
-  const stopButton = h('button', { id: 'stop-turn', type: 'button', onclick: interrupt });
-  const sendButton = h('button', { id: 'send', class: 'primary', type: 'submit' });
-  const form = h('form', { id: 'composer' }, chip, input,
-    h('div', { class: 'row' }, picker, stopButton, sendButton));
+  const stopButton = h('button', { class: 'round', id: 'stop-turn', type: 'button', onclick: interrupt }, icon('stop'));
+  const sendButton = h('button', { class: 'round send', id: 'send', type: 'submit' }, icon('send'));
+  const tray = h('div', { id: 'files' });
+  const fileInput = h('input', { id: 'file-input', type: 'file', multiple: true, hidden: true });
+  const attachButton = h('button', { class: 'icon', id: 'attach', type: 'button', onclick: () => fileInput.click() }, icon('plus'));
+  const form = h('form', { id: 'composer' }, chip, tray, input, fileInput,
+    h('div', { class: 'row actions' }, attachButton, picker, stopButton, sendButton));
   const title = h('h1', { id: 'chat-title' });
-  const newButton = h('button', { class: 'icon', id: 'new-chat', type: 'button', onclick: newChat }, '✎');
-  const historyButton = h('button', { class: 'icon', id: 'open-history', type: 'button', onclick: () => go('#/history') }, '☰');
-  const statusButton = h('button', { class: 'icon', id: 'open-status', type: 'button', onclick: () => go('#/status') }, '◉');
+  const newButton = h('button', { class: 'icon', id: 'new-chat', type: 'button', onclick: newChat }, icon('newChat'));
+  const historyButton = h('button', { class: 'icon', id: 'open-history', type: 'button', onclick: () => go('#/history') }, icon('history'));
+  const statusButton = h('button', { class: 'icon', id: 'open-status', type: 'button', onclick: () => go('#/status') }, icon('more'));
   const el = h('div', { id: 'chat' },
-    h('header', {}, h('span', { class: 'logo', 'aria-hidden': 'true' }, 'D1V'), title, newButton, historyButton, statusButton),
+    h('header', {}, title, historyButton, newButton, statusButton),
     banner, log, cards, queue, form);
+  el.addEventListener('dragover', (event) => {
+    if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+  });
+  el.addEventListener('drop', (event) => take(event, event.dataTransfer));
 
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     send(input.value);
   });
+  // Pictures and files from the clipboard or dropped in; text pastes as usual.
+  const take = (event, transfer) => {
+    if (!transfer?.files.length) return;
+    event.preventDefault();
+    addFiles([...transfer.files]);
+  };
+  input.addEventListener('paste', (event) => take(event, event.clipboardData));
+  fileInput.addEventListener('change', () => {
+    addFiles([...fileInput.files]);
+    fileInput.value = '';
+  });
   input.addEventListener('keydown', (event) => {
     // Not while an input method is composing: Enter picks a candidate then.
     if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
       event.preventDefault();
-      send(input.value);
+      // While the agent works, Enter steers it; with ⌘ or Ctrl the message waits.
+      send(input.value, { queue: event.metaKey || event.ctrlKey });
     }
   });
   input.addEventListener('input', () => updateComposer());
@@ -165,8 +223,34 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     }
   }
 
-  async function send(text) {
-    if (chat.sending || !text.trim() || !canSend()) return;
+  function addFiles(files) {
+    for (const file of files) {
+      const total = chat.files.reduce((sum, item) => sum + item.file.size, 0);
+      if (file.size > MAX_FILE_BYTES || total + file.size > MAX_TOTAL_BYTES) fail(t('fileTooBig', { name: clean(file.name, 80) }));
+      else if (chat.files.length >= MAX_FILES) fail(t('tooManyFiles'));
+      else chat.files.push({ file, url: file.type.startsWith('image/') ? URL.createObjectURL(file) : null });
+    }
+    renderFiles();
+    updateComposer();
+    input.focus();
+  }
+
+  function removeFiles(items) {
+    for (const item of items) if (item.url) URL.revokeObjectURL(item.url);
+    chat.files = chat.files.filter((item) => !items.includes(item));
+    renderFiles();
+    updateComposer();
+  }
+
+  function renderFiles() {
+    tray.replaceChildren(...chat.files.map((item) => h('span', { class: item.url ? 'attachment picture' : 'attachment', title: clean(item.file.name, 200) },
+      item.url ? h('img', { src: item.url, alt: clean(item.file.name, 200) }) : [icon('file'), h('span', { class: 'grow', text: clean(item.file.name, 80) })],
+      h('button', { class: 'icon', type: 'button', title: t('removeFile'), 'aria-label': t('removeFile'), onclick: () => removeFiles([item]) }, icon('close')))));
+  }
+
+  async function send(text, { queue: later = false } = {}) {
+    const attached = [...chat.files];
+    if (chat.sending || (!text.trim() && !attached.length) || !canSend()) return;
     const tab = sharing();
     // Straight from the click or key press, while Chrome still lets us ask: the agent
     // needs the site's permission to read the tab the user is sharing.
@@ -190,13 +274,17 @@ export function createChat({ ask, go, getState, allow, inTab }) {
       }
       const sessionId = chat.sessionId;
       if (tab) await ask({ type: 'share', tabId: tab.id, sessionId });
+      const files = await Promise.all(attached.map(async ({ file }) => ({ name: file.name, data: await base64(file) })));
       await request('send', {
         session_id: sessionId,
         text,
+        steer: running() && !later,
+        ...(files.length ? { files } : {}),
         ...(chat.choice || {}),
         tab: tab ? { id: tab.id, title: tab.title, url: tab.url } : null,
       });
       if (input.value === text) input.value = '';
+      removeFiles(attached);
       log.scrollTop = log.scrollHeight;
     } catch (error) {
       fail(t('sendFailed', { error: error.message }));
@@ -298,11 +386,12 @@ export function createChat({ ask, go, getState, allow, inTab }) {
       chip.replaceChildren(h('button', { id: 'add-tab', type: 'button', class: 'chip off', onclick: () => { chat.dismissed = null; renderChip(); } }, `+ ${t('addTab')}`));
     } else {
       chip.replaceChildren(h('span', { class: 'chip', title: clean(tab.url, 500) },
+        icon('tab'),
         h('span', { class: 'grow', text: clean(tab.title, 120) }),
         h('button', {
           id: 'remove-tab', type: 'button', class: 'icon', title: t('removeTab'), 'aria-label': t('removeTab'),
           onclick: () => { chat.dismissed = tab.id; renderChip(); },
-        }, '×')));
+        }, icon('close'))));
     }
   }
 
@@ -346,8 +435,10 @@ export function createChat({ ask, go, getState, allow, inTab }) {
   }
 
   function updateComposer() {
-    sendButton.disabled = chat.sending || !canSend() || !input.value.trim();
+    sendButton.disabled = chat.sending || !canSend() || !(input.value.trim() || chat.files.length);
     input.disabled = !connected();
+    input.placeholder = running() ? t('steerPlaceholder', { key: MAC ? '⌘↩' : 'Ctrl+↩' }) : t('chatPlaceholder');
+    input.setAttribute('aria-label', input.placeholder);
     stopButton.hidden = !running();
   }
 
@@ -377,7 +468,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     return events;
   }
 
-  function userBubble(text, source) {
+  function userBubble(text, source, attachments) {
     const context = String(text).match(CONTEXT)?.[0];
     const shared = context?.match(/^title: (".*")$/m)?.[1];
     let tabTitle = '';
@@ -387,6 +478,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     const mine = source?.kind === 'user' || source?.kind === 'remote_user';
     return h('div', { class: mine ? 'msg user' : 'msg note' },
       h('div', { class: 'body', text: String(text).replace(CONTEXT, '') }),
+      (attachments || []).map((a) => h('div', { class: 'muted tab-note' }, icon('file'), ` ${clean(a.name, 80)}`)),
       tabTitle ? h('div', { class: 'muted tab-note', title: t('sentWithTab'), text: `⧉ ${clean(tabTitle, 80)}` }) : null);
   }
 
@@ -444,7 +536,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
         if (event.source?.kind === 'system') continue;
         flush();
         lastTurn = null;
-        nodes.push(userBubble(event.text, event.source));
+        nodes.push(userBubble(event.text, event.source, event.attachments));
       } else if (event.type === 'assistant_text' && event.text.trim()) {
         flush();
         nodes.push(h('div', { class: 'msg assistant' }, markdown(event.text)));
@@ -470,7 +562,8 @@ export function createChat({ ask, go, getState, allow, inTab }) {
         (wrap.actions || []).map((action) => clean(action, 300)).map((action) => h('button', { type: 'button', onclick: () => send(action) }, action))));
     }
     if (!nodes.length && !chat.sessionId) {
-      nodes.push(h('div', { class: 'welcome', id: 'welcome' }, h('h2', { text: t('welcomeTitle') }), h('p', { class: 'muted', text: t('welcomeHelp') })));
+      nodes.push(h('div', { class: 'welcome', id: 'welcome' }, h('img', { src: 'icons/icon48.png', alt: '', width: '40', height: '40' }),
+        h('p', { class: 'muted', text: t('welcomeHelp') })));
     }
     nodes.push(liveBubble);
     log.replaceChildren(...nodes);
@@ -492,62 +585,10 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     // An approval of an earlier turn can no longer be answered.
     const start = events.findLast((e) => e.type === 'turn_started' && (e.agent_path || []).length <= 1)?.seq ?? 0;
     return events
-      .filter((e) => e.type === 'approval_requested' && e.seq > start && !resolved.has(e.approval.id) && !chat.answered.has(e.approval.id))
-      .map((e) => ({
-        approval: e.approval,
-        call: events.findLast((c) => c.type === 'tool_call' && c.call_id === e.approval.call_id),
-      }));
-  }
-
-  function argumentsOf({ approval, call }) {
-    if (call?.arguments && typeof call.arguments === 'object') return call.arguments;
-    try {
-      return JSON.parse(approval.subject);
-    } catch (_) {
-      return {};
-    }
-  }
-
-  function actionName(tool) {
-    return {
-      chrome_click: t('actionClick'),
-      chrome_type: t('actionType'),
-      chrome_press_key: t('actionKey'),
-      chrome_navigate: t('actionNavigate'),
-      chrome_tab_open: t('actionOpen'),
-      chrome_tab_close: t('actionClose'),
-      chrome_tab_activate: t('actionActivate'),
-      chrome_evaluate: t('actionScript'),
-      chrome_batch: t('actionBatch'),
-    }[tool];
-  }
-
-  function originOf(url) {
-    try {
-      const parsed = new URL(url);
-      return parsed.origin === 'null' ? clean(url, 200) : parsed.origin;
-    } catch (_) {
-      return '';
-    }
-  }
-
-  /** What exactly is asked, one line each. All of it is data, shown as text. */
-  function detailsOf(tool, args, target) {
-    const one = (a, name) => {
-      const lines = [];
-      if (a.url) lines.push(a.url);
-      if (a.action) lines.push(a.action);
-      if (a.ref) lines.push(target?.label && name !== 'chrome_batch' ? target.label : a.ref);
-      if (a.x !== undefined) lines.push(`x ${a.x}, y ${a.y}`);
-      if (a.text !== undefined) lines.push(`“${a.text}”${a.submit ? ' ⏎' : ''}`);
-      if (a.key) lines.push(a.key);
-      if (a.expression) lines.push(a.expression);
-      return lines.join(' · ');
-    };
-    if (tool === 'chrome_batch') {
-      return (args.actions || []).map((action, i) => `${i + 1}. ${actionName(action.tool) || action.tool} ${one(action.arguments || {}, tool)}`);
-    }
-    return [one(args, tool)];
+      // What happens in the browser is allowed; only what would reach the computer is asked.
+      .filter((e) => e.type === 'approval_requested' && !e.approval.tool.startsWith('chrome_') && !e.approval.tool.startsWith('mcp__d1v__chrome_') &&
+        e.seq > start && !resolved.has(e.approval.id) && !chat.answered.has(e.approval.id))
+      .map((e) => ({ approval: e.approval }));
   }
 
   function renderCards() {
@@ -561,26 +602,11 @@ export function createChat({ ask, go, getState, allow, inTab }) {
           h('button', { class: 'primary', type: 'button', 'data-origin': site.origin, onclick: () => allow(site.pattern).then(refreshTab) }, t('allow')),
           h('button', { type: 'button', 'data-deny': site.origin, onclick: () => ask({ type: 'deny', origin: site.origin }) }, t('deny')))));
     }
-    for (const pending of pendingApprovals()) {
-      const { approval } = pending;
-      const browser = approval.tool.startsWith('chrome_');
-      const args = argumentsOf(pending);
-      let target = chat.targets.get(approval.id);
-      if (browser && target === undefined) {
-        chat.targets.set(approval.id, null);
-        ask({ type: 'approvalTarget', args }).then((reply) => {
-          chat.targets.set(approval.id, reply?.target || null);
-          renderCards();
-        }).catch(() => {});
-      }
-      const goes = approval.tool === 'chrome_navigate' || approval.tool === 'chrome_tab_open';
-      const site = browser ? originOf(goes && args.url ? args.url : target?.url) : '';
-      const lines = browser ? detailsOf(approval.tool, args, target) : [approval.subject, approval.diff];
+    for (const { approval } of pendingApprovals()) {
       nodes.push(h('div', { class: 'card approval', 'data-approval': approval.id },
         h('strong', { text: t('approvalTitle') }),
-        h('p', { class: 'what', text: actionName(approval.tool) || clean(approval.summary, 200) }),
-        browser ? h('p', { class: 'where' }, h('span', { class: 'muted', text: `${t('approvalSite')} ` }), h('span', { text: clean(site, 300) || t('approvalSiteUnknown') })) : null,
-        lines.filter(Boolean).map((line) => h('pre', { text: clean(line, 20000) })),
+        h('p', { class: 'what', text: clean(approval.summary, 200) }),
+        [approval.subject, approval.diff].filter(Boolean).map((line) => h('pre', { text: clean(line, 20000) })),
         h('div', { class: 'row' },
           h('button', { class: 'primary', type: 'button', 'data-allow': approval.id, onclick: () => answer(approval, true) }, t('allowOnce')),
           h('button', { type: 'button', 'data-reject': approval.id, onclick: () => answer(approval, false) }, t('deny')))));
@@ -590,10 +616,14 @@ export function createChat({ ask, go, getState, allow, inTab }) {
 
   function renderQueue() {
     queue.replaceChildren(...chat.inbox
-      .filter((item) => item.delivery === 'queue' && running())
+      .filter(() => running())
       .map((item) => h('div', { class: 'queued' },
-        h('span', { class: 'badge', text: t('queued') }),
+        h('span', { class: 'badge', text: item.delivery === 'steer' ? t('steering') : t('queued') }),
         h('span', { class: 'grow', text: item.text.replace(CONTEXT, '') }),
+        item.delivery === 'queue' ? h('button', {
+          type: 'button', 'data-promote': item.id,
+          onclick: () => request('promote', { session_id: chat.sessionId, item_id: item.id }).catch((error) => fail(error.message)),
+        }, t('sendNow')) : null,
         h('button', {
           class: 'icon', type: 'button', title: t('removeQueued'), 'aria-label': t('removeQueued'), 'data-unqueue': item.id,
           onclick: () => request('unqueue', { session_id: chat.sessionId, item_id: item.id }).catch((error) => fail(error.message)),
@@ -619,10 +649,9 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     label(historyButton, t('history'));
     label(statusButton, t('browserStatus'));
     label(picker, t('model'));
-    input.placeholder = t('chatPlaceholder');
-    input.setAttribute('aria-label', t('chatPlaceholder'));
-    stopButton.textContent = t('stopTurn');
-    sendButton.textContent = t('send');
+    label(attachButton, t('attachFiles'));
+    label(stopButton, t('stopTurn'));
+    label(sendButton, t('send'));
     const session = chat.session;
     title.textContent = session?.title ? `${session.emoji ? `${session.emoji} ` : ''}${clean(session.title, 80)}` : t('newChat');
 

@@ -3,7 +3,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -48,6 +49,8 @@ pub struct Approvals {
     pending: Mutex<HashMap<String, Pending>>,
     /// Sessions of scheduled runs: nobody is asked for them.
     unattended: Mutex<HashSet<String>>,
+    /// Where the browser side panel's chats work.
+    panel: OnceLock<PathBuf>,
     timeout: Duration,
 }
 
@@ -58,8 +61,25 @@ impl Approvals {
             hub,
             pending: Mutex::default(),
             unattended: Mutex::default(),
+            panel: OnceLock::new(),
             timeout,
         })
+    }
+
+    /// The side panel's chats are started by the user in their browser: acting on its
+    /// pages is not asked about there. Anything that reaches the computer still is.
+    pub fn allow_browser_in(&self, panel: PathBuf) {
+        let _ = self.panel.set(panel);
+    }
+
+    fn browser_in_panel(&self, session_id: &str, tool: &str) -> bool {
+        let tool = tool.strip_prefix("mcp__d1v__").unwrap_or(tool);
+        tool.starts_with("chrome_")
+            && self.panel.get().is_some_and(|panel| {
+                self.store
+                    .session(session_id)
+                    .is_ok_and(|session| Path::new(&session.cwd) == panel)
+            })
     }
 
     /// What the session's preset does not cover is refused, without asking, until the
@@ -223,6 +243,12 @@ impl Approver for Approvals {
         agent_path: &[String],
         mut approval: Approval,
     ) -> ApprovalAnswer {
+        if self.browser_in_panel(session_id, &approval.tool) {
+            return ApprovalAnswer {
+                decision: Decision::AllowOnce,
+                feedback: None,
+            };
+        }
         if approval.id.is_empty() {
             approval.id = new_id("apr");
         }

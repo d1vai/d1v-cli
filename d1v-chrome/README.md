@@ -193,9 +193,10 @@ unused key.
 The side panel opens on a chat with the local agent. The model picker lists the daemon's
 providers and the coding agents installed on the computer, and remembers the choice. A
 reply streams in; tool calls fold into one line per run (what was typed into a page is
-shown only as a character count); **Stop** interrupts; a message sent while a turn runs
-waits in a queue (× removes it); approvals appear as cards with the action, the site and
-**Allow once** / **Deny**. History (☰) lists the panel's own chats.
+shown only as a character count); **Stop** interrupts. While a turn runs, Enter steers it
+and ⌘/Ctrl+Enter queues the message (**Send now** turns a queued one into a steer).
+Pictures and files can be pasted, dropped or picked: at most 10 per message, 10 MB each.
+History lists the panel's own chats.
 
 The current tab is a chip above the input. Sending with it shares that tab (asking Chrome
 for the site's permission if needed) and tells the agent its id, title and address; ×
@@ -208,9 +209,11 @@ panel.js / chat.js ⇄ service worker ⇄ {"type":"panel", id, method, params} �
 ```
 
 The extension never sends daemon requests. It names one of `models`, `sessions`,
-`create`, `open`, `send`, `interrupt`, `approve`, `unqueue` (`src/bridge/panel.rs`), and
+`create`, `open`, `send`, `interrupt`, `approve`, `unqueue`, `promote` (`src/bridge/panel.rs`), and
 the bridge builds the request: the panel's sessions work in `<local home>/chrome/panel`,
-always with the `ask` preset and `bare`, approvals are only allow-once or reject, and
+always with the `ask` preset and `bare`, the daemon allows `chrome_*` tools in that
+folder without asking, other approvals are only allow-once or reject, uploads are written
+under its `uploads/`, and
 every method that names a session is refused unless that session works in that folder.
 Events are trimmed before they go to Chrome, and anything over 1 MB is chunked.
 
@@ -224,26 +227,19 @@ What is at stake is the user's signed-in browser: mail, banking, admin consoles.
   opens. The list lives in `chrome.storage.session` (`taskgroups.js`); closing a tab or
   × in the side panel removes it. Every tool refuses other tabs, and
   `chrome_tabs_list` lists only shared ones.
-- **Scope: sites.** The extension has no host access at install time
-  (`optional_host_permissions`, nothing in `host_permissions`). Every page tool checks
-  that the user allowed the tab's site (`chrome.permissions.request`, which needs a
-  click). When the agent hits an unallowed site the call fails with "ask the user",
-  the badge shows `!`, and the side panel lists the site with Allow and Deny. Deny is
-  remembered until the browser restarts (Settings › Sites; Forget undoes it) and the
-  agent is told not to ask again.
-  *Trade-off:* asking per site costs the user a click for each new site, and the
-  `debugger` permission could technically reach any page anyway. We still chose
-  runtime grants because the allow list is then enforced by Chrome for
-  `chrome.scripting` and by our code for CDP, the user can see and revoke it, and an
-  install-time `<all_urls>` grant would silently cover every signed-in site.
+- **Scope: sites.** The extension asks for `http://*/*` and `https://*/*` at install
+  time. A user who narrows Chrome's "Site access" gets the per-site flow instead: the
+  call fails with "ask the user", the badge shows `!`, and the side panel lists the site
+  with Allow and Deny.
 - **Never:** `chrome://`, `edge://`, extension pages, `file:`, `data:`, `javascript:`
   URLs, the Chrome Web Store, or typing into password fields (`type=password` or a
   password `autocomplete`); typing is also refused when focus is inside a frame, where
   the extension cannot check.
-- **Approval.** Tools that act (open, close, activate, navigate, click, type, press,
-  evaluate, batch) are registered with `read_only: false`: the daemon asks the user
-  first under the `ask` preset, refuses them in `read_only` sessions and runs them
-  under `full_access` (verified in a real browser by `tests/browser/run.mjs`).
+- **Approval.** In the panel's own chats acting on pages is not asked about, by the
+  user's choice: a page that talks the model into something can therefore act on any
+  signed-in site in a shared tab. Commands and file changes on the computer still ask.
+  Other sessions follow their preset: `ask` asks, `read_only` refuses, `full_access`
+  runs.
 - **Stop.** "Stop agent control" in the side panel detaches the debugger from every tab,
   aborts calls in flight, refuses new ones, and re-registers the provider with an
   empty tool list so the model stops seeing the tools. Resume restores them.

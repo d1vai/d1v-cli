@@ -196,7 +196,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "L’agent ne peut lire et agir que sur ces sites, et seulement dans les onglets partagés.",
+    "message": "L’agent travaille dans les onglets partagés de ces sites.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -332,7 +332,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "Uniquement les sites que vous avez autorisés. S’il a besoin d’un nouveau site, il vous le demande, et vous pouvez révoquer un site à tout moment.",
+    "message": "D1V agit sur tout site dans les onglets partagés. Le réglage « Accès aux sites » de Chrome permet de le restreindre.",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -340,7 +340,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "Les actions qui modifient quelque chose (clic, saisie, navigation, exécution de script) passent d’abord par les règles d’approbation de D1V.",
+    "message": "Dans le panneau latéral, les actions sur les pages s’exécutent sans confirmation. Lancer des commandes ou modifier des fichiers sur l’ordinateur reste soumis à confirmation. Ailleurs, les règles d’approbation de D1V s’appliquent.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -372,7 +372,7 @@
     "message": "État du navigateur"
   },
   "chatPlaceholder": {
-    "message": "Écrivez à D1V…"
+    "message": "Comment puis-je vous aider ?"
   },
   "send": {
     "message": "Envoyer"
@@ -401,11 +401,8 @@
   "modelUnavailable": {
     "message": "{name} (indisponible)"
   },
-  "welcomeTitle": {
-    "message": "Posez une question sur cette page"
-  },
   "welcomeHelp": {
-    "message": "L’agent peut lire et agir dans l’onglet partagé, sur les sites autorisés. Il demande avant d’agir."
+    "message": "Je peux lire et utiliser les pages de ce navigateur."
   },
   "addTab": {
     "message": "Onglet actuel"
@@ -425,44 +422,11 @@
   "approvalTitle": {
     "message": "Autoriser cette action ?"
   },
-  "approvalSite": {
-    "message": "Site :"
-  },
-  "approvalSiteUnknown": {
-    "message": "inconnu"
-  },
   "allowOnce": {
     "message": "Autoriser une fois"
   },
   "approvalExpired": {
     "message": "Cette demande n’attend plus de réponse."
-  },
-  "actionClick": {
-    "message": "Cliquer"
-  },
-  "actionType": {
-    "message": "Saisir du texte"
-  },
-  "actionKey": {
-    "message": "Appuyer sur une touche"
-  },
-  "actionNavigate": {
-    "message": "Aller à une page"
-  },
-  "actionOpen": {
-    "message": "Ouvrir un onglet"
-  },
-  "actionClose": {
-    "message": "Fermer un onglet"
-  },
-  "actionActivate": {
-    "message": "Changer d’onglet"
-  },
-  "actionScript": {
-    "message": "Exécuter du JavaScript"
-  },
-  "actionBatch": {
-    "message": "Plusieurs actions"
   },
   "turnInterrupted": {
     "message": "Arrêté."
@@ -514,5 +478,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} caractères (masqués)"
+  },
+  "attachFiles": {
+    "message": "Ajouter des fichiers"
+  },
+  "removeFile": {
+    "message": "Retirer le fichier"
+  },
+  "fileTooBig": {
+    "message": "{name} est trop volumineux (10 Mo maximum par fichier)"
+  },
+  "tooManyFiles": {
+    "message": "10 fichiers au maximum par message"
+  },
+  "steerPlaceholder": {
+    "message": "Orientez l’agent, {key} pour mettre en file"
+  },
+  "steering": {
+    "message": "Envoi…"
+  },
+  "sendNow": {
+    "message": "Envoyer maintenant"
   }
 }

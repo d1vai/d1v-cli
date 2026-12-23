@@ -196,7 +196,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "O agente só pode ler e agir nestes sites, e só em guias compartilhadas.",
+    "message": "O agente trabalha em guias compartilhadas destes sites.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -332,7 +332,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "Somente sites que você permitiu. Quando precisa de um site novo, ele pergunta, e você pode revogar qualquer site a qualquer momento.",
+    "message": "O D1V trabalha em qualquer site nas guias compartilhadas. A opção “Acesso ao site” do Chrome permite restringir.",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -340,7 +340,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "Ações que alteram algo (clicar, digitar, navegar, executar scripts) passam primeiro pelas regras de aprovação do D1V.",
+    "message": "No painel lateral, ações nas páginas são executadas sem perguntar. Executar comandos ou alterar arquivos no computador ainda pergunta. Fora dele valem as regras de aprovação do D1V.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -372,7 +372,7 @@
     "message": "Status do navegador"
   },
   "chatPlaceholder": {
-    "message": "Mensagem para o D1V…"
+    "message": "Como posso ajudar hoje?"
   },
   "send": {
     "message": "Enviar"
@@ -401,11 +401,8 @@
   "modelUnavailable": {
     "message": "{name} (indisponível)"
   },
-  "welcomeTitle": {
-    "message": "Pergunte sobre esta página"
-  },
   "welcomeHelp": {
-    "message": "O agente pode ler e agir na aba que você compartilhar, nos sites permitidos. Ele pergunta antes de agir."
+    "message": "Posso ler e usar as páginas deste navegador."
   },
   "addTab": {
     "message": "Aba atual"
@@ -425,44 +422,11 @@
   "approvalTitle": {
     "message": "Permitir esta ação?"
   },
-  "approvalSite": {
-    "message": "Site:"
-  },
-  "approvalSiteUnknown": {
-    "message": "desconhecido"
-  },
   "allowOnce": {
     "message": "Permitir uma vez"
   },
   "approvalExpired": {
     "message": "Essa solicitação não está mais pendente."
-  },
-  "actionClick": {
-    "message": "Clicar"
-  },
-  "actionType": {
-    "message": "Digitar texto"
-  },
-  "actionKey": {
-    "message": "Pressionar tecla"
-  },
-  "actionNavigate": {
-    "message": "Ir para uma página"
-  },
-  "actionOpen": {
-    "message": "Abrir uma aba"
-  },
-  "actionClose": {
-    "message": "Fechar uma aba"
-  },
-  "actionActivate": {
-    "message": "Trocar de aba"
-  },
-  "actionScript": {
-    "message": "Executar JavaScript"
-  },
-  "actionBatch": {
-    "message": "Várias ações"
   },
   "turnInterrupted": {
     "message": "Interrompido."
@@ -514,5 +478,26 @@
   },
   "hiddenChars_other": {
     "message": "{count} caracteres (ocultos)"
+  },
+  "attachFiles": {
+    "message": "Adicionar arquivos"
+  },
+  "removeFile": {
+    "message": "Remover arquivo"
+  },
+  "fileTooBig": {
+    "message": "{name} é grande demais (máximo de 10 MB por arquivo)"
+  },
+  "tooManyFiles": {
+    "message": "No máximo 10 arquivos por mensagem"
+  },
+  "steerPlaceholder": {
+    "message": "Redirecione o agente, {key} para colocar na fila"
+  },
+  "steering": {
+    "message": "Enviando…"
+  },
+  "sendNow": {
+    "message": "Enviar agora"
   }
 }

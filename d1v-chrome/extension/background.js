@@ -14,7 +14,7 @@ const MAX_MESSAGE_BYTES = 48 * 1024 * 1024; // Chrome's limit towards the host i
 const CHUNK_CHARS = 8 * 1024 * 1024;
 // What the side panel's chat may ask the bridge (which checks the same list and only
 // serves the panel's own sessions).
-const CHAT_METHODS = new Set(['models', 'sessions', 'create', 'open', 'send', 'interrupt', 'approve', 'unqueue']);
+const CHAT_METHODS = new Set(['models', 'sessions', 'create', 'open', 'send', 'interrupt', 'approve', 'unqueue', 'promote']);
 const CHAT_TIMEOUT_MS = 70000;
 
 const state = {

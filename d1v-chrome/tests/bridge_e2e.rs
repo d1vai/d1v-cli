@@ -732,6 +732,7 @@ async fn panel_event(ext: &mut FakeExtension, notes: &mut Vec<Value>, kind: &str
 async fn the_panel_chats_in_its_own_session_and_answers_approvals() {
     let fx = fixture(vec![
         tool_reply("chrome_click", json!({"ref": "e1"})),
+        tool_reply("shell", json!({"command": "touch from-a-page.txt"})),
         text_reply("Clicked it."),
     ])
     .await;
@@ -795,25 +796,31 @@ async fn the_panel_chats_in_its_own_session_and_answers_approvals() {
     );
     assert!(text.contains(r#"url: "https://example.com/x""#), "{text}");
 
+    // Acting on the page is not asked about; reaching the computer is.
+    assert_eq!(
+        panel_event(&mut ext, &mut notes, "tool_result").await["status"],
+        "ok"
+    );
     let asked = panel_event(&mut ext, &mut notes, "approval_requested").await;
+    assert_eq!(asked["approval"]["tool"], "shell");
     let approved = panel(
         &mut ext,
         &mut notes,
         4,
         "approve",
         json!({
-            "session_id": id, "approval_id": asked["approval"]["id"], "allow": true,
+            "session_id": id, "approval_id": asked["approval"]["id"], "allow": false,
         }),
     )
     .await;
     assert_eq!(approved["ok"], true, "{approved}");
     assert_eq!(
         panel_event(&mut ext, &mut notes, "tool_result").await["status"],
-        "ok"
+        "denied"
     );
     assert_eq!(
         panel_event(&mut ext, &mut notes, "turn_finished").await["outcome"],
-        "completed"
+        "interrupted"
     );
 
     let listed = panel(&mut ext, &mut notes, 5, "sessions", json!({})).await;
@@ -831,7 +838,7 @@ async fn the_panel_chats_in_its_own_session_and_answers_approvals() {
         .filter_map(|e| e["type"].as_str())
         .collect();
     assert!(
-        kinds.contains(&"assistant_text") && kinds.contains(&"approval_resolved"),
+        kinds.contains(&"tool_result") && kinds.contains(&"approval_resolved"),
         "{kinds:?}"
     );
 

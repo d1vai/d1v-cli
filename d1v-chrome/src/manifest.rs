@@ -750,9 +750,10 @@ mod tests {
         ] {
             assert!(permissions.contains(&needed), "{needed}");
         }
-        assert!(
-            manifest.get("host_permissions").is_none(),
-            "no host access up front"
+        assert_eq!(
+            manifest["host_permissions"],
+            json!(["http://*/*", "https://*/*"]),
+            "web pages, not files or other schemes"
         );
         assert!(!include_str!("../extension/manifest.json").contains("<all_urls>"));
     }

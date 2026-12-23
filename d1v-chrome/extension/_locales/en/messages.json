@@ -192,7 +192,7 @@
     "description": "Section title."
   },
   "sitesHelp": {
-    "message": "The agent can read and act only on these sites, and only in shared tabs.",
+    "message": "The agent works in shared tabs on these sites.",
     "description": "Explains the allow list."
   },
   "noAllowedSites": {
@@ -328,7 +328,7 @@
     "description": "Threat model point."
   },
   "aboutSites": {
-    "message": "Only sites you allowed. When it needs a new site it asks, and you can revoke a site at any time.",
+    "message": "D1V works on any website in the tabs shared with it. Chrome’s “Site access” setting can narrow this.",
     "description": "Threat model point."
   },
   "aboutNever": {
@@ -336,7 +336,7 @@
     "description": "Threat model point."
   },
   "aboutApproval": {
-    "message": "Actions that change something (clicking, typing, navigating, running script) go through D1V’s approval rules first.",
+    "message": "In the side panel, actions on pages run without asking. Running commands or changing files on your computer still asks. Elsewhere, D1V’s approval rules apply.",
     "description": "Threat model point."
   },
   "aboutStop": {
@@ -372,7 +372,7 @@
     "description": "Side panel chat."
   },
   "chatPlaceholder": {
-    "message": "Message D1V…",
+    "message": "How can I help you today?",
     "description": "Side panel chat."
   },
   "send": {
@@ -411,12 +411,8 @@
     "message": "{name} (unavailable)",
     "description": "Side panel chat."
   },
-  "welcomeTitle": {
-    "message": "Ask about this page",
-    "description": "Side panel chat."
-  },
   "welcomeHelp": {
-    "message": "The agent can read and act in the tab you share, on sites you allow. It asks before it acts.",
+    "message": "I can read and act on the pages in this browser.",
     "description": "Side panel chat."
   },
   "addTab": {
@@ -443,56 +439,12 @@
     "message": "Allow this action?",
     "description": "Side panel chat."
   },
-  "approvalSite": {
-    "message": "Site:",
-    "description": "Side panel chat."
-  },
-  "approvalSiteUnknown": {
-    "message": "unknown",
-    "description": "Side panel chat."
-  },
   "allowOnce": {
     "message": "Allow once",
     "description": "Side panel chat."
   },
   "approvalExpired": {
     "message": "That request is no longer waiting.",
-    "description": "Side panel chat."
-  },
-  "actionClick": {
-    "message": "Click",
-    "description": "Side panel chat."
-  },
-  "actionType": {
-    "message": "Type text",
-    "description": "Side panel chat."
-  },
-  "actionKey": {
-    "message": "Press a key",
-    "description": "Side panel chat."
-  },
-  "actionNavigate": {
-    "message": "Go to a page",
-    "description": "Side panel chat."
-  },
-  "actionOpen": {
-    "message": "Open a tab",
-    "description": "Side panel chat."
-  },
-  "actionClose": {
-    "message": "Close a tab",
-    "description": "Side panel chat."
-  },
-  "actionActivate": {
-    "message": "Switch tab",
-    "description": "Side panel chat."
-  },
-  "actionScript": {
-    "message": "Run JavaScript",
-    "description": "Side panel chat."
-  },
-  "actionBatch": {
-    "message": "Several actions",
     "description": "Side panel chat."
   },
   "turnInterrupted": {
@@ -554,5 +506,33 @@
   "hiddenChars_other": {
     "message": "{count} characters (hidden)",
     "description": "Side panel chat."
+  },
+  "attachFiles": {
+    "message": "Add files",
+    "description": "Side panel text."
+  },
+  "removeFile": {
+    "message": "Remove file",
+    "description": "Side panel text."
+  },
+  "fileTooBig": {
+    "message": "{name} is too large (at most 10 MB a file)",
+    "description": "Side panel text."
+  },
+  "tooManyFiles": {
+    "message": "At most 10 files in one message",
+    "description": "Side panel text."
+  },
+  "steerPlaceholder": {
+    "message": "Steer the agent, {key} to queue",
+    "description": "Side panel text."
+  },
+  "steering": {
+    "message": "Sending…",
+    "description": "Side panel text."
+  },
+  "sendNow": {
+    "message": "Send now",
+    "description": "Side panel text."
   }
 }
