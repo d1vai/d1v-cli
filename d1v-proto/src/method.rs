@@ -33,6 +33,11 @@ pub mod methods {
     pub const GRANTS_LIST: &str = "grants.list";
     pub const GRANTS_REVOKE: &str = "grants.revoke";
     pub const PROVIDERS_REGISTER: &str = "providers.register";
+    /// Params: `{}`; result: [`crate::ChromeStatus`].
+    pub const CHROME_STATUS: &str = "chrome.status";
+    /// Registers the native messaging host and makes the extension available.
+    /// Params: [`crate::ChromeConnectParams`]; result: [`crate::ChromeStatus`].
+    pub const CHROME_CONNECT: &str = "chrome.connect";
     pub const ACCOUNT_SWITCH: &str = "account.switch";
     pub const USAGE_LIST: &str = "usage.list";
     pub const MODELS_LIST: &str = "models.list";
@@ -806,4 +811,33 @@ pub struct ImportOutcome {
     pub messages: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// A browser D1V knows how to connect.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChromeBrowser {
+    pub id: String,
+    pub name: String,
+    /// It has been run on this machine.
+    pub installed: bool,
+    /// The native messaging host is registered with it and works.
+    pub registered: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChromeStatus {
+    pub browsers: Vec<ChromeBrowser>,
+    /// The browsers connected now, by name.
+    pub connected: Vec<String>,
+    /// The extension's Web Store page, once it is published.
+    pub store_url: Option<String>,
+    /// Until then: the folder to load unpacked, once `chrome.connect` has written it.
+    pub extension_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChromeConnectParams {
+    /// A [`ChromeBrowser::id`]; absent or null means every installed browser.
+    #[serde(default)]
+    pub browser: Option<String>,
 }

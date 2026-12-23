@@ -12,26 +12,27 @@ use d1v_core::{
     TaskFilter, new_id, now_ms,
 };
 use d1v_proto::{
-    AccountSetDefaultEnvParams, ApprovalsRespondParams, CommandsExpandParams, CommandsExpandResult,
-    CommandsListParams, CommandsListResult, Delivery, EnvMergeParams, EnvStatusParams,
-    EventsListParams, EventsListResult, EventsSubscribeParams, EventsSubscribeResult,
-    FilesSearchParams, GrantsListResult, GrantsRevokeParams, HelloParams, HelloResult,
-    ImportOutcome, ImportScanParams, ImportScanResult, ImportSource, ImportStatus, InboxEntry,
-    InboxItemRef, InboxListResult, MessageSource, Millis, ModelsListParams, PROTOCOL_VERSION,
-    PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams, ProvidersSaveParams,
-    ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef, SessionState,
-    SessionsCreateParams, SessionsForkParams, SessionsGetResult, SessionsImportParams,
-    SessionsImportResult, SessionsListParams, SessionsListResult, SessionsRewindParams,
-    SessionsRewindPreviewParams, SessionsRewindPreviewResult, SessionsRewindResult,
-    SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef, TasksListParams,
-    TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods, notifications,
+    AccountSetDefaultEnvParams, ApprovalsRespondParams, ChromeConnectParams, CommandsExpandParams,
+    CommandsExpandResult, CommandsListParams, CommandsListResult, Delivery, EnvMergeParams,
+    EnvStatusParams, EventsListParams, EventsListResult, EventsSubscribeParams,
+    EventsSubscribeResult, FilesSearchParams, GrantsListResult, GrantsRevokeParams, HelloParams,
+    HelloResult, ImportOutcome, ImportScanParams, ImportScanResult, ImportSource, ImportStatus,
+    InboxEntry, InboxItemRef, InboxListResult, MessageSource, Millis, ModelsListParams,
+    PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams,
+    ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef,
+    SessionState, SessionsCreateParams, SessionsForkParams, SessionsGetResult,
+    SessionsImportParams, SessionsImportResult, SessionsListParams, SessionsListResult,
+    SessionsRewindParams, SessionsRewindPreviewParams, SessionsRewindPreviewResult,
+    SessionsRewindResult, SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef,
+    TasksListParams, TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods,
+    notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
     approvals::Approvals,
-    attachments, commands, env,
+    attachments, chrome, commands, env,
     external::Externals,
     files::FileIndex,
     hub::Conn,
@@ -148,6 +149,8 @@ const DISPATCHED: &[&str] = &[
     methods::GRANTS_LIST,
     methods::GRANTS_REVOKE,
     methods::PROVIDERS_REGISTER,
+    methods::CHROME_STATUS,
+    methods::CHROME_CONNECT,
     methods::ACCOUNT_SWITCH,
     methods::USAGE_LIST,
     methods::MODELS_LIST,
@@ -190,6 +193,12 @@ pub fn dispatched_methods() -> Vec<String> {
 }
 
 impl Rpc {
+    fn chrome(&self) -> Result<chrome::Chrome> {
+        let home = self.user_home.clone();
+        let home = home.ok_or_else(|| CoreError::Unavailable("no home folder".into()))?;
+        Ok(chrome::Chrome::new(home, self.paths.root.clone()))
+    }
+
     /// Where session worktrees live: `<local root>/worktrees`.
     /// Resolved through symlinks (`/var` → `/private/var`) once it exists, so session
     /// directories are the paths tools and git report.
@@ -665,6 +674,23 @@ impl Rpc {
                 let params: ProvidersRegisterParams = parse(params)?;
                 self.externals.register(conn.id, params);
                 reply(json!({}))
+            }
+            methods::CHROME_STATUS => {
+                let chrome = self.chrome()?;
+                let connected = self.externals.instances(chrome::PROVIDER);
+                reply(blocking(move || Ok(chrome.status(connected))).await?)
+            }
+            methods::CHROME_CONNECT => {
+                let params: ChromeConnectParams = parse(params)?;
+                let chrome = self.chrome()?;
+                let externals = self.externals.clone();
+                reply(
+                    blocking(move || {
+                        chrome.connect(params.browser.as_deref())?;
+                        Ok(chrome.status(externals.instances(chrome::PROVIDER)))
+                    })
+                    .await?,
+                )
             }
             methods::ACCOUNT_SWITCH => {
                 let target = format!("agent:{}", params["id"].as_str().unwrap_or_default());

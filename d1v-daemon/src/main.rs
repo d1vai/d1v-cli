@@ -1,4 +1,4 @@
-//! `d1vd`: runs the daemon until it is asked to stop. Four flags, as the first argument,
+//! `d1vd`: runs the daemon until it is asked to stop. Five flags, as the first argument,
 //! do something else and exit; any other arguments are ignored, as they always were:
 //!
 //! - `--version`: prints `d1vd <version>` and exits 0 without reading or creating the
@@ -7,6 +7,8 @@
 //!   named pipe) for the root `D1V_LOCAL_HOME` or the default.
 //! - `--stop`: Windows only, asks the daemon on that root to stop and waits for it.
 //! - `--agent-tools <file>`: serves D1V's own tools to the agent that started it.
+//! - `--chrome-bridge <origin>`: the native messaging host Chrome starts for the D1V
+//!   extension. It talks to the running daemon.
 //!
 //! Windows: the daemon refuses to run elevated (as administrator) unless
 //! `--allow-elevated` is given anywhere on the command line. Every command the agent
@@ -28,6 +30,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Some("--stop") => return stop().await,
         Some(d1v_daemon::AGENT_TOOLS_FLAG) => d1v_daemon::serve_agent_tools().await,
+        Some(d1v_daemon::CHROME_BRIDGE_FLAG) => {
+            d1v_daemon::serve_chrome_bridge(std::env::args().nth(2)).await
+        }
         _ => {}
     }
     #[cfg(windows)]

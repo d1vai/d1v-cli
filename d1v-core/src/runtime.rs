@@ -210,4 +210,10 @@ pub trait ModelResolver: Send + Sync {
 pub trait ExternalTools: Send + Sync {
     fn descriptors(&self) -> Vec<ToolDescriptor>;
     async fn call(&self, call: ProviderCall) -> Result<ProviderResult>;
+
+    /// Whether a browser of the user's is connected. Only an implementation that can
+    /// connect one says no; the model is then offered `connect_browser`.
+    fn browser_connected(&self) -> bool {
+        true
+    }
 }

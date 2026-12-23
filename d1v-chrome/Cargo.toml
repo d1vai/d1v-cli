@@ -15,12 +15,14 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time"] }
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 
 [dev-dependencies]
-d1v-daemon.workspace = true
+# By path only: d1v-daemon depends on this crate, so publishing must not ask for it.
+d1v-daemon = { path = "../d1v-daemon" }
 base64 = "0.22"
 sha2 = "0.11"
 tempfile = "3"

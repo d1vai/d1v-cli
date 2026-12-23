@@ -318,12 +318,17 @@ pub struct FakeExternal {
     pub calls: Mutex<Vec<ProviderCall>>,
     /// Base64 data and MIME type returned with every result, when set.
     pub image: Mutex<Option<(String, String)>>,
+    /// Set for a daemon that could connect a browser and has none.
+    pub no_browser: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl ExternalTools for FakeExternal {
     fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.tools.clone()
+    }
+    fn browser_connected(&self) -> bool {
+        !self.no_browser.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn call(&self, call: ProviderCall) -> Result<ProviderResult> {
         let output = format!("external {}", call.tool);
@@ -751,6 +756,7 @@ impl Harness {
             tools: external,
             calls: Mutex::new(Vec::new()),
             image: Mutex::new(None),
+            no_browser: Default::default(),
         });
         let services = Services {
             store: store.clone(),

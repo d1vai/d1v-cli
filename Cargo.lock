@@ -1000,6 +1000,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
 ]
 
@@ -1089,6 +1090,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "d1v-agent",
+ "d1v-chrome",
  "d1v-core",
  "d1v-proto",
  "d1v-store",

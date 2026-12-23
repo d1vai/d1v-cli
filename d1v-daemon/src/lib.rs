@@ -6,6 +6,7 @@ mod acp_common;
 mod agent_tools;
 pub mod approvals;
 pub mod attachments;
+mod chrome;
 mod claude_code;
 mod codebuddy;
 mod codex;
@@ -33,6 +34,10 @@ pub mod worktree;
 mod zcode;
 
 pub use agent_tools::{FLAG as AGENT_TOOLS_FLAG, serve as serve_agent_tools};
+/// The first argument that makes `d1vd` the native messaging host of the D1V extension,
+/// and what then runs it.
+pub const CHROME_BRIDGE_FLAG: &str = d1v_chrome::manifest::D1VD_HOST_ARGS[0];
+pub use d1v_chrome::host::serve as serve_chrome_bridge;
 /// The transport clients use to reach the daemon (`connect`, the endpoint halves).
 pub use d1v_core::ipc;
 

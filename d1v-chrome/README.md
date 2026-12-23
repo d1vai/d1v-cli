@@ -4,17 +4,45 @@ The D1V workbench does not embed a browser. Agents use the user's own Chrome, wi
 the user's signed-in profile, through the D1V extension:
 
 ```
-d1vd (daemon) ⇄ Unix socket ⇄ d1v daemon chrome-bridge ⇄ native messaging ⇄ D1V extension (MV3)
+d1vd (daemon) ⇄ Unix socket ⇄ d1vd --chrome-bridge ⇄ native messaging ⇄ D1V extension (MV3)
 ```
 
 Chrome refuses `--remote-debugging-port` on the default profile, so the extension is
-the only way in. Chrome starts the bridge (a native messaging host) when the extension
+the only way in. Chrome starts the bridge (a native messaging host: `d1vd
+--chrome-bridge`, or `d1v daemon chrome-bridge`, the same code) when the extension
 connects. The bridge says `hello` to the daemon as client `chrome`, registers the
 `chrome_*` tools with `providers.register` (provider `chrome`), and forwards every
 `provider.call` to the extension. Closing Chrome closes the bridge's stdin and the
 bridge exits; the daemon then drops the provider with the connection.
 
-## Install
+## One-click connect
+
+The app does not need the CLI. Its daemon answers two methods:
+
+- `chrome.status` `{}` → `{browsers: [{id, name, installed, registered}], connected:
+  [name], store_url, extension_path}`.
+- `chrome.connect` `{browser: id | null}` → the same. It registers the running `d1vd` as
+  the native messaging host of that browser, or of every installed one. While the
+  extension is not in the Web Store (`store_url` is null) it also writes the copy built
+  into the binary to `<local home>/chrome/extension` and returns that folder as
+  `extension_path`, to load unpacked. The app opens the URL or the folder.
+
+While no browser is connected, models are offered `connect_browser`. It runs nothing;
+its result carries the detail `{"connect_browser": true}`, from which the app draws a
+"Connect browser" card.
+
+## Web Store release
+
+1. `python3 scripts/package-chrome-extension.py` writes
+   `target/d1v-chrome-extension-<version>.zip`, without the manifest's `key`.
+2. Upload it. The store assigns the listing a **new id**, different from the unpacked
+   one.
+3. Add that id to the allowed ids, or the installed extension cannot start the bridge:
+   both `manifest::allowed_origins` and `origin_allowed` in `src/manifest.rs` must
+   accept it next to `EXTENSION_ID`. Then set `STORE_URL` in
+   `d1v-daemon/src/chrome.rs`.
+
+## Install from the CLI
 
 1. Build or install `d1v`, then register the host with your browsers:
 
@@ -33,8 +61,7 @@ bridge exits; the daemon then drops the provider with the connection.
    `d1v-chrome/extension`. The manifest carries a fixed public `key`, so the unpacked
    id is always `pmgjgahooincifekbjadabibajipjdnc`, the only origin the host manifest
    allows. (The private half of that key pair was discarded; it is never needed for an
-   unpacked extension. A Web Store release gets its own id: add it with
-   `d1v daemon chrome install --extension-id <id>` and to `EXTENSION_ID`.)
+   unpacked extension. A Web Store release gets its own id, see above.)
 
 3. Start the daemon (the D1V app, or `d1v daemon run`). Click the toolbar icon: it
    opens the D1V side panel (there is no popup), which shows the bridge and daemon

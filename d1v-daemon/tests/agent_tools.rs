@@ -155,8 +155,11 @@ fn a_call_is_asked_once_recorded_once_and_ends_with_the_turn() {
     let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&path).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
 
-    // There is no other session and no client with tools.
-    assert_eq!(mcp.names(), ["task_start", "task_output", "task_stop"]);
+    // There is no other session, no client with tools and so no browser.
+    assert_eq!(
+        mcp.names(),
+        ["task_start", "task_output", "task_stop", "connect_browser"]
+    );
     mcp.ask("task_start", arguments);
     let asked = world.wait("approval_requested", 1);
     let approval = &asked[0]["approval"];
@@ -239,14 +242,42 @@ fn a_refusal_ends_the_turn_and_a_dropped_call_takes_its_question_back() {
 }
 
 #[test]
+fn connect_browser_leaves_a_card_for_the_app() {
+    let mut world = World::new();
+    world.create("read_only");
+    let mut mcp = started(
+        &mut world,
+        &format!("{}{HOLD}{ENDED}", step("connect_browser", json!({}))),
+    );
+    assert_eq!(mcp.names(), ["connect_browser"]);
+    mcp.ask("connect_browser", json!({}));
+    assert!(text(&mcp.read()).contains("Connect browser"));
+    go(&world);
+    sleep(Duration::from_millis(300));
+    go(&world);
+    world.wait("turn_finished", 1);
+    assert!(world.of("approval_requested").is_empty());
+    assert_eq!(world.of("tool_call")[0]["name"], "connect_browser");
+    assert_eq!(
+        world.of("tool_result")[0]["detail"],
+        json!({"connect_browser": true})
+    );
+}
+
+#[test]
 fn a_read_only_session_gets_what_only_looks_or_nothing() {
     let mut world = World::new();
     world.create("read_only");
+    let mut app = world.connect();
+    // With a browser connected there is nothing left to offer.
+    app.call(
+        "providers.register",
+        json!({"provider":"chrome","tools":[]}),
+    );
     world.turn("");
     assert_eq!(world.servers(), Vec::<Value>::new());
 
     // A client brings its tools, and there is another session to talk to.
-    let mut app = world.connect();
     let tool = |name: &str, read_only: bool| {
         json!({"name":name,"description":name,"read_only":read_only,
             "parameters":{"type":"object","properties":{"url":{"type":"string"}}}})
