@@ -2874,3 +2874,82 @@ async fn a_long_session_opens_at_its_latest_turns_and_pages_back_by_turn() {
     assert_eq!(none["from_seq"], 1);
     assert_eq!(none["has_earlier"], false);
 }
+
+/// The run of a schedule, once it is no longer running.
+async fn finished_run(client: &mut Client) -> Value {
+    for _ in 0..200 {
+        let list = client.call("schedules.list", json!({})).await.unwrap();
+        let run = list["schedules"][0]["runs"][0].clone();
+        if run["status"] != "running" {
+            return run;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the run did not finish");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scheduled_run_refuses_what_its_preset_does_not_cover_instead_of_asking() {
+    let mut fx = fixture(vec![
+        tool_reply("shell", json!({"command": "echo hello > out.txt"})),
+        text_reply("I could not write it."),
+        tool_reply("shell", json!({"command": "echo hello > out.txt"})),
+        text_reply("Done."),
+    ])
+    .await;
+    let mut spec = json!({
+        "name": "Nightly check", "prompt": "write the file", "cwd": fx.project,
+        "preset": "ask", "enabled": true,
+        "rule": {"kind": "daily", "hour": 9, "minute": 0},
+    });
+    let refused = fx.client.call("schedules.save", spec.clone()).await;
+    assert!(refused.is_err(), "nobody would be there to answer");
+    spec["preset"] = json!("accept_edits");
+    let saved = fx.client.call("schedules.save", spec).await.unwrap();
+    assert!(saved["next_run_at"].as_i64().unwrap() > 0);
+
+    // The client is listening, and still is not asked.
+    fx.client.call("events.subscribe", json!({})).await.unwrap();
+    let run = fx
+        .client
+        .call("schedules.run", json!({"id": saved["id"]}))
+        .await
+        .unwrap();
+    let id = run["session_id"].as_str().unwrap().to_string();
+    let run = finished_run(&mut fx.client).await;
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["denied"], 1, "{run}");
+    assert!(!fx.project.join("out.txt").exists());
+
+    let session = fx
+        .client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap();
+    assert_eq!(session["session"]["title"], "Nightly check");
+    assert_eq!(session["session"]["emoji"], "⏰");
+
+    // Once the user writes to it, it asks again.
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": id, "text": "try again"}),
+        )
+        .await
+        .unwrap();
+    let asked = loop {
+        let asked = fx.client.event("approval_requested").await;
+        let answered = fx
+            .client
+            .call(
+                "approvals.respond",
+                json!({"session_id": id, "approval_id": asked["approval"]["id"], "decision": "allow_once"}),
+            )
+            .await
+            .unwrap();
+        if answered["status"] != "already_answered" {
+            break asked;
+        }
+    };
+    assert_eq!(asked["approval"]["tool"], "shell");
+}

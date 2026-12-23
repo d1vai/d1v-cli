@@ -23,6 +23,10 @@ pub mod methods {
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     pub const EVENTS_LIST: &str = "events.list";
     pub const APPROVALS_RESPOND: &str = "approvals.respond";
+    pub const SCHEDULES_LIST: &str = "schedules.list";
+    pub const SCHEDULES_SAVE: &str = "schedules.save";
+    pub const SCHEDULES_DELETE: &str = "schedules.delete";
+    pub const SCHEDULES_RUN: &str = "schedules.run";
     pub const TASKS_LIST: &str = "tasks.list";
     pub const TASKS_GET: &str = "tasks.get";
     pub const TASKS_STOP: &str = "tasks.stop";
@@ -92,6 +96,7 @@ pub mod methods {
 }
 
 pub mod notifications {
+    pub const SCHEDULES_CHANGED: &str = "schedules.changed";
     /// Params: [`crate::Event`].
     pub const EVENT: &str = "event";
     /// Params: [`crate::StreamDelta`].

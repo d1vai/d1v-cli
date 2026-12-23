@@ -181,6 +181,15 @@ impl Hub {
         }
     }
 
+    /// To every client that said hello.
+    pub fn broadcast(&self, method: &str, params: &impl serde::Serialize) {
+        self.each(|conn| {
+            if conn.said_hello() {
+                conn.notify(method, params);
+            }
+        });
+    }
+
     /// True when at least one client that can show an approval is listening to the session.
     pub fn can_ask(&self, session_id: &str) -> bool {
         let mut found = false;

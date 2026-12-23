@@ -24,6 +24,7 @@ mod opencode;
 pub mod restore;
 pub mod rpc;
 pub mod runner;
+mod schedules;
 pub mod server;
 mod sys;
 pub mod titles;
@@ -270,6 +271,15 @@ impl Daemon {
         let _ = waker.0.set(Arc::downgrade(&runner));
         runner.resume_pending();
 
+        let stop = CancellationToken::new();
+        let schedules = schedules::Schedules::new(
+            &paths,
+            services.clone(),
+            hub.clone(),
+            approvals.clone(),
+            runner.clone(),
+        );
+
         let rpc = Arc::new(Rpc {
             services,
             approvals,
@@ -282,9 +292,10 @@ impl Daemon {
             user_home: config.user_home.clone(),
             mcp,
             agent_tools,
+            schedules: schedules.clone(),
         });
         let listener = server::bind(&paths.endpoint())?;
-        let stop = CancellationToken::new();
+        tokio::spawn(schedules.keep(stop.clone()));
         let server = tokio::spawn(server::serve(listener, hub, rpc, stop.clone()));
         tracing::info!(endpoint = %paths.endpoint().display(), "d1vd is listening");
         Ok(Self {

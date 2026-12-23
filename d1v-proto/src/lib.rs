@@ -11,6 +11,7 @@ pub mod mcp;
 pub mod method;
 pub mod rewind;
 pub mod rpc;
+pub mod schedule;
 pub mod session;
 pub mod task;
 
@@ -21,6 +22,7 @@ pub use mcp::*;
 pub use method::*;
 pub use rewind::*;
 pub use rpc::*;
+pub use schedule::*;
 pub use session::*;
 pub use task::*;
 

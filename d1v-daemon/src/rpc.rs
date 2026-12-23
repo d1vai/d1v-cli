@@ -19,13 +19,13 @@ use d1v_proto::{
     HelloResult, ImportOutcome, ImportScanParams, ImportScanResult, ImportSource, ImportStatus,
     InboxEntry, InboxItemRef, InboxListResult, MessageSource, Millis, ModelsListParams,
     PROTOCOL_VERSION, PermissionPreset, ProvidersRegisterParams, ProvidersRemoveParams,
-    ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams, SessionInfo, SessionRef,
-    SessionState, SessionsCreateParams, SessionsForkParams, SessionsGetResult,
-    SessionsImportParams, SessionsImportResult, SessionsListParams, SessionsListResult,
-    SessionsRewindParams, SessionsRewindPreviewParams, SessionsRewindPreviewResult,
-    SessionsRewindResult, SessionsSendParams, SessionsSideParams, SessionsUpdateParams, TaskRef,
-    TasksListParams, TasksListResult, TasksPinParams, TasksTailParams, TitleSource, methods,
-    notifications,
+    ProvidersSaveParams, ProvidersSaveResult, ProvidersTestParams, ScheduleRef,
+    SchedulesSaveParams, SessionInfo, SessionRef, SessionState, SessionsCreateParams,
+    SessionsForkParams, SessionsGetResult, SessionsImportParams, SessionsImportResult,
+    SessionsListParams, SessionsListResult, SessionsRewindParams, SessionsRewindPreviewParams,
+    SessionsRewindPreviewResult, SessionsRewindResult, SessionsSendParams, SessionsSideParams,
+    SessionsUpdateParams, TaskRef, TasksListParams, TasksListResult, TasksPinParams,
+    TasksTailParams, TitleSource, methods, notifications,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -116,6 +116,7 @@ pub struct Rpc {
     /// For the user's own slash commands; `None` lists project commands only.
     pub user_home: Option<std::path::PathBuf>,
     pub mcp: Arc<crate::mcp::Mcp>,
+    pub schedules: Arc<crate::schedules::Schedules>,
     pub(crate) agent_tools: Arc<crate::agent_tools::AgentTools>,
 }
 
@@ -139,6 +140,10 @@ const DISPATCHED: &[&str] = &[
     methods::EVENTS_SUBSCRIBE,
     methods::EVENTS_LIST,
     methods::APPROVALS_RESPOND,
+    methods::SCHEDULES_LIST,
+    methods::SCHEDULES_SAVE,
+    methods::SCHEDULES_DELETE,
+    methods::SCHEDULES_RUN,
     methods::TASKS_LIST,
     methods::TASKS_GET,
     methods::TASKS_STOP,
@@ -479,6 +484,10 @@ impl Rpc {
                     }
                 };
                 extras.target = params.target;
+                // The user is here now, so the session may ask again.
+                if source_of(conn).can_authorize() {
+                    self.approvals.attend(&params.session_id);
+                }
                 let item = store.push_inbox_with(
                     &params.session_id,
                     source_of(conn),
@@ -490,6 +499,21 @@ impl Rpc {
                 self.control.wake(&params.session_id);
                 // Additive: the pending item's id, for `inbox.cancel` / `inbox.promote`.
                 reply(json!({ "inbox_id": item.id }))
+            }
+            methods::SCHEDULES_LIST => reply(self.schedules.list()),
+            // A schedule runs programs on its own later: not through the relay.
+            methods::SCHEDULES_SAVE => {
+                on_this_computer(conn)?;
+                reply(self.schedules.save(parse::<SchedulesSaveParams>(params)?)?)
+            }
+            methods::SCHEDULES_DELETE => {
+                on_this_computer(conn)?;
+                self.schedules.delete(&parse::<ScheduleRef>(params)?.id)?;
+                reply(json!({}))
+            }
+            methods::SCHEDULES_RUN => {
+                on_this_computer(conn)?;
+                reply(self.schedules.run(&parse::<ScheduleRef>(params)?.id)?)
             }
             methods::SESSIONS_INTERRUPT => {
                 let params: SessionRef = parse(params)?;

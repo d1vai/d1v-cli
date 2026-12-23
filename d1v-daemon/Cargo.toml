@@ -29,6 +29,7 @@ tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "io-
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ignore = "0.4"
+jiff = "0.2"
 sha2 = "0.10"
 ruzstd = "0.8"
 memchr = "2"

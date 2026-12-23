@@ -2,7 +2,7 @@
 //! whenever nobody can be asked.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -46,6 +46,8 @@ pub struct Approvals {
     store: Arc<dyn Store>,
     hub: Arc<Hub>,
     pending: Mutex<HashMap<String, Pending>>,
+    /// Sessions of scheduled runs: nobody is asked for them.
+    unattended: Mutex<HashSet<String>>,
     timeout: Duration,
 }
 
@@ -55,8 +57,34 @@ impl Approvals {
             store,
             hub,
             pending: Mutex::default(),
+            unattended: Mutex::default(),
             timeout,
         })
+    }
+
+    /// What the session's preset does not cover is refused, without asking, until the
+    /// user writes to it ([`Approvals::attend`]).
+    pub fn leave_unattended(&self, session_id: &str) {
+        self.unattended.lock().unwrap().insert(session_id.into());
+    }
+
+    pub fn attend(&self, session_id: &str) {
+        self.unattended.lock().unwrap().remove(session_id);
+    }
+
+    /// Also true for the sessions an unattended one started.
+    fn is_unattended(&self, session_id: &str) -> bool {
+        let mut id = session_id.to_string();
+        for _ in 0..8 {
+            if self.unattended.lock().unwrap().contains(&id) {
+                return true;
+            }
+            match self.store.session(&id).ok().and_then(|s| s.parent_id) {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        false
     }
 
     /// What an answer to an approval that is no longer waiting means, from the session log:
@@ -209,30 +237,31 @@ impl Approver for Approvals {
         );
 
         // Fail closed: with nobody listening there is nobody to ask.
-        let (decision, by, feedback) = if !self.hub.can_ask(session_id) {
-            (Decision::Unavailable, None, None)
-        } else {
-            let (tx, rx) = oneshot::channel();
-            self.pending.lock().unwrap().insert(
-                approval_id.clone(),
-                Pending {
-                    session_id: session_id.to_string(),
-                    approval: approval.clone(),
-                    answer: tx,
-                },
-            );
-            self.set_state(session_id, SessionState::Waiting);
-            let answer = tokio::time::timeout(self.timeout, rx).await;
-            self.pending.lock().unwrap().remove(&approval_id);
-            self.set_state(session_id, SessionState::Running);
-            match answer {
-                // A client with nobody to ask (`d1v agent run`) says so: a refusal, but
-                // not one the user made, and the log must not say otherwise.
-                Ok(Ok((Decision::Unavailable, _, _))) => (Decision::Unavailable, None, None),
-                Ok(Ok((decision, by, feedback))) => (decision, Some(by), feedback),
-                _ => (Decision::Unavailable, None, None),
-            }
-        };
+        let (decision, by, feedback) =
+            if self.is_unattended(session_id) || !self.hub.can_ask(session_id) {
+                (Decision::Unavailable, None, None)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                self.pending.lock().unwrap().insert(
+                    approval_id.clone(),
+                    Pending {
+                        session_id: session_id.to_string(),
+                        approval: approval.clone(),
+                        answer: tx,
+                    },
+                );
+                self.set_state(session_id, SessionState::Waiting);
+                let answer = tokio::time::timeout(self.timeout, rx).await;
+                self.pending.lock().unwrap().remove(&approval_id);
+                self.set_state(session_id, SessionState::Running);
+                match answer {
+                    // A client with nobody to ask (`d1v agent run`) says so: a refusal, but
+                    // not one the user made, and the log must not say otherwise.
+                    Ok(Ok((Decision::Unavailable, _, _))) => (Decision::Unavailable, None, None),
+                    Ok(Ok((decision, by, feedback))) => (decision, Some(by), feedback),
+                    _ => (Decision::Unavailable, None, None),
+                }
+            };
 
         if decision == Decision::AllowAlways
             && let Some(pattern) = approval.grant_pattern.clone()
