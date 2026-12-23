@@ -253,20 +253,11 @@ impl Approver for Approvals {
             approval.id = new_id("apr");
         }
         let approval_id = approval.id.clone();
-        self.log(
-            session_id,
-            agent_path,
-            EventBody::ApprovalRequested {
-                turn_id: turn_id.to_string(),
-                approval: approval.clone(),
-            },
-        );
-
+        // Waiting before it is announced: a client may answer the moment it sees the
+        // event, and an answer to what nothing waits for counts as expired.
         // Fail closed: with nobody listening there is nobody to ask.
-        let (decision, by, feedback) =
-            if self.is_unattended(session_id) || !self.hub.can_ask(session_id) {
-                (Decision::Unavailable, None, None)
-            } else {
+        let waiting =
+            (!self.is_unattended(session_id) && self.hub.can_ask(session_id)).then(|| {
                 let (tx, rx) = oneshot::channel();
                 self.pending.lock().unwrap().insert(
                     approval_id.clone(),
@@ -276,6 +267,20 @@ impl Approver for Approvals {
                         answer: tx,
                     },
                 );
+                rx
+            });
+        self.log(
+            session_id,
+            agent_path,
+            EventBody::ApprovalRequested {
+                turn_id: turn_id.to_string(),
+                approval: approval.clone(),
+            },
+        );
+
+        let (decision, by, feedback) = match waiting {
+            None => (Decision::Unavailable, None, None),
+            Some(rx) => {
                 self.set_state(session_id, SessionState::Waiting);
                 let answer = tokio::time::timeout(self.timeout, rx).await;
                 self.pending.lock().unwrap().remove(&approval_id);
@@ -287,7 +292,8 @@ impl Approver for Approvals {
                     Ok(Ok((decision, by, feedback))) => (decision, Some(by), feedback),
                     _ => (Decision::Unavailable, None, None),
                 }
-            };
+            }
+        };
 
         if decision == Decision::AllowAlways
             && let Some(pattern) = approval.grant_pattern.clone()
