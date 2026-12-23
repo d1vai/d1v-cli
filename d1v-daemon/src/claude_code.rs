@@ -11,7 +11,7 @@ use crate::{
 use d1v_proto::PermissionPreset;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     io::Write,
     path::{Component, Path, PathBuf},
@@ -236,6 +236,8 @@ struct Bridge {
     cancelled: bool,
     /// What it asked to use, by the id of the question: the call's id and its input.
     questions: HashMap<String, (Value, Value)>,
+    /// The ids of the turn's tool calls.
+    calls: HashSet<String>,
     /// What has been streamed of the current message, which also comes as a whole.
     text: String,
     thought: String,
@@ -347,9 +349,17 @@ impl Dialect for Bridge {
                 }
             }
             Some("user") => self.results(&frame, &mut out),
-            Some("tool_progress") => out.to_client.push(self.update(json!({
-                "sessionUpdate":"tool_call_update","toolCallId":frame["tool_use_id"],
-                "status":"in_progress"}))),
+            // A call that takes long also has heartbeats, under ids of their own
+            // ("<call>-heartbeat-0"): each would show as a tool that never ends.
+            Some("tool_progress")
+                if self
+                    .calls
+                    .contains(frame["tool_use_id"].as_str().unwrap_or_default()) =>
+            {
+                out.to_client.push(self.update(json!({
+                    "sessionUpdate":"tool_call_update","toolCallId":frame["tool_use_id"],
+                    "status":"in_progress"})));
+            }
             Some("result") => self.end(&frame, &mut out),
             _ => {}
         }
@@ -549,6 +559,7 @@ impl Bridge {
                         // It may still have to ask.
                         _ => "pending",
                     });
+                    self.calls.extend(part["id"].as_str().map(str::to_owned));
                     // The step ends the paragraph.
                     (self.said, self.pause) = (false, false);
                     out.to_client.push(self.update(call));
@@ -609,6 +620,7 @@ impl Bridge {
         let Some(id) = self.prompt.take() else {
             return;
         };
+        self.calls.clear();
         let stop = match frame["subtype"].as_str() {
             _ if std::mem::take(&mut self.cancelled) => "cancelled",
             Some("error_max_turns") => "max_turn_requests",
@@ -851,6 +863,24 @@ mod tests {
         ];
         let expected = expected.map(|(a, b)| (a.to_owned(), b.to_owned()));
         assert_eq!(told(&mut bridge, frames), expected);
+    }
+
+    #[test]
+    fn a_heartbeat_is_not_a_tool_call() {
+        let mut bridge = bridge(PermissionPreset::FullAccess);
+        let run = json!({"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 90"}});
+        let progress = |id: &str| {
+            json!({"type":"tool_progress","tool_use_id":id,
+            "tool_name":"Bash","parent_tool_use_id":null,"elapsed_time_seconds":30})
+        };
+        let frames = vec![
+            whole(Value::Null, run),
+            progress("t1-heartbeat-0"),
+            progress("t1"),
+            progress("t1-heartbeat-1"),
+        ];
+        let call = ("t1".to_owned(), "in_progress".to_owned());
+        assert_eq!(told(&mut bridge, frames), [call.clone(), call]);
     }
 
     #[test]

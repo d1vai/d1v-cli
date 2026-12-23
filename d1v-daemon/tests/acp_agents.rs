@@ -370,6 +370,14 @@ impl Fixture {
         fs::create_dir_all(home.path().join("work")).unwrap();
         fs::write(bin.join(name), script).unwrap();
         fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
+        // The lists ask every agent there is. The ones installed on this computer take a dozen
+        // seconds to settle in a new home, longer than a reply may take.
+        let own = home.path().join(".local/bin");
+        fs::create_dir_all(&own).unwrap();
+        for other in ["claude", "codex", "copilot", "opencode", "codebuddy"] {
+            fs::write(own.join(other), "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(own.join(other), fs::Permissions::from_mode(0o700)).unwrap();
+        }
         if name == "ZCode" {
             let config = home.path().join(".zcode/v2");
             fs::create_dir_all(&config).unwrap();
