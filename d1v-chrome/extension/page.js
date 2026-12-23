@@ -365,6 +365,14 @@ export function d1vPage(op, args) {
     };
   }
 
+  /** The role and name of a ref, without touching the page. */
+  function label({ ref }) {
+    const el = lookup(ref);
+    if (!el) return gone(ref);
+    const r = role(el) || el.tagName.toLowerCase();
+    return { label: `${r} "${cut(name(el, role(el)), MAX_NAME)}"` };
+  }
+
   function activeInfo() {
     const el = deepActive();
     const textual = el instanceof HTMLInputElement &&
@@ -450,6 +458,7 @@ export function d1vPage(op, args) {
     case 'text': return text(args || {});
     case 'find': return find(args || {});
     case 'resolve': return resolve(args || {});
+    case 'label': return label(args || {});
     case 'activeInfo': return activeInfo();
     case 'focus': return focus(args || {});
     case 'scroll': return scroll(args || {});

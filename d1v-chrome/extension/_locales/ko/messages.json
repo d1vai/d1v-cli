@@ -344,7 +344,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "모든 것이 이 컴퓨터 안에 머뭅니다. 확장 프로그램은 로컬 D1V 프로그램과만 통신하며 인터넷에서 아무것도 불러오지 않습니다.",
+    "message": "확장 프로그램은 로컬 D1V 프로그램하고만 통신하며 인터넷에서 아무것도 불러오지 않습니다. 보내는 내용과 에이전트가 공유 탭에서 읽은 내용은 선택한 모델로 전달됩니다.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -359,5 +359,140 @@
   },
   "agentWaiting": {
     "message": "에이전트가 기다리는 중"
+  },
+  "browserStatus": {
+    "message": "브라우저 상태"
+  },
+  "chatPlaceholder": {
+    "message": "D1V에 메시지 보내기…"
+  },
+  "send": {
+    "message": "보내기"
+  },
+  "stopTurn": {
+    "message": "중지"
+  },
+  "newChat": {
+    "message": "새 채팅"
+  },
+  "history": {
+    "message": "채팅 기록"
+  },
+  "historyEmpty": {
+    "message": "아직 채팅이 없습니다."
+  },
+  "model": {
+    "message": "모델"
+  },
+  "modelsLoading": {
+    "message": "모델 불러오는 중…"
+  },
+  "noModels": {
+    "message": "사용 가능한 모델이 없습니다. D1V 앱에서 추가하세요"
+  },
+  "modelUnavailable": {
+    "message": "{name} (사용 불가)"
+  },
+  "welcomeTitle": {
+    "message": "이 페이지에 대해 물어보세요"
+  },
+  "welcomeHelp": {
+    "message": "에이전트는 공유한 탭에서 허용한 사이트를 읽고 조작할 수 있습니다. 조작하기 전에 먼저 묻습니다."
+  },
+  "addTab": {
+    "message": "현재 탭"
+  },
+  "removeTab": {
+    "message": "이 메시지에 이 탭을 공유하지 않음"
+  },
+  "sentWithTab": {
+    "message": "이 탭과 함께 보냄"
+  },
+  "queued": {
+    "message": "대기 중"
+  },
+  "removeQueued": {
+    "message": "대기 중인 메시지 삭제"
+  },
+  "approvalTitle": {
+    "message": "이 작업을 허용할까요?"
+  },
+  "approvalSite": {
+    "message": "사이트:"
+  },
+  "approvalSiteUnknown": {
+    "message": "알 수 없음"
+  },
+  "allowOnce": {
+    "message": "한 번 허용"
+  },
+  "approvalExpired": {
+    "message": "이 요청은 더 이상 대기 중이 아닙니다."
+  },
+  "actionClick": {
+    "message": "클릭"
+  },
+  "actionType": {
+    "message": "텍스트 입력"
+  },
+  "actionKey": {
+    "message": "키 누르기"
+  },
+  "actionNavigate": {
+    "message": "페이지 이동"
+  },
+  "actionOpen": {
+    "message": "탭 열기"
+  },
+  "actionClose": {
+    "message": "탭 닫기"
+  },
+  "actionActivate": {
+    "message": "탭 전환"
+  },
+  "actionScript": {
+    "message": "JavaScript 실행"
+  },
+  "actionBatch": {
+    "message": "여러 작업"
+  },
+  "turnInterrupted": {
+    "message": "중지했습니다."
+  },
+  "turnFailed": {
+    "message": "응답에 실패했습니다."
+  },
+  "turnStepLimit": {
+    "message": "단계 제한에 도달해 중지했습니다."
+  },
+  "summarised": {
+    "message": "이전 메시지는 요약되었습니다."
+  },
+  "earlier": {
+    "message": "이전 메시지 보기"
+  },
+  "bridgeMissingChat": {
+    "message": "D1V 브리지가 이 브라우저에 등록되어 있지 않습니다. 터미널에서 다음을 실행한 뒤 다시 시도를 누르세요:"
+  },
+  "bridgeDownChat": {
+    "message": "D1V 브리지가 중지되었습니다. 다시 시도를 눌러 다시 시작하세요."
+  },
+  "daemonDownChat": {
+    "message": "D1V 데몬이 실행 중이 아닙니다. D1V 앱을 시작하거나 터미널에서 “d1v daemon run”을 실행하세요."
+  },
+  "controlStoppedChat": {
+    "message": "브라우저 제어가 중지되었습니다. 대화는 가능하지만 브라우저는 사용할 수 없습니다."
+  },
+  "sendFailed": {
+    "message": "보낼 수 없습니다: {error}"
+  },
+  "loadFailed": {
+    "message": "불러올 수 없습니다: {error}"
+  },
+  "steps_other": {
+    "message": "{count}단계"
+  },
+  "hiddenChars_other": {
+    "message": "{count}자(숨김)"
   }
 }

@@ -199,8 +199,9 @@ export function touch(tab, sessionId) {
 }
 
 function show(tab, sessionId) {
-  // Fast path: nothing to do for a tab that already sits in a group.
-  if (tab.groupId !== undefined && tab.groupId !== -1) return Promise.resolve();
+  // Fast path: nothing to do for a tab already in this session's group. Any other group
+  // may be a finished turn's, still being dissolved: look again in turn.
+  if (groups.get(tab.groupId)?.sessionId === sessionId) return Promise.resolve();
   return serial(async () => {
     const fresh = await chrome.tabs.get(tab.id).catch(() => null);
     if (!fresh || fresh.groupId !== -1 || fresh.pinned) return;

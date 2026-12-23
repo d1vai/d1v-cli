@@ -1,11 +1,14 @@
 // The side panel (and, as options.html, the settings page in a tab).
 //
-// Views are picked by the URL hash: "#/" the main view, "#/settings" and its
+// Views are picked by the URL hash: "#/" the chat (chat.js), "#/history" its earlier
+// chats, "#/status" what the agent may do in this browser, "#/settings" and its
 // sub-pages "#/settings/sites", "/behaviour", "/connection", "/about". The worker
 // pushes its state over a port; when the worker is suspended the port closes and the
 // panel reconnects (which wakes it) and asks for the state again. The last known
 // state also lives in chrome.storage.session, so the panel renders at once.
 
+import { createChat } from './chat.js';
+import { h, clean } from './dom.js';
 import * as i18n from './i18n.js';
 import * as Settings from './settings.js';
 
@@ -30,7 +33,9 @@ function connect() {
     return;
   }
   port.onMessage.addListener((message) => {
-    if (message.type === 'state') {
+    if (message.type === 'chat') {
+      chat.notify(message.method, message.params);
+    } else if (message.type === 'state') {
       state = message.state;
       render();
     }
@@ -38,6 +43,7 @@ function connect() {
   port.onDisconnect.addListener(() => {
     // The worker went away (suspended or restarted): come back and re-sync.
     port = null;
+    chat.disconnected();
     reconnectTimer = setTimeout(connect, 250);
   });
   port.postMessage({ type: 'sync' });
@@ -52,25 +58,16 @@ async function ask(message) {
   return reply;
 }
 
+const chat = createChat({
+  ask: (message) => ask(message),
+  go: (hash) => go(hash),
+  getState: () => state,
+  allow: (pattern) => allow(pattern),
+  inTab: OPTIONS_PAGE,
+});
+
 // ---------------------------------------------------------------------------
 // Small DOM helpers
-
-function h(tag, props = {}, ...children) {
-  const el = document.createElement(tag);
-  for (const [key, value] of Object.entries(props)) {
-    if (value === undefined || value === null || value === false) continue;
-    if (key === 'class') el.className = value;
-    else if (key === 'text') el.textContent = value;
-    else if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
-    else if (key in el && typeof value !== 'string') el[key] = value;
-    else el.setAttribute(key, value === true ? '' : value);
-  }
-  for (const child of children.flat()) {
-    if (child === null || child === undefined || child === false) continue;
-    el.append(child instanceof Node ? child : document.createTextNode(String(child)));
-  }
-  return el;
-}
 
 function section(title, ...children) {
   return h('section', { 'aria-label': title }, h('h2', { text: title }), ...children);
@@ -80,11 +77,11 @@ function statusRow(level, text, id) {
   return h('div', { class: `status ${level}`, id }, h('span', { class: 'dot', 'aria-hidden': 'true' }), h('span', { text }));
 }
 
-function header(title, { back } = {}) {
+function header(title, { back, settings: gear } = {}) {
   const left = back
     ? h('button', { class: 'icon', id: 'back', 'aria-label': t('back'), title: t('back'), onclick: () => go(back) }, '←')
     : h('span', { class: 'logo', 'aria-hidden': 'true' }, 'D1V');
-  const right = back || OPTIONS_PAGE
+  const right = (back && !gear) || OPTIONS_PAGE
     ? h('span')
     : h('button', { class: 'icon', id: 'open-settings', 'aria-label': t('settings'), title: t('settings'), onclick: () => go('#/settings') }, '⚙');
   return h('header', {}, left, h('h1', { text: title }), right);
@@ -116,7 +113,7 @@ async function allow(pattern) {
 
 function viewMain() {
   const s = state;
-  const nodes = [header(t('appName'))];
+  const nodes = [header(t('browserStatus'), { back: '#/', settings: true })];
 
   // Connection.
   const bridge = s.bridge === 'connected'
@@ -235,7 +232,7 @@ function viewSettings() {
   languages.value = settings.language;
   const link = (hash, label, note) => h('li', {}, h('a', { href: hash, class: 'nav' }, h('span', { text: label }), h('span', { class: 'muted', text: note }), h('span', { 'aria-hidden': 'true' }, '›')));
   return [
-    header(t('settings'), { back: OPTIONS_PAGE ? null : '#/' }),
+    header(t('settings'), { back: OPTIONS_PAGE ? null : '#/status' }),
     section(t('language'),
       h('label', { class: 'field' }, h('span', { text: t('languageLabel') }), languages)),
     h('nav', { 'aria-label': t('settings') }, h('ul', { class: 'list nav-list' },
@@ -356,9 +353,32 @@ function viewAbout() {
   ];
 }
 
+function viewHistory() {
+  const sessions = chat.sessions();
+  return [
+    header(t('history'), { back: '#/' }),
+    section(t('history'),
+      chat.error() ? h('p', { class: 'bad-text', text: chat.error() }) : null,
+      h('button', { class: 'wide', id: 'history-new', onclick: () => { chat.newChat(); go('#/'); } }, t('newChat')),
+      sessions === null
+        ? h('p', { class: 'muted', text: t('starting') })
+        : sessions.length
+          ? h('ul', { id: 'history', class: 'list' }, sessions.map((session) => h('li', {},
+            h('button', {
+              class: 'link grow', 'data-session': session.id,
+              'aria-current': session.id === chat.current() ? 'true' : null,
+              onclick: () => { chat.open(session.id); go('#/'); },
+            }, `${session.emoji ? `${session.emoji} ` : ''}${clean(session.title || session.id, 120)}`),
+            session.state === 'waiting' ? h('span', { class: 'badge waiting', title: t('agentWaiting') }, '✋') : null,
+            session.state === 'running' ? h('span', { class: 'badge working', title: t('agentWorking') }, '⌛') : null,
+            h('time', { class: 'muted', text: i18n.ago(session.updated_at) }))))
+          : h('p', { class: 'muted', id: 'history', text: t('historyEmpty') })),
+  ];
+}
+
 const VIEWS = {
-  '': viewMain,
-  '#/': viewMain,
+  '#/history': viewHistory,
+  '#/status': viewMain,
   '#/settings': viewSettings,
   '#/settings/sites': viewSites,
   '#/settings/behaviour': viewBehaviour,
@@ -372,16 +392,23 @@ function render() {
     return;
   }
   const hash = location.hash || (OPTIONS_PAGE ? '#/settings' : '#/');
-  const view = VIEWS[hash] || viewMain;
+  const view = VIEWS[hash];
+  document.title = t('appName');
+  app.dataset.view = hash;
+  if (!view) {
+    // The chat is built once and updates itself.
+    if (chat.el.parentNode !== app) app.replaceChildren(chat.el);
+    chat.update();
+    return;
+  }
   // Keep the focused control focused across re-renders.
   const focused = document.activeElement?.id;
   app.replaceChildren(...view().filter(Boolean));
-  app.dataset.view = hash;
   if (focused) document.getElementById(focused)?.focus();
-  document.title = t('appName');
 }
 
 window.addEventListener('hashchange', () => {
+  if (location.hash === '#/history') chat.loadSessions().then(render);
   render();
   app.querySelector('h1')?.focus?.();
 });
@@ -397,7 +424,7 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
 
 // Refreshes relative times ("1 minute ago").
 setInterval(() => {
-  if (state && (location.hash || '#/') === '#/') render();
+  if (state && location.hash === '#/status') render();
 }, 15000);
 
 async function start() {
@@ -405,8 +432,10 @@ async function start() {
   await i18n.load(settings.language);
   const cached = await chrome.storage.session.get('panelState').catch(() => ({}));
   if (cached.panelState) state = cached.panelState;
+  await chat.start();
   render();
   connect();
+  if (location.hash === '#/history') chat.loadSessions().then(render);
 }
 
 start();

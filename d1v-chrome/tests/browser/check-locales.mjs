@@ -57,7 +57,7 @@ export function checkLocales() {
   }
 
   // Keys used by the pages.
-  const pages = ['panel.js'].map((file) => fs.readFileSync(path.join(EXTENSION_DIR, file), 'utf8')).join('\n');
+  const pages = ['panel.js', 'chat.js'].map((file) => fs.readFileSync(path.join(EXTENSION_DIR, file), 'utf8')).join('\n');
   const used = new Set([...pages.matchAll(/\bt\('([A-Za-z0-9_]+)'/g)].map((m) => m[1]));
   const usedPlural = new Set([...pages.matchAll(/\bplural\('([A-Za-z0-9_]+)'/g)].map((m) => m[1]));
   // Keys built from lists (the About page's points).

@@ -55,6 +55,25 @@ async function controlledTab(tabId, sessionId) {
   return tab;
 }
 
+/**
+ * What a call that waits for approval would act on: the tab (and the element of a
+ * ref), so the user sees the site before answering. Changes nothing.
+ */
+export async function approvalTarget(args) {
+  const shared = await sharedTabs();
+  const tab = args.tab_id === undefined || args.tab_id === null
+    ? shared.find((t) => t.id === lastTabId) || shared.find((t) => t.active) || shared[0]
+    : shared.find((t) => t.id === Number(args.tab_id));
+  if (!tab) return null;
+  const target = { tabId: tab.id, title: tab.title || '', url: tab.url || tab.pendingUrl || '', label: '' };
+  const url = parseHttpUrl(target.url);
+  if (args.ref && url && !isBlockedHost(url) && await chrome.permissions.contains({ origins: [sitePattern(url)] })) {
+    const found = await page(tab.id, 'label', { ref: args.ref }).catch(() => null);
+    target.label = found?.label || '';
+  }
+  return target;
+}
+
 function parseHttpUrl(raw) {
   let url;
   try {

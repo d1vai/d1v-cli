@@ -356,7 +356,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Всё остаётся на этом компьютере: расширение общается только с локальной программой D1V и ничего не загружает из интернета.",
+    "message": "Расширение общается только с локальной программой D1V и ничего не загружает из интернета. То, что вы отправляете и что агент читает в общих вкладках, передаётся выбранной модели.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -371,5 +371,158 @@
   },
   "agentWaiting": {
     "message": "Агент ждёт вас"
+  },
+  "browserStatus": {
+    "message": "Состояние браузера"
+  },
+  "chatPlaceholder": {
+    "message": "Сообщение для D1V…"
+  },
+  "send": {
+    "message": "Отправить"
+  },
+  "stopTurn": {
+    "message": "Стоп"
+  },
+  "newChat": {
+    "message": "Новый чат"
+  },
+  "history": {
+    "message": "История чатов"
+  },
+  "historyEmpty": {
+    "message": "Чатов пока нет."
+  },
+  "model": {
+    "message": "Модель"
+  },
+  "modelsLoading": {
+    "message": "Загрузка моделей…"
+  },
+  "noModels": {
+    "message": "Нет моделей: добавьте в приложении D1V"
+  },
+  "modelUnavailable": {
+    "message": "{name} (недоступно)"
+  },
+  "welcomeTitle": {
+    "message": "Спросите об этой странице"
+  },
+  "welcomeHelp": {
+    "message": "Агент может читать и действовать во вкладке, которой вы поделились, на разрешённых сайтах. Перед действием он спрашивает."
+  },
+  "addTab": {
+    "message": "Текущая вкладка"
+  },
+  "removeTab": {
+    "message": "Не прикреплять эту вкладку к сообщению"
+  },
+  "sentWithTab": {
+    "message": "Отправлено с этой вкладкой"
+  },
+  "queued": {
+    "message": "В очереди"
+  },
+  "removeQueued": {
+    "message": "Убрать сообщение из очереди"
+  },
+  "approvalTitle": {
+    "message": "Разрешить это действие?"
+  },
+  "approvalSite": {
+    "message": "Сайт:"
+  },
+  "approvalSiteUnknown": {
+    "message": "неизвестно"
+  },
+  "allowOnce": {
+    "message": "Разрешить один раз"
+  },
+  "approvalExpired": {
+    "message": "Этот запрос больше не ожидает ответа."
+  },
+  "actionClick": {
+    "message": "Щелчок"
+  },
+  "actionType": {
+    "message": "Ввести текст"
+  },
+  "actionKey": {
+    "message": "Нажать клавишу"
+  },
+  "actionNavigate": {
+    "message": "Перейти на страницу"
+  },
+  "actionOpen": {
+    "message": "Открыть вкладку"
+  },
+  "actionClose": {
+    "message": "Закрыть вкладку"
+  },
+  "actionActivate": {
+    "message": "Переключить вкладку"
+  },
+  "actionScript": {
+    "message": "Выполнить JavaScript"
+  },
+  "actionBatch": {
+    "message": "Несколько действий"
+  },
+  "turnInterrupted": {
+    "message": "Остановлено."
+  },
+  "turnFailed": {
+    "message": "Не удалось получить ответ."
+  },
+  "turnStepLimit": {
+    "message": "Остановлено: достигнут предел шагов."
+  },
+  "summarised": {
+    "message": "Более ранние сообщения сведены в краткое изложение."
+  },
+  "earlier": {
+    "message": "Показать более ранние"
+  },
+  "bridgeMissingChat": {
+    "message": "Мост D1V не зарегистрирован в этом браузере. Выполните это в терминале и нажмите «Повторить»:"
+  },
+  "bridgeDownChat": {
+    "message": "Мост D1V остановился. Нажмите «Повторить», чтобы запустить снова."
+  },
+  "daemonDownChat": {
+    "message": "Служба D1V не запущена. Откройте приложение D1V или выполните «d1v daemon run» в терминале."
+  },
+  "controlStoppedChat": {
+    "message": "Управление браузером остановлено: агент может общаться, но не пользоваться браузером."
+  },
+  "sendFailed": {
+    "message": "Не удалось отправить: {error}"
+  },
+  "loadFailed": {
+    "message": "Не удалось загрузить: {error}"
+  },
+  "steps_one": {
+    "message": "{count} шаг"
+  },
+  "steps_few": {
+    "message": "{count} шага"
+  },
+  "steps_many": {
+    "message": "{count} шагов"
+  },
+  "steps_other": {
+    "message": "{count} шага"
+  },
+  "hiddenChars_one": {
+    "message": "{count} символ (скрыт)"
+  },
+  "hiddenChars_few": {
+    "message": "{count} символа (скрыты)"
+  },
+  "hiddenChars_many": {
+    "message": "{count} символов (скрыты)"
+  },
+  "hiddenChars_other": {
+    "message": "{count} символа (скрыты)"
   }
 }

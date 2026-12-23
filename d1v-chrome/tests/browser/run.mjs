@@ -10,6 +10,7 @@
 
 import fs from 'node:fs';
 import * as L from './lib.mjs';
+import { toolReply } from './lib.mjs';
 import { checkLocales, checkMatching } from './check-locales.mjs';
 
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
@@ -400,7 +401,7 @@ test('sites: an unallowed site is refused, listed in the panel, Deny is remember
     await refused('chrome_read_page', {}, /has not allowed/);
     // "Allow" calls chrome.permissions.request from the click; Chrome then shows its own
     // prompt, which no automation can answer: check that the request is in flight.
-    await panel.go('#/');
+    await panel.go('#/status');
     await L.until('pending again', () => panel.eval(`!!document.querySelector('#pending [data-origin^="http://localhost"]')`));
     await panel.eval(`window.__allowed = null; chrome.permissions.request = ((original) => (p) => { window.__asked = p; return original.call(chrome.permissions, p).then((v) => (window.__allowed = v)); })(chrome.permissions.request); true`);
     await panel.click('#pending [data-origin^="http://localhost"]');
@@ -457,7 +458,7 @@ test('panel: connection, session, tabs, activity; settings sub-pages; language s
     await L.until('Chinese UI', async () => (await panel.eval('document.documentElement.lang')) === 'zh-CN');
     const zh = await panel.text();
     assert(/设置/.test(zh) && !/Display language/.test(zh), 'translated', zh);
-    await panel.go('#/');
+    await panel.go('#/status');
     await L.until('main view in Chinese', async () => /网桥|桥接/.test(await panel.text()));
     assert(/Small fixture/.test(await panel.text()), 'page titles stay as they are');
     // Remembered: a new page opens in Chinese; the options page too.
@@ -498,7 +499,8 @@ test('real side panel: toolbar click opens it; it renders', async () => {
   const target = await L.until('the side panel target', async () =>
     (await env.cdp.targets()).find((t) => t.url.startsWith(`chrome-extension://${L.EXTENSION_ID}/panel.html`)));
   const session = await env.cdp.attach(target.targetId);
-  await L.until('the side panel to render', async () => /Bridge connected/.test(await env.cdp.evaluate(session, 'document.body.innerText')));
+  await L.until('the side panel to render', () => env.cdp.evaluate(session, `!!document.getElementById('prompt') && !document.getElementById('prompt').disabled`));
+  await env.cdp.send('Target.closeTarget', { targetId: target.targetId }).catch(() => {});
   await env.cdp.send('Target.detachFromTarget', { sessionId: session }).catch(() => {});
 });
 
@@ -617,6 +619,149 @@ test('Chrome exits during a long wait_for; the daemon survives; relaunch reconne
   await agent.newSession('full_access', 'After relaunch');
   await ok('chrome_tab_open', { url: site.url('/small') });
   assert(/Small fixture/.test(body(await ok('chrome_read_page'))), 'works after relaunch');
+});
+
+// ---------------------------------------------------------------------------
+// The side panel's chat
+
+let side;
+let chatTab;
+
+const count = (selector) => side.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`);
+const textOf = (selector) => side.eval(`[...document.querySelectorAll(${JSON.stringify(selector)})].map((e) => e.innerText).join('\\n')`);
+const appears = (selector) => L.until(selector, () => count(selector));
+const gone = (selector) => L.until(`no ${selector}`, async () => !(await count(selector)));
+
+async function say(text) {
+  await side.eval(`(() => { const p = document.getElementById('prompt'); p.value = ${JSON.stringify(text)}; p.dispatchEvent(new Event('input')); return true; })()`);
+  await L.until('the send button', () => side.eval(`!document.getElementById('send').disabled`));
+  await side.click('#send');
+}
+
+const userText = (request) => {
+  const message = request.messages.filter((m) => m.role === 'user').at(-1);
+  return typeof message.content === 'string' ? message.content : message.content.map((part) => part.text || '').join('');
+};
+
+const sharedIds = () => worker(`chrome.storage.session.get('taskScope').then((s) => (s.taskScope?.tabs || []).map((t) => t[0]))`);
+
+test('chat: pick a model, send with the current tab, streamed reply, tool steps collapsed', async () => {
+  await agent.endTurn();
+  chatTab = await worker(`chrome.windows.getLastFocused().then((w) => chrome.tabs.create({ windowId: w.id, url: ${JSON.stringify(site.url('/other'))}, active: true }))`);
+  side = await L.openSidePanel(env.cdp, chatTab.windowId);
+  await L.until('the tab chip', async () => /Other fixture/.test(await textOf('#chip')));
+  await L.until('models', () => side.eval(`[...document.querySelectorAll('#model option')].some((o) => o.value.includes('fake-model'))`));
+  assert(await count('#model optgroup[label="Fake"]') === 1, 'grouped by provider');
+  await side.eval(`(() => { const s = document.getElementById('model'); s.value = JSON.stringify(['fake', 'fake-model']); s.dispatchEvent(new Event('change')); return true; })()`);
+  await L.until('the model is remembered', () => worker(`chrome.storage.local.get('chatModel').then((s) => s.chatModel?.model === 'fake-model')`));
+  assert(!(await sharedIds()).includes(chatTab.id), 'not shared before sending');
+
+  await say('What is on this page?');
+  const first = await env.model.next();
+  const sent = userText(first.body);
+  assert(sent.startsWith('What is on this page?\n\n<browser-context>'), 'the context follows the words', sent);
+  assert(sent.includes(`tab_id ${chatTab.id}`) && sent.includes('title: "Other fixture"'), 'which tab', sent);
+  assert(/This browser is called "[^"]+"/.test(sent), 'which browser', sent);
+  // The scope is written to storage a moment after the change.
+  await L.until('sending shared the tab', async () => (await sharedIds()).includes(chatTab.id));
+  env.model.answer(first, toolReply('chat_1', 'chrome_get_text', { tab_id: chatTab.id }));
+  const second = await env.model.next();
+  assert(/Other page/.test(JSON.stringify(second.body.messages.at(-1))), 'the agent read the tab', second.body.messages.at(-1));
+
+  // Half of the reply first: it shows before the turn ends.
+  const chunk = (delta, finish) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, ...(finish ? { finish_reason: finish } : {}) }] })}\n\n`;
+  second.res.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' });
+  second.res.write(chunk({ role: 'assistant', content: 'It is **the other' }));
+  await L.until('streamed text', async () => /It is/.test(await textOf('.msg.live')));
+  assert(await side.eval(`!document.getElementById('stop-turn').hidden`), 'Stop while it runs');
+  second.res.end(chunk({ content: ' page**.' }) + chunk({}, 'stop') + 'data: [DONE]\n\n');
+  await L.until('the reply', async () => /It is the other page\./.test(await textOf('.msg.assistant:not(.live)')));
+  await L.until('the turn to end', () => side.eval(`document.getElementById('stop-turn').hidden`));
+  assert(await count('.msg.assistant strong') === 1, 'markdown');
+  const mine = await textOf('.msg.user');
+  assert(/What is on this page\?/.test(mine) && !/browser-context/.test(mine) && /Other fixture/.test(mine), 'the context is not shown', mine);
+  assert(await count('details.steps') === 1 && await count('details.steps[open]') === 0, 'steps are folded');
+});
+
+test('chat: approval cards show the action and site; Allow once acts, Deny does not; typed values stay out of the steps', async () => {
+  await worker(`chrome.tabs.update(${chatTab.id}, { url: ${JSON.stringify(site.url('/small'))} })`);
+  await L.until('the chip follows the page', async () => /Small fixture/.test(await textOf('#chip')));
+  const inPage = (func) => worker(`chrome.scripting.executeScript({ target: { tabId: ${chatTab.id} }, world: 'MAIN', func: () => ${func} }).then((r) => r[0].result)`);
+  await say('Press the button');
+  let request = await env.model.next();
+  env.model.answer(request, toolReply('chat_2', 'chrome_find', { tab_id: chatTab.id, query: 'Press me' }));
+  request = await env.model.next();
+  const ref = JSON.stringify(request.body.messages.at(-1)).match(/ref=(e\d+)/)[1];
+  env.model.answer(request, toolReply('chat_3', 'chrome_click', { tab_id: chatTab.id, ref }));
+  await appears('.card.approval');
+  await L.until('site and element', async () => {
+    const card = await textOf('.card.approval');
+    return /Click/.test(card) && card.includes(new URL(site.url('/')).origin) && /button "Press me"/.test(card);
+  });
+  assert(await inPage('window.clicks') === 0, 'nothing happens before the answer');
+  await side.click('.card.approval [data-allow]');
+  request = await env.model.next();
+  assert(await inPage('window.clicks') === 1, 'clicked once allowed');
+  await gone('.card.approval');
+
+  env.model.answer(request, toolReply('chat_4', 'chrome_type', { tab_id: chatTab.id, text: 'se\u200bcr\u202eet', ref: 'e1' }));
+  await appears('.card.approval');
+  const card = await textOf('.card.approval');
+  assert(card.includes('“secret”'), 'hidden characters are removed', JSON.stringify(card));
+  await side.click('.card.approval [data-reject]');
+  await gone('.card.approval');
+  await L.until('the turn to end', () => side.eval(`document.getElementById('stop-turn').hidden`));
+  const steps = await side.eval(`[...document.querySelectorAll('details.steps')].map((e) => e.textContent).join('\\n')`);
+  assert(/6 characters \(hidden\)|8 characters \(hidden\)/.test(steps) && !/secret|se\u200bcr/.test(steps), 'typed values are not listed', steps);
+  assert(await inPage('document.getElementById("q").value') === '', 'denied: nothing typed');
+});
+
+test('chat: a removed chip shares nothing; queued follow-ups; Stop; new chat and history', async () => {
+  await side.click('#new-chat');
+  await appears('#welcome');
+  await worker(`chrome.tabs.update(${chatTab.id}, { url: ${JSON.stringify(site.url('/other'))} })`);
+  await L.until('the chip', async () => /Other fixture/.test(await textOf('#chip')));
+  await side.click('#remove-tab');
+  await appears('#add-tab');
+  await say('Just a question');
+  const request = await env.model.next();
+  const sent = userText(request.body);
+  assert(!/tab_id/.test(sent) && !/Other fixture/.test(sent), 'no tab without the chip', sent);
+
+  await say('And after that');
+  await appears('.queued');
+  assert(/And after that/.test(await textOf('.queued')) && !/browser-context/.test(await textOf('.queued')), 'queued text');
+  await side.click('.queued [data-unqueue]');
+  await gone('.queued');
+  await side.click('#stop-turn');
+  await L.until('stopped', async () => /Stopped\./.test(await textOf('#log')));
+  request.res.destroy();
+
+  await side.click('#open-history');
+  await L.until('both chats listed', async () => await count('#history [data-session]') === 2);
+  await side.eval(`document.querySelectorAll('#history [data-session]')[1].click(); true`);
+  await L.until('the first chat again', async () => /It is the other page\./.test(await textOf('#log')));
+  assert(!/Just a question/.test(await textOf('#log')), 'only that chat');
+  // The status views stay a click away.
+  await side.click('#open-status');
+  await side.waitText(/Bridge connected/);
+  await side.click('#back');
+  await appears('#prompt');
+});
+
+test('chat: without the daemon, and without the bridge, it says what to do', async () => {
+  await L.stopProcess(env.daemon.child);
+  await L.until('daemon down', async () => /d1v daemon run/.test(await textOf('#banner')), { timeout: 30000 });
+  assert(await side.eval(`document.getElementById('prompt').disabled`), 'no typing into nothing');
+  await side.close();
+  const manifest = `${env.profile}/NativeMessagingHosts/${L.HOST_NAME}.json`;
+  await env.quitChrome();
+  fs.renameSync(manifest, `${manifest}.off`);
+  await env.relaunchChrome();
+  side = await L.openPanelTab(env.cdp, 'panel.html#/');
+  await L.until('bridge missing', async () => /d1v daemon chrome install/.test(await textOf('#banner')), { timeout: 30000 });
+  await side.close();
+  fs.renameSync(`${manifest}.off`, manifest);
 });
 
 // ---------------------------------------------------------------------------

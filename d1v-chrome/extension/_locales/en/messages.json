@@ -348,7 +348,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Everything stays on this computer: the extension talks only to the local D1V program, and loads nothing from the internet.",
+    "message": "The extension talks only to the local D1V program and loads nothing from the internet. What you send, and what the agent reads from shared tabs, goes to the model you choose.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -366,5 +366,193 @@
   "agentWaiting": {
     "message": "The agent is waiting for you",
     "description": "Tooltip on the ✋ badge of a tab."
+  },
+  "browserStatus": {
+    "message": "Browser status",
+    "description": "Side panel chat."
+  },
+  "chatPlaceholder": {
+    "message": "Message D1V…",
+    "description": "Side panel chat."
+  },
+  "send": {
+    "message": "Send",
+    "description": "Side panel chat."
+  },
+  "stopTurn": {
+    "message": "Stop",
+    "description": "Side panel chat."
+  },
+  "newChat": {
+    "message": "New chat",
+    "description": "Side panel chat."
+  },
+  "history": {
+    "message": "Chat history",
+    "description": "Side panel chat."
+  },
+  "historyEmpty": {
+    "message": "No chats yet.",
+    "description": "Side panel chat."
+  },
+  "model": {
+    "message": "Model",
+    "description": "Side panel chat."
+  },
+  "modelsLoading": {
+    "message": "Loading models…",
+    "description": "Side panel chat."
+  },
+  "noModels": {
+    "message": "No model available: add one in the D1V app",
+    "description": "Side panel chat."
+  },
+  "modelUnavailable": {
+    "message": "{name} (unavailable)",
+    "description": "Side panel chat."
+  },
+  "welcomeTitle": {
+    "message": "Ask about this page",
+    "description": "Side panel chat."
+  },
+  "welcomeHelp": {
+    "message": "The agent can read and act in the tab you share, on sites you allow. It asks before it acts.",
+    "description": "Side panel chat."
+  },
+  "addTab": {
+    "message": "Current tab",
+    "description": "Side panel chat."
+  },
+  "removeTab": {
+    "message": "Do not share this tab with the message",
+    "description": "Side panel chat."
+  },
+  "sentWithTab": {
+    "message": "Shared with this tab",
+    "description": "Side panel chat."
+  },
+  "queued": {
+    "message": "Queued",
+    "description": "Side panel chat."
+  },
+  "removeQueued": {
+    "message": "Remove this queued message",
+    "description": "Side panel chat."
+  },
+  "approvalTitle": {
+    "message": "Allow this action?",
+    "description": "Side panel chat."
+  },
+  "approvalSite": {
+    "message": "Site:",
+    "description": "Side panel chat."
+  },
+  "approvalSiteUnknown": {
+    "message": "unknown",
+    "description": "Side panel chat."
+  },
+  "allowOnce": {
+    "message": "Allow once",
+    "description": "Side panel chat."
+  },
+  "approvalExpired": {
+    "message": "That request is no longer waiting.",
+    "description": "Side panel chat."
+  },
+  "actionClick": {
+    "message": "Click",
+    "description": "Side panel chat."
+  },
+  "actionType": {
+    "message": "Type text",
+    "description": "Side panel chat."
+  },
+  "actionKey": {
+    "message": "Press a key",
+    "description": "Side panel chat."
+  },
+  "actionNavigate": {
+    "message": "Go to a page",
+    "description": "Side panel chat."
+  },
+  "actionOpen": {
+    "message": "Open a tab",
+    "description": "Side panel chat."
+  },
+  "actionClose": {
+    "message": "Close a tab",
+    "description": "Side panel chat."
+  },
+  "actionActivate": {
+    "message": "Switch tab",
+    "description": "Side panel chat."
+  },
+  "actionScript": {
+    "message": "Run JavaScript",
+    "description": "Side panel chat."
+  },
+  "actionBatch": {
+    "message": "Several actions",
+    "description": "Side panel chat."
+  },
+  "turnInterrupted": {
+    "message": "Stopped.",
+    "description": "Side panel chat."
+  },
+  "turnFailed": {
+    "message": "The reply failed.",
+    "description": "Side panel chat."
+  },
+  "turnStepLimit": {
+    "message": "Stopped at the step limit.",
+    "description": "Side panel chat."
+  },
+  "summarised": {
+    "message": "Earlier messages were summarised.",
+    "description": "Side panel chat."
+  },
+  "earlier": {
+    "message": "Show earlier messages",
+    "description": "Side panel chat."
+  },
+  "bridgeMissingChat": {
+    "message": "The D1V bridge is not registered with this browser. Run this in a terminal, then press Retry:",
+    "description": "Side panel chat."
+  },
+  "bridgeDownChat": {
+    "message": "The D1V bridge stopped. Press Retry to start it again.",
+    "description": "Side panel chat."
+  },
+  "daemonDownChat": {
+    "message": "The D1V daemon is not running. Start the D1V app, or run “d1v daemon run” in a terminal.",
+    "description": "Side panel chat."
+  },
+  "controlStoppedChat": {
+    "message": "Browser control is stopped: the agent can chat but cannot use the browser.",
+    "description": "Side panel chat."
+  },
+  "sendFailed": {
+    "message": "Could not send: {error}",
+    "description": "Side panel chat."
+  },
+  "loadFailed": {
+    "message": "Could not load: {error}",
+    "description": "Side panel chat."
+  },
+  "steps_one": {
+    "message": "{count} step",
+    "description": "Side panel chat."
+  },
+  "steps_other": {
+    "message": "{count} steps",
+    "description": "Side panel chat."
+  },
+  "hiddenChars_one": {
+    "message": "{count} character (hidden)",
+    "description": "Side panel chat."
+  },
+  "hiddenChars_other": {
+    "message": "{count} characters (hidden)",
+    "description": "Side panel chat."
   }
 }

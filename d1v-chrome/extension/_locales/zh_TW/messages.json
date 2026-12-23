@@ -344,7 +344,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "所有資料都留在這台電腦上：擴充功能只與本機的 D1V 程式通訊，不會從網際網路載入任何內容。",
+    "message": "擴充功能只與本機的 D1V 程式通訊，不從網際網路載入任何內容。你傳送的內容，以及代理從分享分頁讀到的內容，會傳給你選擇的模型。",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -359,5 +359,140 @@
   },
   "agentWaiting": {
     "message": "agent 在等你"
+  },
+  "browserStatus": {
+    "message": "瀏覽器狀態"
+  },
+  "chatPlaceholder": {
+    "message": "傳訊息給 D1V…"
+  },
+  "send": {
+    "message": "傳送"
+  },
+  "stopTurn": {
+    "message": "停止"
+  },
+  "newChat": {
+    "message": "新對話"
+  },
+  "history": {
+    "message": "對話記錄"
+  },
+  "historyEmpty": {
+    "message": "還沒有對話。"
+  },
+  "model": {
+    "message": "模型"
+  },
+  "modelsLoading": {
+    "message": "正在載入模型…"
+  },
+  "noModels": {
+    "message": "沒有可用模型：請在 D1V 應用程式中新增"
+  },
+  "modelUnavailable": {
+    "message": "{name}（無法使用）"
+  },
+  "welcomeTitle": {
+    "message": "問問這個頁面"
+  },
+  "welcomeHelp": {
+    "message": "代理可以在你分享的分頁中、在你允許的網站上讀取和操作。操作前會先徵求你同意。"
+  },
+  "addTab": {
+    "message": "目前分頁"
+  },
+  "removeTab": {
+    "message": "此訊息不分享這個分頁"
+  },
+  "sentWithTab": {
+    "message": "隨訊息分享的分頁"
+  },
+  "queued": {
+    "message": "排隊中"
+  },
+  "removeQueued": {
+    "message": "移除這則排隊訊息"
+  },
+  "approvalTitle": {
+    "message": "要允許這個操作嗎？"
+  },
+  "approvalSite": {
+    "message": "網站："
+  },
+  "approvalSiteUnknown": {
+    "message": "未知"
+  },
+  "allowOnce": {
+    "message": "允許這一次"
+  },
+  "approvalExpired": {
+    "message": "該要求已失效。"
+  },
+  "actionClick": {
+    "message": "點擊"
+  },
+  "actionType": {
+    "message": "輸入文字"
+  },
+  "actionKey": {
+    "message": "按鍵"
+  },
+  "actionNavigate": {
+    "message": "前往頁面"
+  },
+  "actionOpen": {
+    "message": "開啟分頁"
+  },
+  "actionClose": {
+    "message": "關閉分頁"
+  },
+  "actionActivate": {
+    "message": "切換分頁"
+  },
+  "actionScript": {
+    "message": "執行 JavaScript"
+  },
+  "actionBatch": {
+    "message": "多個操作"
+  },
+  "turnInterrupted": {
+    "message": "已停止。"
+  },
+  "turnFailed": {
+    "message": "回覆失敗。"
+  },
+  "turnStepLimit": {
+    "message": "已達步數上限，停止。"
+  },
+  "summarised": {
+    "message": "較早的訊息已摘要。"
+  },
+  "earlier": {
+    "message": "顯示較早的訊息"
+  },
+  "bridgeMissingChat": {
+    "message": "D1V 橋接程式尚未註冊到此瀏覽器。請在終端機執行下面的指令，然後按「重試」："
+  },
+  "bridgeDownChat": {
+    "message": "D1V 橋接程式已停止。按「重試」重新啟動。"
+  },
+  "daemonDownChat": {
+    "message": "D1V 背景服務未執行。請啟動 D1V 應用程式，或在終端機執行「d1v daemon run」。"
+  },
+  "controlStoppedChat": {
+    "message": "瀏覽器控制已停止：代理可以對話，但無法使用瀏覽器。"
+  },
+  "sendFailed": {
+    "message": "傳送失敗：{error}"
+  },
+  "loadFailed": {
+    "message": "載入失敗：{error}"
+  },
+  "steps_other": {
+    "message": "{count} 個步驟"
+  },
+  "hiddenChars_other": {
+    "message": "{count} 個字元（已隱藏）"
   }
 }

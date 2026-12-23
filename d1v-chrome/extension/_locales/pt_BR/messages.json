@@ -352,7 +352,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Tudo fica neste computador: a extensão se comunica apenas com o programa local do D1V e não carrega nada da internet.",
+    "message": "A extensão conversa apenas com o programa D1V local e não carrega nada da internet. O que você envia, e o que o agente lê nas abas compartilhadas, vai para o modelo escolhido.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -367,5 +367,152 @@
   },
   "agentWaiting": {
     "message": "O agente está esperando por você"
+  },
+  "browserStatus": {
+    "message": "Status do navegador"
+  },
+  "chatPlaceholder": {
+    "message": "Mensagem para o D1V…"
+  },
+  "send": {
+    "message": "Enviar"
+  },
+  "stopTurn": {
+    "message": "Parar"
+  },
+  "newChat": {
+    "message": "Nova conversa"
+  },
+  "history": {
+    "message": "Histórico de conversas"
+  },
+  "historyEmpty": {
+    "message": "Nenhuma conversa ainda."
+  },
+  "model": {
+    "message": "Modelo"
+  },
+  "modelsLoading": {
+    "message": "Carregando modelos…"
+  },
+  "noModels": {
+    "message": "Nenhum modelo: adicione um no app D1V"
+  },
+  "modelUnavailable": {
+    "message": "{name} (indisponível)"
+  },
+  "welcomeTitle": {
+    "message": "Pergunte sobre esta página"
+  },
+  "welcomeHelp": {
+    "message": "O agente pode ler e agir na aba que você compartilhar, nos sites permitidos. Ele pergunta antes de agir."
+  },
+  "addTab": {
+    "message": "Aba atual"
+  },
+  "removeTab": {
+    "message": "Não compartilhar esta aba com a mensagem"
+  },
+  "sentWithTab": {
+    "message": "Enviado com esta aba"
+  },
+  "queued": {
+    "message": "Na fila"
+  },
+  "removeQueued": {
+    "message": "Remover esta mensagem da fila"
+  },
+  "approvalTitle": {
+    "message": "Permitir esta ação?"
+  },
+  "approvalSite": {
+    "message": "Site:"
+  },
+  "approvalSiteUnknown": {
+    "message": "desconhecido"
+  },
+  "allowOnce": {
+    "message": "Permitir uma vez"
+  },
+  "approvalExpired": {
+    "message": "Essa solicitação não está mais pendente."
+  },
+  "actionClick": {
+    "message": "Clicar"
+  },
+  "actionType": {
+    "message": "Digitar texto"
+  },
+  "actionKey": {
+    "message": "Pressionar tecla"
+  },
+  "actionNavigate": {
+    "message": "Ir para uma página"
+  },
+  "actionOpen": {
+    "message": "Abrir uma aba"
+  },
+  "actionClose": {
+    "message": "Fechar uma aba"
+  },
+  "actionActivate": {
+    "message": "Trocar de aba"
+  },
+  "actionScript": {
+    "message": "Executar JavaScript"
+  },
+  "actionBatch": {
+    "message": "Várias ações"
+  },
+  "turnInterrupted": {
+    "message": "Interrompido."
+  },
+  "turnFailed": {
+    "message": "A resposta falhou."
+  },
+  "turnStepLimit": {
+    "message": "Interrompido no limite de etapas."
+  },
+  "summarised": {
+    "message": "Mensagens anteriores foram resumidas."
+  },
+  "earlier": {
+    "message": "Ver mensagens anteriores"
+  },
+  "bridgeMissingChat": {
+    "message": "A ponte do D1V não está registrada neste navegador. Execute isto em um terminal e pressione Tentar de novo:"
+  },
+  "bridgeDownChat": {
+    "message": "A ponte do D1V parou. Pressione Tentar de novo para reiniciá-la."
+  },
+  "daemonDownChat": {
+    "message": "O serviço do D1V não está em execução. Abra o app D1V ou execute “d1v daemon run” em um terminal."
+  },
+  "controlStoppedChat": {
+    "message": "O controle do navegador está parado: o agente pode conversar, mas não usar o navegador."
+  },
+  "sendFailed": {
+    "message": "Não foi possível enviar: {error}"
+  },
+  "loadFailed": {
+    "message": "Não foi possível carregar: {error}"
+  },
+  "steps_one": {
+    "message": "{count} etapa"
+  },
+  "steps_many": {
+    "message": "{count} etapas"
+  },
+  "steps_other": {
+    "message": "{count} etapas"
+  },
+  "hiddenChars_one": {
+    "message": "{count} caractere (oculto)"
+  },
+  "hiddenChars_many": {
+    "message": "{count} caracteres (ocultos)"
+  },
+  "hiddenChars_other": {
+    "message": "{count} caracteres (ocultos)"
   }
 }
