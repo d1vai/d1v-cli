@@ -28,6 +28,9 @@ pub enum ToExtension {
         /// Where the bridge is registered, per browser (for the settings page).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         browsers: Vec<BrowserState>,
+        /// Set while the extension is loaded unpacked: what D1V's copy now holds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
     },
     Status {
         daemon: DaemonState,
@@ -219,6 +222,7 @@ mod tests {
             version: "1".into(),
             tools: vec![],
             socket: Some("/tmp/d1vd.sock".into()),
+            build: None,
             browsers: vec![BrowserState {
                 browser: "chrome".into(),
                 name: "Google Chrome".into(),

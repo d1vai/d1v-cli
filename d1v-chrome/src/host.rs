@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use d1v_core::Paths;
 use tracing::instrument::WithSubscriber;
 
-use crate::{BridgeConfig, manifest};
+use crate::{BridgeConfig, extension, manifest};
 
 /// The user's home, where browsers keep their data.
 pub fn home_dir() -> Option<PathBuf> {
@@ -33,6 +33,7 @@ pub async fn serve(origin: Option<String>) -> ! {
         }
         tracing::info!(%origin, version = env!("CARGO_PKG_VERSION"), "chrome bridge starting");
         let mut config = BridgeConfig::new(paths.endpoint());
+        config.extension_build = extension::refresh(&paths.root.join("chrome").join("extension"));
         if let Some(home) = home_dir() {
             config.browsers = manifest::browser_states(&home);
         }

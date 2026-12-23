@@ -62,6 +62,9 @@ its result carries the detail `{"connect_browser": true}`, from which the app dr
    id is always `pmgjgahooincifekbjadabibajipjdnc`, the only origin the host manifest
    allows. (The private half of that key pair was discarded; it is never needed for an
    unpacked extension. A Web Store release gets its own id, see above.)
+   The copy D1V unpacks itself (`<local home>/chrome/extension`) is brought up to date
+   when the bridge starts, and the extension then reloads once; nothing to do by hand
+   after an update.
 
 3. Start the daemon (the D1V app, or `d1v daemon run`). Click the toolbar icon: it
    opens the D1V side panel (there is no popup), which shows the bridge and daemon

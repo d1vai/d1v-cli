@@ -9,6 +9,7 @@
 // Each test prints PASS/FAIL; the process exits non-zero on any failure.
 
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import * as L from './lib.mjs';
 import { toolReply, textReply } from './lib.mjs';
 import { checkLocales, checkMatching } from './check-locales.mjs';
@@ -776,6 +777,46 @@ test('chat: without the daemon, and without the bridge, it says what to do', asy
   await L.until('bridge missing', async () => /d1v daemon chrome install/.test(await textOf('#banner')), { timeout: 30000 });
   await side.close();
   fs.renameSync(`${manifest}.off`, manifest);
+});
+
+test('after an update of D1V the unpacked extension asks to reload, once', async () => {
+  // D1V's own unpacked copy, which the bridge writes its files over.
+  const copy = `${env.home}/chrome/extension`;
+  fs.mkdirSync(copy, { recursive: true });
+  fs.writeFileSync(`${copy}/manifest.json`, '{}');
+  // A new bridge, as after the daemon was replaced.
+  // Only the one this Chrome started: it may be a grandchild.
+  const reconnect = () => {
+    const rows = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' })
+      .split('\n').map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean);
+    const ours = new Set([env.chrome.child.pid]);
+    for (let size = 0; size !== ours.size;) {
+      size = ours.size;
+      for (const [, pid, parent] of rows) if (ours.has(Number(parent))) ours.add(Number(pid));
+    }
+    const bridges = rows.filter(([, pid, , command]) => ours.has(Number(pid)) && command.includes('daemon chrome-bridge'));
+    assert(bridges.length, 'no bridge to restart', rows.filter((r) => r[3].includes('chrome-bridge')).map((r) => r[0]));
+    for (const [, pid] of bridges) process.kill(Number(pid), 'SIGTERM');
+  };
+  const seen = () => worker(`chrome.storage.local.get('extensionBuild').then((s) => s.extensionBuild)`).catch(() => null);
+  await env.quitChrome();
+  await env.relaunchChrome();
+  await L.until('the first build is remembered', seen, { timeout: 20000 });
+  // Counted instead of done: Chrome does not restart an extension loaded from the
+  // command line after a reload.
+  await worker(`(globalThis.reloads = 0, chrome.runtime.reload = () => { globalThis.reloads += 1; }, true)`);
+  await worker(`chrome.storage.local.set({ extensionBuild: 'older' })`);
+  reconnect();
+  await L.until('the reload', () => worker('globalThis.reloads === 1'), { timeout: 45000 });
+  assert(fs.readFileSync(`${copy}/manifest.json`, 'utf8').includes('"key"'), 'the copy was brought up to date');
+  const build = await seen();
+  assert(build && build !== 'older', 'the new build is remembered', build);
+  const starts = () => fs.readFileSync(env.bridgeLog, 'utf8').split('chrome bridge starting').length - 1;
+  const before = starts();
+  reconnect();
+  await L.until('another bridge', () => starts() > before, { timeout: 45000 });
+  await L.sleep(1500);
+  assert(await worker('globalThis.reloads === 1'), 'the same build does not reload again');
 });
 
 // ---------------------------------------------------------------------------

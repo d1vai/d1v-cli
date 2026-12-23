@@ -139,6 +139,15 @@ function scheduleReconnect() {
   }, delay);
 }
 
+// D1V writes its new files over an unpacked extension when it is updated; Chrome only
+// reads them on a reload. The first build seen is the one already running.
+async function reloadIfUpdated(build) {
+  const { extensionBuild } = await chrome.storage.local.get('extensionBuild');
+  if (extensionBuild === build) return;
+  await chrome.storage.local.set({ extensionBuild: build });
+  if (extensionBuild) chrome.runtime.reload();
+}
+
 function onHostMessage(message) {
   // The chat's traffic (streamed text among it) changes nothing the status views show.
   if (message.type === 'panel_reply') {
@@ -153,6 +162,7 @@ function onHostMessage(message) {
     case 'welcome':
       backoff = 1000;
       state.host = { version: message.version, socket: message.socket || null, browsers: message.browsers || [] };
+      if (message.build) reloadIfUpdated(message.build);
       break;
     case 'status':
       state.daemon = message.daemon;

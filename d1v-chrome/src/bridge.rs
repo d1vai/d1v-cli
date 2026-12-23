@@ -59,6 +59,8 @@ pub struct BridgeConfig {
     /// The folder the side panel's sessions work in. They are told apart from all other
     /// sessions by it.
     pub panel_dir: PathBuf,
+    /// Names the files of the unpacked extension, which reloads itself when they changed.
+    pub extension_build: Option<String>,
 }
 
 impl BridgeConfig {
@@ -73,6 +75,7 @@ impl BridgeConfig {
             max_in_flight: 16,
             queue: 256,
             browsers: Vec::new(),
+            extension_build: None,
         }
     }
 }
@@ -168,6 +171,7 @@ where
             tools: tools::descriptors().into_iter().map(|t| t.name).collect(),
             socket: Some(shared.config.socket.display().to_string()),
             browsers: shared.config.browsers.clone(),
+            build: shared.config.extension_build.clone(),
         })
         .await;
 
