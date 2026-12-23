@@ -291,6 +291,7 @@ impl LlmClient for WholeAgent {
             seen: HashSet::new(),
             aliases: HashMap::new(),
             refused: false,
+            refused_at: 0,
             lending: &lending,
             files: TurnFiles::new(&self.session.cwd),
             users: vec![],
@@ -417,7 +418,9 @@ impl LlmClient for WholeAgent {
                 prompt = vec![json!({"type":"text","text":feedback})];
                 continue;
             }
-            if stop == "cancelled" && std::mem::take(&mut turn.refused) {
+            // Antigravity says it is done, without a word, where the others say cancelled.
+            let silent = stop == "end_turn" && turn.sent == turn.refused_at;
+            if (stop == "cancelled" || silent) && std::mem::take(&mut turn.refused) {
                 resumed_after_refusal += 1;
                 if resumed_after_refusal > 3 {
                     break;
@@ -1127,6 +1130,8 @@ struct Turn<'a> {
     aliases: HashMap<String, String>,
     /// Something was refused without the user: some agents end their turn there.
     refused: bool,
+    /// How much text there was by then.
+    refused_at: usize,
     lending: &'a Lending,
     files: TurnFiles,
     /// The user messages the agent's conversation holds.
@@ -1262,7 +1267,10 @@ impl Turn<'_> {
                     if stop {
                         return Err(LlmError::Cancelled);
                     }
-                    self.refused |= !allowed && said.is_none();
+                    if !allowed && said.is_none() {
+                        self.refused = true;
+                        self.refused_at = self.sent;
+                    }
                     // Claude Code and Codex have read it already, within this turn.
                     if said.is_some() && !matches!(self.kind, Kind::Claude | Kind::Codex) {
                         feedback = said;

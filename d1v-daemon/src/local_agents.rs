@@ -254,7 +254,8 @@ fn valid(id: &str) -> bool {
 
 async fn capture(bin: &Path, args: &[&str]) -> Option<String> {
     let timeout = match args {
-        ["--help"] => 10,
+        // CodeBuddy takes 20 to 50 seconds to print it.
+        ["--help"] => 60,
         ["models"] if bin.file_stem().is_some_and(|name| name == "agy") => 10,
         _ => 4,
     };
@@ -387,7 +388,12 @@ async fn listed(id: &'static str, bin: &Path) -> Listed {
     });
     match last {
         Some(last) => last,
-        None => asking.await.unwrap_or_default(),
+        // The first time, the picker does not wait for a slow one: it is asked to the end
+        // all the same, and the answer is there the next time.
+        None => match tokio::time::timeout(Duration::from_secs(10), asking).await {
+            Ok(found) => found.unwrap_or_default(),
+            Err(_) => vec![],
+        },
     }
 }
 
@@ -425,7 +431,7 @@ async fn ask_models(id: &str, bin: &Path) -> Listed {
             }
             _ => vec![],
         },
-        "copilot" => crate::acp::copilot_models(&bin)
+        "copilot" => crate::acp::copilot_models(bin)
             .await
             .into_iter()
             .filter(|m| valid(m))

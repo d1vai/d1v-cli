@@ -73,6 +73,8 @@ struct Bridge {
     seen: HashSet<String>,
     /// It ended the turn over a refusal, which it reports as done.
     stopped: bool,
+    /// Input, cached and output tokens reported so far: it counts over its whole life.
+    counted: [u64; 3],
 }
 
 impl Dialect for Bridge {
@@ -114,11 +116,16 @@ impl Dialect for Bridge {
                     if self.stopped && result["stopReason"] == "end_turn" {
                         result["stopReason"] = json!("cancelled");
                     }
-                    // It counts what was cached as input as well.
-                    let count = |key: &str| result["usage"][key].as_u64().unwrap_or(0);
-                    let fresh = count("inputTokens").saturating_sub(count("cachedReadTokens"));
                     if result["usage"].is_object() {
-                        result["usage"]["inputTokens"] = json!(fresh);
+                        const KEYS: [&str; 3] = ["inputTokens", "cachedReadTokens", "outputTokens"];
+                        let total = KEYS.map(|key| result["usage"][key].as_u64().unwrap_or(0));
+                        let [input, cached, output] =
+                            [0, 1, 2].map(|i| total[i].saturating_sub(self.counted[i]));
+                        self.counted = total;
+                        // It counts what was cached as input as well.
+                        result["usage"]["inputTokens"] = json!(input.saturating_sub(cached));
+                        result["usage"]["cachedReadTokens"] = json!(cached);
+                        result["usage"]["outputTokens"] = json!(output);
                     }
                 }
                 to_client(frame)
@@ -298,6 +305,14 @@ mod tests {
         let end = &bridge.incoming(end).to_client[0]["result"];
         assert_eq!(end["stopReason"], "cancelled");
         assert_eq!(end["usage"]["inputTokens"], 2);
+
+        // The next turn is told the total so far.
+        bridge.outgoing(json!({"id":5,"method":"session/prompt"}));
+        let end = json!({"id":5,"result":{"stopReason":"end_turn",
+            "usage":{"inputTokens":25,"cachedReadTokens":20}}});
+        let end = &bridge.incoming(end).to_client[0]["result"];
+        assert_eq!(end["usage"]["inputTokens"], 3);
+        assert_eq!(end["usage"]["cachedReadTokens"], 12);
     }
 
     #[test]

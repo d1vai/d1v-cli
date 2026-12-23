@@ -6,7 +6,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 // Copilot SDK uses Content-Length framing, distinct from ACP's JSON lines.
 // Read the catalogue without opening empty conversations or copying GitHub credentials.
 pub async fn copilot_info(bin: &Path, method: &str) -> Option<Value> {
-    tokio::time::timeout(Duration::from_secs(7), async {
+    // Listing its models takes 5 to 11 seconds, longer on a busy machine.
+    tokio::time::timeout(Duration::from_secs(20), async {
         use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().ok()?;
         let mut child = crate::local_agents::command(bin)
