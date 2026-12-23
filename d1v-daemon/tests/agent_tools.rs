@@ -16,7 +16,7 @@ use fake_agent::World;
 use serde_json::{Value, json};
 
 /// Goes on when the test says so.
-const HOLD: &str = r#"while [ ! -e "$HOME/go" ]; do sleep 0.05; done; rm "$HOME/go"
+const HOLD: &str = r#"while [ ! -e "$HOME/go" ]; do [ -d "$HOME" ] || exit; sleep 0.05; done; rm "$HOME/go"
 "#;
 
 /// The server as an agent uses it.
