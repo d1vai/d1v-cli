@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - AI ブラウザエージェント",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "ローカルの D1V エージェントが、あなたの Chrome で共有したタブを操作できるようにします。",
+    "message": "サイドパネルの AI エージェント。ページについて質問、要約、クリックやフォーム入力を自動化。モデルは自由に選べます。D1V が必要です。",
     "description": "Extension description."
   },
   "actionTitle": {

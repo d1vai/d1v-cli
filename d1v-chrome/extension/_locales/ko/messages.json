@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - AI 브라우저 에이전트",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "로컬 D1V 에이전트가 내 Chrome에서 공유한 탭으로 작업할 수 있게 합니다.",
+    "message": "사이드 패널의 AI 에이전트: 웹페이지와 대화하고 요약하며 클릭과 양식 작성을 자동화합니다. 모델 선택 가능, D1V 필요.",
     "description": "Extension description."
   },
   "actionTitle": {

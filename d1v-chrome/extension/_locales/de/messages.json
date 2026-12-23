@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - KI-Browser-Agent",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "Lässt deinen lokalen D1V-Agenten in deinem eigenen Chrome in den Tabs arbeiten, die du mit ihm teilst.",
+    "message": "KI-Agent in der Seitenleiste: mit Webseiten chatten, Klicks und Formulare automatisieren, Modell frei wählen. Benötigt D1V.",
     "description": "Extension description."
   },
   "actionTitle": {

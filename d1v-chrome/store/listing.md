@@ -8,7 +8,7 @@ Upload `target/d1v-chrome-extension-<version>.zip`
 
 - **Category:** Developer Tools
 - **Language:** English (the package also localises the name and description)
-- **Name:** D1V for Chrome
+- **Name:** taken from the package (D1V for Chrome - AI Browser Agent).
 - **Summary:** taken from the package.
 - **Description:**
 

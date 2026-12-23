@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - Agente de IA",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "Permite que seu agente local do D1V trabalhe nas guias que você compartilhar com ele, no seu próprio Chrome.",
+    "message": "Agente de IA no painel lateral: converse com qualquer página, automatize cliques e formulários e escolha o modelo. Requer o D1V.",
     "description": "Extension description."
   },
   "actionTitle": {

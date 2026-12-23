@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 pub const HOST_NAME: &str = "ai.d1v.chrome_bridge";
 /// Id of the D1V extension, fixed by the public `key` in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "pmgjgahooincifekbjadabibajipjdnc";
+/// The id the Chrome Web Store assigned to the listing.
+pub const STORE_EXTENSION_ID: &str = "hnjgaboolhoifmjdjdldidpnfhhocdbm";
 /// Extra extension ids the launcher allows (comma separated), for development builds.
 pub const EXTRA_IDS_ENV: &str = "D1V_CHROME_EXTENSION_IDS";
 /// How `d1v` is started as the bridge.
@@ -285,7 +287,9 @@ pub fn launcher_script(
 }
 
 pub fn allowed_origins(extra_ids: &[String]) -> Vec<String> {
-    std::iter::once(EXTENSION_ID.to_string())
+    [EXTENSION_ID, STORE_EXTENSION_ID]
+        .map(str::to_string)
+        .into_iter()
         .chain(extra_ids.iter().cloned())
         .map(|id| format!("chrome-extension://{id}/"))
         .collect()
@@ -312,7 +316,10 @@ pub fn origin_allowed(origin: &str, extra_ids: &[String]) -> bool {
         return false;
     };
     let id = rest.strip_suffix('/').unwrap_or(rest);
-    valid_extension_id(id) && (id == EXTENSION_ID || extra_ids.iter().any(|extra| extra == id))
+    valid_extension_id(id)
+        && (id == EXTENSION_ID
+            || id == STORE_EXTENSION_ID
+            || extra_ids.iter().any(|extra| extra == id))
 }
 
 /// Extra ids from [`EXTRA_IDS_ENV`].
@@ -613,7 +620,10 @@ mod tests {
         assert_eq!(manifest["type"], "stdio");
         assert_eq!(
             manifest["allowed_origins"],
-            json!([format!("chrome-extension://{EXTENSION_ID}/")])
+            json!([
+                format!("chrome-extension://{EXTENSION_ID}/"),
+                format!("chrome-extension://{STORE_EXTENSION_ID}/")
+            ])
         );
         let launcher = PathBuf::from(manifest["path"].as_str().unwrap());
         assert!(launcher.is_absolute());
@@ -707,7 +717,7 @@ mod tests {
             &std::fs::read(browsers()[0].manifest_path(home.path())).unwrap(),
         )
         .unwrap();
-        assert_eq!(manifest["allowed_origins"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["allowed_origins"].as_array().unwrap().len(), 3);
         let script = std::fs::read_to_string(launcher_path(&good.launcher_dir)).unwrap();
         #[cfg(not(windows))]
         assert!(script.contains(&format!("{EXTRA_IDS_ENV}='{extra}'")));

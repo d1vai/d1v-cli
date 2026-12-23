@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - AI Browser Agent",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "Lets your local D1V agent work in the tabs you share with it, in your own Chrome.",
+    "message": "AI agent in your side panel: chat with any web page, automate clicks and form filling, and pick your model. Runs with D1V.",
     "description": "Extension description."
   },
   "actionTitle": {

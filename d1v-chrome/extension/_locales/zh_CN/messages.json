@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - AI 浏览器助手",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "让本地 D1V 智能体在你的 Chrome 中使用你共享给它的标签页。",
+    "message": "侧边栏 AI 智能体：和任意网页对话、总结内容、自动点击和填表，可自选大模型或本地模型。需配合 D1V 使用。",
     "description": "Extension description."
   },
   "actionTitle": {

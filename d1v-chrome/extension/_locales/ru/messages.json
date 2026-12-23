@@ -1,10 +1,10 @@
 {
   "extName": {
-    "message": "D1V for Chrome",
+    "message": "D1V for Chrome - ИИ-агент браузера",
     "description": "Extension name in chrome://extensions and the Web Store."
   },
   "extDescription": {
-    "message": "Позволяет локальному агенту D1V работать в вашем Chrome во вкладках, к которым вы дали ему доступ.",
+    "message": "ИИ-агент в боковой панели: чат с любой страницей, автоматизация кликов и форм, выбор модели. Нужен D1V.",
     "description": "Extension description."
   },
   "actionTitle": {

@@ -35,12 +35,9 @@ its result carries the detail `{"connect_browser": true}`, from which the app dr
 
 1. `python3 scripts/package-chrome-extension.py` writes
    `target/d1v-chrome-extension-<version>.zip`, without the manifest's `key`.
-2. Upload it. The store assigns the listing a **new id**, different from the unpacked
-   one.
-3. Add that id to the allowed ids, or the installed extension cannot start the bridge:
-   both `manifest::allowed_origins` and `origin_allowed` in `src/manifest.rs` must
-   accept it next to `EXTENSION_ID`. Then set `STORE_URL` in
-   `d1v-daemon/src/chrome.rs`.
+2. Upload it. A new upload needs a higher `version` in the manifest.
+3. The listing's id, `manifest::STORE_EXTENSION_ID`, is allowed next to the unpacked
+   one. Once the listing is published, set `STORE_URL` in `d1v-daemon/src/chrome.rs`.
 
 ## Install from the CLI
 
