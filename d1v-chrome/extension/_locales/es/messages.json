@@ -352,7 +352,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Todo se queda en este ordenador: la extensión solo se comunica con el programa local de D1V y no carga nada de internet.",
+    "message": "La extensión solo se comunica con el programa D1V local y no carga nada de internet. Lo que envías, y lo que el agente lee de las pestañas compartidas, va al modelo que elijas.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -367,5 +367,152 @@
   },
   "agentWaiting": {
     "message": "El agente te está esperando"
+  },
+  "browserStatus": {
+    "message": "Estado del navegador"
+  },
+  "chatPlaceholder": {
+    "message": "Escribe a D1V…"
+  },
+  "send": {
+    "message": "Enviar"
+  },
+  "stopTurn": {
+    "message": "Detener"
+  },
+  "newChat": {
+    "message": "Nuevo chat"
+  },
+  "history": {
+    "message": "Historial de chats"
+  },
+  "historyEmpty": {
+    "message": "Aún no hay chats."
+  },
+  "model": {
+    "message": "Modelo"
+  },
+  "modelsLoading": {
+    "message": "Cargando modelos…"
+  },
+  "noModels": {
+    "message": "No hay modelos: añade uno en la app D1V"
+  },
+  "modelUnavailable": {
+    "message": "{name} (no disponible)"
+  },
+  "welcomeTitle": {
+    "message": "Pregunta sobre esta página"
+  },
+  "welcomeHelp": {
+    "message": "El agente puede leer y actuar en la pestaña que compartas, en los sitios que permitas. Pregunta antes de actuar."
+  },
+  "addTab": {
+    "message": "Pestaña actual"
+  },
+  "removeTab": {
+    "message": "No compartir esta pestaña con el mensaje"
+  },
+  "sentWithTab": {
+    "message": "Enviado con esta pestaña"
+  },
+  "queued": {
+    "message": "En cola"
+  },
+  "removeQueued": {
+    "message": "Quitar este mensaje en cola"
+  },
+  "approvalTitle": {
+    "message": "¿Permitir esta acción?"
+  },
+  "approvalSite": {
+    "message": "Sitio:"
+  },
+  "approvalSiteUnknown": {
+    "message": "desconocido"
+  },
+  "allowOnce": {
+    "message": "Permitir una vez"
+  },
+  "approvalExpired": {
+    "message": "Esa solicitud ya no está pendiente."
+  },
+  "actionClick": {
+    "message": "Hacer clic"
+  },
+  "actionType": {
+    "message": "Escribir texto"
+  },
+  "actionKey": {
+    "message": "Pulsar una tecla"
+  },
+  "actionNavigate": {
+    "message": "Ir a una página"
+  },
+  "actionOpen": {
+    "message": "Abrir una pestaña"
+  },
+  "actionClose": {
+    "message": "Cerrar una pestaña"
+  },
+  "actionActivate": {
+    "message": "Cambiar de pestaña"
+  },
+  "actionScript": {
+    "message": "Ejecutar JavaScript"
+  },
+  "actionBatch": {
+    "message": "Varias acciones"
+  },
+  "turnInterrupted": {
+    "message": "Detenido."
+  },
+  "turnFailed": {
+    "message": "La respuesta falló."
+  },
+  "turnStepLimit": {
+    "message": "Detenido en el límite de pasos."
+  },
+  "summarised": {
+    "message": "Los mensajes anteriores se resumieron."
+  },
+  "earlier": {
+    "message": "Ver mensajes anteriores"
+  },
+  "bridgeMissingChat": {
+    "message": "El puente de D1V no está registrado en este navegador. Ejecuta esto en una terminal y pulsa Reintentar:"
+  },
+  "bridgeDownChat": {
+    "message": "El puente de D1V se detuvo. Pulsa Reintentar para iniciarlo."
+  },
+  "daemonDownChat": {
+    "message": "El servicio de D1V no está en marcha. Abre la app D1V o ejecuta “d1v daemon run” en una terminal."
+  },
+  "controlStoppedChat": {
+    "message": "El control del navegador está detenido: el agente puede conversar pero no usar el navegador."
+  },
+  "sendFailed": {
+    "message": "No se pudo enviar: {error}"
+  },
+  "loadFailed": {
+    "message": "No se pudo cargar: {error}"
+  },
+  "steps_one": {
+    "message": "{count} paso"
+  },
+  "steps_many": {
+    "message": "{count} pasos"
+  },
+  "steps_other": {
+    "message": "{count} pasos"
+  },
+  "hiddenChars_one": {
+    "message": "{count} carácter (oculto)"
+  },
+  "hiddenChars_many": {
+    "message": "{count} caracteres (ocultos)"
+  },
+  "hiddenChars_other": {
+    "message": "{count} caracteres (ocultos)"
   }
 }

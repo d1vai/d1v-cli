@@ -5,13 +5,17 @@
 // and so does an attached debugger (Chrome 118+). When the bridge is not installed
 // the port closes at once; a one-minute alarm wakes the worker to try again.
 
-import { runTool, ToolError, detachAll, sharedTabs, attachedCount, sitePattern, isShared } from './tools.js';
+import { runTool, ToolError, detachAll, sharedTabs, attachedCount, sitePattern, isShared, approvalTarget } from './tools.js';
 import * as Groups from './taskgroups.js';
 import * as Settings from './settings.js';
 
 const HOST = 'ai.d1v.chrome_bridge';
 const MAX_MESSAGE_BYTES = 48 * 1024 * 1024; // Chrome's limit towards the host is 64 MiB
 const CHUNK_CHARS = 8 * 1024 * 1024;
+// What the side panel's chat may ask the bridge (which checks the same list and only
+// serves the panel's own sessions).
+const CHAT_METHODS = new Set(['models', 'sessions', 'create', 'open', 'send', 'interrupt', 'approve', 'unqueue']);
+const CHAT_TIMEOUT_MS = 70000;
 
 const state = {
   port: null,
@@ -30,6 +34,8 @@ const state = {
 
 let settings = Settings.DEFAULTS;
 const panels = new Set();
+const chatRequests = new Map(); // id -> resolve
+let nextChatId = 1;
 
 let backoff = 1000;
 let reconnectTimer = null;
@@ -113,6 +119,8 @@ function connect() {
     state.bridgeError = error || 'the bridge exited';
     state.daemon = 'unknown';
     abortAll('the bridge disconnected');
+    for (const resolve of chatRequests.values()) resolve({ ok: false, code: 'bridge_unavailable', error: 'the bridge disconnected' });
+    chatRequests.clear();
     Groups.endAll().then(changed);
     changed();
     scheduleReconnect();
@@ -132,6 +140,15 @@ function scheduleReconnect() {
 }
 
 function onHostMessage(message) {
+  // The chat's traffic (streamed text among it) changes nothing the status views show.
+  if (message.type === 'panel_reply') {
+    chatRequests.get(message.id)?.({ ok: message.ok, result: message.result, error: message.error, code: message.code });
+    return;
+  }
+  if (message.type === 'panel_notify') {
+    toPanels({ type: 'chat', method: message.method, params: message.params });
+    return;
+  }
   switch (message.type) {
     case 'welcome':
       backoff = 1000;
@@ -174,6 +191,32 @@ function onHostMessage(message) {
       break;
   }
   changed();
+}
+
+function chatRequest(method, params) {
+  if (!CHAT_METHODS.has(method)) return Promise.resolve({ ok: false, code: 'not_allowed', error: 'this method is not available' });
+  if (!state.port) return Promise.resolve({ ok: false, code: 'bridge_unavailable', error: state.bridgeError || 'the bridge is not running' });
+  const id = nextChatId++;
+  return new Promise((resolve) => {
+    const done = (reply) => {
+      clearTimeout(timer);
+      chatRequests.delete(id);
+      resolve(reply);
+    };
+    const timer = setTimeout(() => done({ ok: false, code: 'timeout', error: 'no answer in time' }), CHAT_TIMEOUT_MS);
+    chatRequests.set(id, done);
+    post({ type: 'panel', id, method, params: params || {} });
+  });
+}
+
+function toPanels(message) {
+  for (const port of panels) {
+    try {
+      port.postMessage(message);
+    } catch (_) {
+      panels.delete(port);
+    }
+  }
 }
 
 async function handleCall(message) {
@@ -340,13 +383,7 @@ function changed() {
       activity: state.activity,
       session: state.session,
     }).catch(() => {});
-    for (const port of panels) {
-      try {
-        port.postMessage({ type: 'state', state: view });
-      } catch (_) {
-        panels.delete(port);
-      }
-    }
+    toPanels({ type: 'state', state: view });
   }, 50);
 }
 
@@ -371,9 +408,14 @@ async function onPanel(message) {
       break;
     case 'share': {
       const tab = await chrome.tabs.get(Number(message.tabId));
-      await Groups.share(tab, null);
+      await Groups.share(tab, message.sessionId || null);
+      changed();
       break;
     }
+    case 'chat':
+      return chatRequest(String(message.method || ''), message.params);
+    case 'approvalTarget':
+      return { target: await approvalTarget(message.args || {}) };
     case 'unshare':
       await Groups.unshare(Number(message.tabId));
       break;

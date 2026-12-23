@@ -344,7 +344,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "すべてはこのコンピュータ内で完結します。拡張機能はローカルの D1V プログラムとだけ通信し、インターネットから何も読み込みません。",
+    "message": "拡張機能はローカルの D1V プログラムとだけ通信し、インターネットから何も読み込みません。送信した内容と、エージェントが共有タブから読んだ内容は、選んだモデルに送られます。",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -359,5 +359,140 @@
   },
   "agentWaiting": {
     "message": "エージェントがあなたを待っています"
+  },
+  "browserStatus": {
+    "message": "ブラウザーの状態"
+  },
+  "chatPlaceholder": {
+    "message": "D1V にメッセージ…"
+  },
+  "send": {
+    "message": "送信"
+  },
+  "stopTurn": {
+    "message": "停止"
+  },
+  "newChat": {
+    "message": "新しいチャット"
+  },
+  "history": {
+    "message": "チャット履歴"
+  },
+  "historyEmpty": {
+    "message": "チャットはまだありません。"
+  },
+  "model": {
+    "message": "モデル"
+  },
+  "modelsLoading": {
+    "message": "モデルを読み込み中…"
+  },
+  "noModels": {
+    "message": "利用できるモデルがありません。D1V アプリで追加してください"
+  },
+  "modelUnavailable": {
+    "message": "{name}（利用不可）"
+  },
+  "welcomeTitle": {
+    "message": "このページについて聞く"
+  },
+  "welcomeHelp": {
+    "message": "エージェントは、共有したタブで、許可したサイトの読み取りと操作ができます。操作の前に確認します。"
+  },
+  "addTab": {
+    "message": "現在のタブ"
+  },
+  "removeTab": {
+    "message": "このタブをメッセージに含めない"
+  },
+  "sentWithTab": {
+    "message": "このタブと一緒に送信"
+  },
+  "queued": {
+    "message": "待機中"
+  },
+  "removeQueued": {
+    "message": "待機中のメッセージを削除"
+  },
+  "approvalTitle": {
+    "message": "この操作を許可しますか？"
+  },
+  "approvalSite": {
+    "message": "サイト："
+  },
+  "approvalSiteUnknown": {
+    "message": "不明"
+  },
+  "allowOnce": {
+    "message": "今回のみ許可"
+  },
+  "approvalExpired": {
+    "message": "この確認はもう受け付けていません。"
+  },
+  "actionClick": {
+    "message": "クリック"
+  },
+  "actionType": {
+    "message": "テキストを入力"
+  },
+  "actionKey": {
+    "message": "キーを押す"
+  },
+  "actionNavigate": {
+    "message": "ページを移動"
+  },
+  "actionOpen": {
+    "message": "タブを開く"
+  },
+  "actionClose": {
+    "message": "タブを閉じる"
+  },
+  "actionActivate": {
+    "message": "タブを切り替える"
+  },
+  "actionScript": {
+    "message": "JavaScript を実行"
+  },
+  "actionBatch": {
+    "message": "複数の操作"
+  },
+  "turnInterrupted": {
+    "message": "停止しました。"
+  },
+  "turnFailed": {
+    "message": "応答に失敗しました。"
+  },
+  "turnStepLimit": {
+    "message": "ステップ上限で停止しました。"
+  },
+  "summarised": {
+    "message": "以前のメッセージは要約されました。"
+  },
+  "earlier": {
+    "message": "以前のメッセージを表示"
+  },
+  "bridgeMissingChat": {
+    "message": "D1V ブリッジがこのブラウザーに登録されていません。ターミナルで次を実行してから「再試行」を押してください："
+  },
+  "bridgeDownChat": {
+    "message": "D1V ブリッジが停止しました。「再試行」で再起動します。"
+  },
+  "daemonDownChat": {
+    "message": "D1V デーモンが起動していません。D1V アプリを起動するか、ターミナルで「d1v daemon run」を実行してください。"
+  },
+  "controlStoppedChat": {
+    "message": "ブラウザー操作は停止中です。会話はできますが、ブラウザーは使えません。"
+  },
+  "sendFailed": {
+    "message": "送信できませんでした：{error}"
+  },
+  "loadFailed": {
+    "message": "読み込めませんでした：{error}"
+  },
+  "steps_other": {
+    "message": "{count} ステップ"
+  },
+  "hiddenChars_other": {
+    "message": "{count} 文字（非表示）"
   }
 }

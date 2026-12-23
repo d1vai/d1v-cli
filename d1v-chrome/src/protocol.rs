@@ -61,6 +61,22 @@ pub enum ToExtension {
     },
     /// The daemon stopped waiting for this call; abandon it.
     Cancel { id: u64, reason: String },
+    /// The answer to a [`FromExtension::Panel`] request.
+    PanelReply {
+        id: u64,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Value::is_null")]
+        result: Value,
+        /// Why it failed, for the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+        /// `daemon_unavailable`, `not_allowed`, `invalid`, `busy` or `daemon`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    /// Something happened in a session of the side panel: `event`, `stream.delta`,
+    /// `session.changed` or `inbox.changed`.
+    PanelNotify { method: String, params: Value },
 }
 
 /// Whether one browser knows the bridge.
@@ -92,6 +108,14 @@ pub enum FromExtension {
     },
     /// A window of this browser was focused: new tasks start here.
     Focus,
+    /// A request of the side panel's chat. Only the methods the bridge lists are served
+    /// (`bridge::panel::METHODS`), and only for the panel's own sessions.
+    Panel {
+        id: u64,
+        method: String,
+        #[serde(default)]
+        params: Value,
+    },
     Result {
         id: u64,
         ok: bool,

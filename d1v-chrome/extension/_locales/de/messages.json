@@ -348,7 +348,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Alles bleibt auf diesem Computer: Die Erweiterung kommuniziert nur mit dem lokalen D1V-Programm und lädt nichts aus dem Internet.",
+    "message": "Die Erweiterung spricht nur mit dem lokalen D1V-Programm und lädt nichts aus dem Internet. Was Sie senden und was der Agent aus geteilten Tabs liest, geht an das gewählte Modell.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -363,5 +363,146 @@
   },
   "agentWaiting": {
     "message": "Der Agent wartet auf dich"
+  },
+  "browserStatus": {
+    "message": "Browserstatus"
+  },
+  "chatPlaceholder": {
+    "message": "Nachricht an D1V…"
+  },
+  "send": {
+    "message": "Senden"
+  },
+  "stopTurn": {
+    "message": "Stopp"
+  },
+  "newChat": {
+    "message": "Neuer Chat"
+  },
+  "history": {
+    "message": "Chatverlauf"
+  },
+  "historyEmpty": {
+    "message": "Noch keine Chats."
+  },
+  "model": {
+    "message": "Modell"
+  },
+  "modelsLoading": {
+    "message": "Modelle werden geladen…"
+  },
+  "noModels": {
+    "message": "Kein Modell verfügbar: in der D1V-App hinzufügen"
+  },
+  "modelUnavailable": {
+    "message": "{name} (nicht verfügbar)"
+  },
+  "welcomeTitle": {
+    "message": "Fragen zu dieser Seite"
+  },
+  "welcomeHelp": {
+    "message": "Der Agent kann im geteilten Tab auf erlaubten Websites lesen und handeln. Er fragt, bevor er handelt."
+  },
+  "addTab": {
+    "message": "Aktueller Tab"
+  },
+  "removeTab": {
+    "message": "Diesen Tab nicht mit der Nachricht teilen"
+  },
+  "sentWithTab": {
+    "message": "Mit diesem Tab gesendet"
+  },
+  "queued": {
+    "message": "Wartet"
+  },
+  "removeQueued": {
+    "message": "Wartende Nachricht entfernen"
+  },
+  "approvalTitle": {
+    "message": "Diese Aktion erlauben?"
+  },
+  "approvalSite": {
+    "message": "Website:"
+  },
+  "approvalSiteUnknown": {
+    "message": "unbekannt"
+  },
+  "allowOnce": {
+    "message": "Einmal erlauben"
+  },
+  "approvalExpired": {
+    "message": "Diese Anfrage wartet nicht mehr."
+  },
+  "actionClick": {
+    "message": "Klicken"
+  },
+  "actionType": {
+    "message": "Text eingeben"
+  },
+  "actionKey": {
+    "message": "Taste drücken"
+  },
+  "actionNavigate": {
+    "message": "Seite aufrufen"
+  },
+  "actionOpen": {
+    "message": "Tab öffnen"
+  },
+  "actionClose": {
+    "message": "Tab schließen"
+  },
+  "actionActivate": {
+    "message": "Tab wechseln"
+  },
+  "actionScript": {
+    "message": "JavaScript ausführen"
+  },
+  "actionBatch": {
+    "message": "Mehrere Aktionen"
+  },
+  "turnInterrupted": {
+    "message": "Angehalten."
+  },
+  "turnFailed": {
+    "message": "Die Antwort ist fehlgeschlagen."
+  },
+  "turnStepLimit": {
+    "message": "Am Schrittlimit angehalten."
+  },
+  "summarised": {
+    "message": "Frühere Nachrichten wurden zusammengefasst."
+  },
+  "earlier": {
+    "message": "Frühere Nachrichten anzeigen"
+  },
+  "bridgeMissingChat": {
+    "message": "Die D1V-Bridge ist in diesem Browser nicht registriert. Führen Sie dies im Terminal aus und drücken Sie dann Erneut versuchen:"
+  },
+  "bridgeDownChat": {
+    "message": "Die D1V-Bridge wurde beendet. Erneut versuchen startet sie neu."
+  },
+  "daemonDownChat": {
+    "message": "Der D1V-Dienst läuft nicht. Starten Sie die D1V-App oder führen Sie „d1v daemon run“ im Terminal aus."
+  },
+  "controlStoppedChat": {
+    "message": "Die Browsersteuerung ist gestoppt: Der Agent kann chatten, aber den Browser nicht nutzen."
+  },
+  "sendFailed": {
+    "message": "Senden fehlgeschlagen: {error}"
+  },
+  "loadFailed": {
+    "message": "Laden fehlgeschlagen: {error}"
+  },
+  "steps_one": {
+    "message": "{count} Schritt"
+  },
+  "steps_other": {
+    "message": "{count} Schritte"
+  },
+  "hiddenChars_one": {
+    "message": "{count} Zeichen (verborgen)"
+  },
+  "hiddenChars_other": {
+    "message": "{count} Zeichen (verborgen)"
   }
 }

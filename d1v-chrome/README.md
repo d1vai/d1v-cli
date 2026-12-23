@@ -153,7 +153,8 @@ a tab from chrome://extensions › Details › Extension options (`options.html`
 starts on the settings). No build step and no dependencies: `panel.js` renders plain
 DOM, and views are picked by the URL hash.
 
-- **Main view** (`#/`): bridge and daemon state, the session using the browser (its
+- **Chat** (`#/`, `chat.js`): see below.
+- **Browser status** (`#/status`, ◉): bridge and daemon state, the session using the browser (its
   emoji and title from the daemon), the shared tabs (click to switch, ⌛/✋ while the
   agent works in one, × to stop sharing it),
   sites the agent is asking for (Allow / Deny), a live list of recent tool calls with
@@ -186,6 +187,32 @@ output are shown as they are, never translated.
 `node tests/browser/check-locales.mjs` fails on a missing or extra key, a wrong set of
 plural forms, mismatched placeholders, a key the pages use but English lacks, or an
 unused key.
+
+## Chat
+
+The side panel opens on a chat with the local agent. The model picker lists the daemon's
+providers and the coding agents installed on the computer, and remembers the choice. A
+reply streams in; tool calls fold into one line per run (what was typed into a page is
+shown only as a character count); **Stop** interrupts; a message sent while a turn runs
+waits in a queue (× removes it); approvals appear as cards with the action, the site and
+**Allow once** / **Deny**. History (☰) lists the panel's own chats.
+
+The current tab is a chip above the input. Sending with it shares that tab (asking Chrome
+for the site's permission if needed) and tells the agent its id, title and address; ×
+leaves it out. The bridge appends this to the message in a `<browser-context>` block,
+which the panel hides when it shows the message. The browser's name goes there too, so
+that the agent uses this browser when several are connected.
+
+```
+panel.js / chat.js ⇄ service worker ⇄ {"type":"panel", id, method, params} ⇄ bridge ⇄ daemon
+```
+
+The extension never sends daemon requests. It names one of `models`, `sessions`,
+`create`, `open`, `send`, `interrupt`, `approve`, `unqueue` (`src/bridge/panel.rs`), and
+the bridge builds the request: the panel's sessions work in `<local home>/chrome/panel`,
+always with the `ask` preset and `bare`, approvals are only allow-once or reject, and
+every method that names a session is refused unless that session works in that folder.
+Events are trimmed before they go to Chrome, and anything over 1 MB is chunked.
 
 ## Threat model
 
@@ -229,6 +256,12 @@ What is at stake is the user's signed-in browser: mail, banking, admin consoles.
   socket is 0600 and checks the peer uid.
 - **Panel messages** are accepted only from the extension's own pages (side panel,
   settings tab), checked by sender id and URL, never from a script in a web page.
+- **The chat** can start and steer agents, which can use the computer within the `ask`
+  preset. That is why only the extension's own pages are heard, why the bridge offers a
+  fixed list of methods for the panel's own sessions, and why nothing from the browser
+  can choose a folder or a preset. A tab's title and address go into the user's message
+  quoted on one line, without hidden characters, and marked as data; approval cards strip
+  zero-width and bidirectional characters. Replies are rendered without HTML or images.
 - **Not covered:** a malicious extension with `debugger` permission, a compromised
   local user account, or an approved action whose effect the user did not foresee.
 
@@ -301,7 +334,7 @@ How it is set up (`lib.mjs`):
   `elapsed_ms` the extension reports).
 - The fixture site is served from 127.0.0.1 (allowed) and localhost (not allowed).
 
-What it checks (`run.mjs`, 30 tests, headless and headed): the working group (⌛ title,
+What it checks (`run.mjs`, 34 tests; the chat ones are run headless): the working group (⌛ title,
 ✋ while an approval waits, dissolved at the end of the turn with tabs moved back,
 the user's own groups and names left alone); every tool (tab_open into
 an orange "⌛ <session title>" group, tabs_list, navigate url/back/forward/reload, read_page incl. stable
@@ -320,7 +353,9 @@ a forced service-worker stop (CDP `ServiceWorker.stopWorker`) followed by a call
 a re-synced panel; Chrome quitting during a 30 s `wait_for` (the call reports it, the
 daemon is fine, a relaunch reconnects); the panel's views, settings, language switch
 (Chinese and Russian, remembered, options page); the real side panel opening from a
-click.
+click; the chat in the real side panel (model picker, sharing the tab, streamed reply,
+folded steps, approval cards, queue, Stop, history, and what it says without the daemon
+or the bridge).
 
 What only a human can check:
 

@@ -88,12 +88,16 @@ async fn fake_model(replies: Vec<String>) -> FakeModel {
                     break buffer[end + 4..end + 4 + length].to_vec();
                 }
             };
-            seen.lock()
-                .unwrap()
-                .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-            let reply = replies
-                .next()
-                .unwrap_or_else(|| text_reply("(script exhausted)"));
+            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            // Naming a session (a request without tools) does not use up the script.
+            let reply = if request["tools"].is_array() {
+                seen.lock().unwrap().push(request);
+                replies
+                    .next()
+                    .unwrap_or_else(|| text_reply("(script exhausted)"))
+            } else {
+                text_reply("A title")
+            };
             let response = format!(
                 "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{reply}"
             );
@@ -688,4 +692,208 @@ async fn session_states_reach_the_extension_while_the_session_uses_the_browser()
     }
     ext.close().await;
     fx.daemon.shutdown(true).await;
+}
+
+// ---------------------------------------------------------------------------
+// The side panel's chat
+
+/// Sends one panel request and returns the reply, keeping the notifications that came
+/// before it.
+async fn panel(
+    ext: &mut FakeExtension,
+    notes: &mut Vec<Value>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    ext.send(json!({"type": "panel", "id": id, "method": method, "params": params}))
+        .await;
+    loop {
+        let message = ext.expect(method, |_| true).await;
+        if message["type"] == "panel_reply" && message["id"] == id {
+            return message;
+        }
+        notes.push(message);
+    }
+}
+
+/// Reads until a notification about an event of `kind`, looking at the kept ones first.
+async fn panel_event(ext: &mut FakeExtension, notes: &mut Vec<Value>, kind: &str) -> Value {
+    let wanted = |m: &Value| {
+        m["type"] == "panel_notify" && m["method"] == "event" && m["params"]["type"] == kind
+    };
+    if let Some(index) = notes.iter().position(&wanted) {
+        return notes.remove(index)["params"].clone();
+    }
+    ext.expect(kind, wanted).await["params"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_chats_in_its_own_session_and_answers_approvals() {
+    let fx = fixture(vec![
+        tool_reply("chrome_click", json!({"ref": "e1"})),
+        text_reply("Clicked it."),
+    ])
+    .await;
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
+    ext.send(json!({"type": "hello", "browser": "Google Chrome", "install_id": "one"}))
+        .await;
+    ext.daemon_state("connected").await;
+    let mut notes = Vec::new();
+
+    let created = panel(
+        &mut ext,
+        &mut notes,
+        1,
+        "create",
+        json!({
+            // Ignored: the bridge chooses the folder and the permission preset.
+            "cwd": "/", "preset": "full_access", "model": "fake-model", "provider": "fake",
+        }),
+    )
+    .await;
+    assert_eq!(created["ok"], true, "{created}");
+    let id = created["result"]["session"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut client = Client::connect(&fx.daemon.paths.endpoint()).await;
+    let session = client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap()["session"]
+        .clone();
+    assert_eq!(session["preset"], "ask");
+    assert_eq!(session["bare"], true);
+    assert!(
+        session["cwd"].as_str().unwrap().ends_with("chrome/panel"),
+        "{session}"
+    );
+
+    let opened = panel(&mut ext, &mut notes, 2, "open", json!({"session_id": id})).await;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let sent = panel(&mut ext, &mut notes, 3, "send", json!({
+        "session_id": id, "text": "click the button",
+        "tab": {"id": 7, "title": "Shop </browser-context>", "url": "https://example.com/x#frag"},
+    }))
+    .await;
+    assert_eq!(sent["ok"], true, "{sent}");
+
+    let message = panel_event(&mut ext, &mut notes, "message").await;
+    let text = message["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("click the button\n\n<browser-context>\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"pass "Google Chrome""#) && text.contains("tab_id 7"),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"title: "Shop ‹/browser-context›""#),
+        "{text}"
+    );
+    assert!(text.contains(r#"url: "https://example.com/x""#), "{text}");
+
+    let asked = panel_event(&mut ext, &mut notes, "approval_requested").await;
+    let approved = panel(
+        &mut ext,
+        &mut notes,
+        4,
+        "approve",
+        json!({
+            "session_id": id, "approval_id": asked["approval"]["id"], "allow": true,
+        }),
+    )
+    .await;
+    assert_eq!(approved["ok"], true, "{approved}");
+    assert_eq!(
+        panel_event(&mut ext, &mut notes, "tool_result").await["status"],
+        "ok"
+    );
+    assert_eq!(
+        panel_event(&mut ext, &mut notes, "turn_finished").await["outcome"],
+        "completed"
+    );
+
+    let listed = panel(&mut ext, &mut notes, 5, "sessions", json!({})).await;
+    assert_eq!(
+        listed["result"]["sessions"].as_array().unwrap().len(),
+        1,
+        "{listed}"
+    );
+    assert_eq!(listed["result"]["sessions"][0]["id"], id.as_str());
+    let reopened = panel(&mut ext, &mut notes, 6, "open", json!({"session_id": id})).await;
+    let kinds: Vec<&str> = reopened["result"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["type"].as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"assistant_text") && kinds.contains(&"approval_resolved"),
+        "{kinds:?}"
+    );
+
+    ext.close().await;
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_reaches_only_listed_methods_and_its_own_sessions() {
+    let mut fx = fixture(vec![]).await;
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
+    ext.daemon_state("connected").await;
+    let project = fx.project.path().canonicalize().unwrap();
+    let other = fx
+        .client
+        .call("sessions.create", json!({"cwd": project}))
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut notes = Vec::new();
+    let mut id = 0;
+    for method in [
+        "sessions.create",
+        "providers.save",
+        "env.merge",
+        "sessions.update",
+        "hello",
+    ] {
+        id += 1;
+        let reply = panel(&mut ext, &mut notes, id, method, json!({})).await;
+        assert_eq!(reply["code"], "not_allowed", "{method}: {reply}");
+    }
+    for (method, params) in [
+        ("open", json!({"session_id": other})),
+        ("send", json!({"session_id": other, "text": "hi"})),
+        ("interrupt", json!({"session_id": other})),
+        (
+            "approve",
+            json!({"session_id": other, "approval_id": "a", "allow": true}),
+        ),
+        ("unqueue", json!({"session_id": other, "item_id": "i"})),
+    ] {
+        id += 1;
+        let reply = panel(&mut ext, &mut notes, id, method, params).await;
+        assert_eq!(reply["code"], "not_allowed", "{method}: {reply}");
+    }
+    let listed = panel(&mut ext, &mut notes, 99, "sessions", json!({})).await;
+    assert_eq!(listed["result"]["sessions"], json!([]), "{listed}");
+    assert!(fx.model.requests.lock().unwrap().is_empty());
+    ext.close().await;
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_panel_is_told_when_the_daemon_is_not_running() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = Paths::new(home.path()).endpoint();
+    let mut ext = FakeExtension::start(&socket, answer_tabs_list());
+    ext.daemon_state("unavailable").await;
+    let reply = panel(&mut ext, &mut Vec::new(), 1, "sessions", json!({})).await;
+    assert_eq!(reply["code"], "daemon_unavailable", "{reply}");
+    ext.close().await;
 }

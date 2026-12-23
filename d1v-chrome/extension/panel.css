@@ -24,7 +24,7 @@ h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: v
 p { margin: 4px 0; }
 .muted { color: var(--muted); font-size: 12px; }
 code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
-button, select, input { font: inherit; color: inherit; }
+button, select, input, textarea { font: inherit; color: inherit; }
 button { padding: 3px 10px; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
 button:hover { border-color: var(--muted); }
 button.primary { background: var(--accent); border-color: var(--accent); color: Canvas; }
@@ -64,3 +64,47 @@ dd { margin: 0; }
    orange tab group. */
 .badge.working, .badge.waiting { border-color: #f59e0b; color: inherit; }
 .badge.waiting { background: color-mix(in srgb, #f59e0b 18%, transparent); }
+
+/* The chat: a column as tall as the panel, the conversation scrolling in the middle. */
+#chat { display: flex; flex-direction: column; height: 100vh; }
+#chat > header { position: static; }
+#chat-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 12px; }
+.msg { margin: 8px 0; overflow-wrap: anywhere; }
+.msg.user { margin-inline-start: 32px; padding: 6px 10px; border-radius: 10px; background: color-mix(in srgb, var(--accent) 14%, var(--bg)); }
+.msg.user .body, .msg.note .body { white-space: pre-wrap; }
+.msg.note { color: var(--muted); font-size: 12px; }
+.msg.assistant p { margin: 6px 0; white-space: pre-wrap; }
+.msg.assistant h3 { font-size: 13px; margin: 8px 0 4px; }
+.msg.assistant ul, .msg.assistant ol { margin: 4px 0; padding-inline-start: 20px; }
+.msg.assistant a { color: var(--accent); }
+.tab-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+pre { margin: 4px 0; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--line); font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; }
+pre code { word-break: normal; }
+.steps { margin: 6px 0; font-size: 12px; color: var(--muted); }
+.steps summary { display: flex; gap: 6px; cursor: pointer; }
+.steps summary::before { content: "▸"; }
+.steps[open] summary::before { content: "▾"; }
+.steps ul { list-style: none; margin: 4px 0; padding-inline-start: 12px; }
+.steps li { display: flex; flex-wrap: wrap; gap: 6px; }
+.steps li.failed code { color: var(--bad); }
+.steps .why { flex-basis: 100%; }
+.question button { margin: 2px 4px 2px 0; }
+.welcome { text-align: center; margin-top: 30%; }
+#banner:empty, #cards:empty, #queue:empty, #chip:empty { display: none; }
+.banner { padding: 8px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--warn) 12%, var(--bg)); }
+.banner.bad { background: color-mix(in srgb, var(--bad) 12%, var(--bg)); }
+.banner code { display: block; margin: 4px 0; }
+#cards { max-height: 55vh; overflow-y: auto; }
+.card { margin: 6px 12px; padding: 8px 10px; border: 1px solid var(--warn); border-radius: 10px; }
+.card p { margin: 2px 0; overflow-wrap: anywhere; }
+.card .what { font-weight: 600; }
+.row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.queued { display: flex; gap: 6px; align-items: center; margin: 2px 12px; min-width: 0; }
+#composer { padding: 8px 12px; border-top: 1px solid var(--line); }
+#composer .row select { flex: 1; min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 3px; }
+#prompt { display: block; width: 100%; resize: vertical; min-height: 44px; max-height: 40vh; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+.chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; margin-bottom: 6px; padding: 1px 4px 1px 10px; border: 1px solid var(--line); border-radius: 12px; font-size: 12px; }
+button.chip.off { padding: 2px 10px; border-style: dashed; color: var(--muted); border-radius: 12px; }
+button:disabled { opacity: .5; cursor: default; }
+[hidden] { display: none !important; }

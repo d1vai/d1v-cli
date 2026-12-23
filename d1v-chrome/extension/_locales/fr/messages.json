@@ -352,7 +352,7 @@
     "description": "Threat model point."
   },
   "aboutLocal": {
-    "message": "Tout reste sur cet ordinateur : l’extension communique uniquement avec le programme D1V local et ne charge rien depuis Internet.",
+    "message": "L’extension communique uniquement avec le programme D1V local et ne charge rien d’internet. Ce que vous envoyez, et ce que l’agent lit dans les onglets partagés, est transmis au modèle choisi.",
     "description": "Threat model point."
   },
   "aboutNotCovered": {
@@ -367,5 +367,152 @@
   },
   "agentWaiting": {
     "message": "L’agent vous attend"
+  },
+  "browserStatus": {
+    "message": "État du navigateur"
+  },
+  "chatPlaceholder": {
+    "message": "Écrivez à D1V…"
+  },
+  "send": {
+    "message": "Envoyer"
+  },
+  "stopTurn": {
+    "message": "Arrêter"
+  },
+  "newChat": {
+    "message": "Nouvelle discussion"
+  },
+  "history": {
+    "message": "Historique des discussions"
+  },
+  "historyEmpty": {
+    "message": "Aucune discussion pour l’instant."
+  },
+  "model": {
+    "message": "Modèle"
+  },
+  "modelsLoading": {
+    "message": "Chargement des modèles…"
+  },
+  "noModels": {
+    "message": "Aucun modèle : ajoutez-en un dans l’app D1V"
+  },
+  "modelUnavailable": {
+    "message": "{name} (indisponible)"
+  },
+  "welcomeTitle": {
+    "message": "Posez une question sur cette page"
+  },
+  "welcomeHelp": {
+    "message": "L’agent peut lire et agir dans l’onglet partagé, sur les sites autorisés. Il demande avant d’agir."
+  },
+  "addTab": {
+    "message": "Onglet actuel"
+  },
+  "removeTab": {
+    "message": "Ne pas partager cet onglet avec le message"
+  },
+  "sentWithTab": {
+    "message": "Envoyé avec cet onglet"
+  },
+  "queued": {
+    "message": "En attente"
+  },
+  "removeQueued": {
+    "message": "Retirer ce message en attente"
+  },
+  "approvalTitle": {
+    "message": "Autoriser cette action ?"
+  },
+  "approvalSite": {
+    "message": "Site :"
+  },
+  "approvalSiteUnknown": {
+    "message": "inconnu"
+  },
+  "allowOnce": {
+    "message": "Autoriser une fois"
+  },
+  "approvalExpired": {
+    "message": "Cette demande n’attend plus de réponse."
+  },
+  "actionClick": {
+    "message": "Cliquer"
+  },
+  "actionType": {
+    "message": "Saisir du texte"
+  },
+  "actionKey": {
+    "message": "Appuyer sur une touche"
+  },
+  "actionNavigate": {
+    "message": "Aller à une page"
+  },
+  "actionOpen": {
+    "message": "Ouvrir un onglet"
+  },
+  "actionClose": {
+    "message": "Fermer un onglet"
+  },
+  "actionActivate": {
+    "message": "Changer d’onglet"
+  },
+  "actionScript": {
+    "message": "Exécuter du JavaScript"
+  },
+  "actionBatch": {
+    "message": "Plusieurs actions"
+  },
+  "turnInterrupted": {
+    "message": "Arrêté."
+  },
+  "turnFailed": {
+    "message": "La réponse a échoué."
+  },
+  "turnStepLimit": {
+    "message": "Arrêté à la limite d’étapes."
+  },
+  "summarised": {
+    "message": "Les messages précédents ont été résumés."
+  },
+  "earlier": {
+    "message": "Afficher les messages précédents"
+  },
+  "bridgeMissingChat": {
+    "message": "La passerelle D1V n’est pas enregistrée dans ce navigateur. Exécutez ceci dans un terminal, puis appuyez sur Réessayer :"
+  },
+  "bridgeDownChat": {
+    "message": "La passerelle D1V s’est arrêtée. Appuyez sur Réessayer pour la relancer."
+  },
+  "daemonDownChat": {
+    "message": "Le service D1V n’est pas lancé. Ouvrez l’app D1V ou exécutez « d1v daemon run » dans un terminal."
+  },
+  "controlStoppedChat": {
+    "message": "Le contrôle du navigateur est arrêté : l’agent peut discuter mais pas utiliser le navigateur."
+  },
+  "sendFailed": {
+    "message": "Envoi impossible : {error}"
+  },
+  "loadFailed": {
+    "message": "Chargement impossible : {error}"
+  },
+  "steps_one": {
+    "message": "{count} étape"
+  },
+  "steps_many": {
+    "message": "{count} étapes"
+  },
+  "steps_other": {
+    "message": "{count} étapes"
+  },
+  "hiddenChars_one": {
+    "message": "{count} caractère (masqué)"
+  },
+  "hiddenChars_many": {
+    "message": "{count} caractères (masqués)"
+  },
+  "hiddenChars_other": {
+    "message": "{count} caractères (masqués)"
   }
 }

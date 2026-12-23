@@ -390,8 +390,12 @@ export async function startDaemon({ home, modelPort, d1vd, env = {} }) {
     profiles: [{ id: 'fake', name: 'Fake', base_url: `http://127.0.0.1:${modelPort}/v1`, api_key: 'k', models: ['fake-model'] }],
   }));
   const log = fs.openSync(path.join(home, 'd1vd.log'), 'a');
+  // An empty home and a bare PATH: listing models also asks the coding agents installed on
+  // this Mac, which must not find the user's sign-ins or keys.
+  const userHome = path.join(home, 'user');
+  fs.mkdirSync(userHome, { recursive: true });
   const child = spawn(d1vd, [], {
-    env: { ...process.env, D1V_LOCAL_HOME: home, D1V_LOCAL_MODEL: 'fake-model', RUST_LOG: 'info', ...env },
+    env: { HOME: userHome, PATH: '/usr/bin:/bin', TMPDIR: os.tmpdir(), D1V_LOCAL_HOME: home, D1V_LOCAL_MODEL: 'fake-model', RUST_LOG: 'info', ...env },
     stdio: ['ignore', log, log],
   });
   const socket = await until('the d1vd socket', () => {
@@ -786,8 +790,14 @@ export async function stopWorker(env) {
   const { cdp } = env;
   const page = await openExtensionPage(cdp, 'manifest.json');
   const versions = new Map();
+  // A stopped worker can be woken again at once: remember that it stopped at all.
+  const stopped = new Set();
   const off = cdp.on((m) => {
-    if (m.method === 'ServiceWorker.workerVersionUpdated') for (const v of m.params.versions) versions.set(v.versionId, v);
+    if (m.method !== 'ServiceWorker.workerVersionUpdated') return;
+    for (const v of m.params.versions) {
+      versions.set(v.versionId, v);
+      if (v.runningStatus === 'stopped') stopped.add(v.versionId);
+    }
   });
   await cdp.send('ServiceWorker.enable', {}, page.session);
   const script = `chrome-extension://${EXTENSION_ID}/background.js`;
@@ -797,8 +807,7 @@ export async function stopWorker(env) {
   const registered = logCount(env.bridgeLog, 'registered the chrome provider');
   const started = performance.now();
   await cdp.send('ServiceWorker.stopWorker', { versionId: running.versionId }, page.session);
-  await until('the worker to stop', () =>
-    [...versions.values()].some((v) => v.versionId === running.versionId && v.runningStatus === 'stopped'), { every: 5 });
+  await until('the worker to stop', () => stopped.has(running.versionId), { every: 5 });
   off();
   await cdp.send('Target.closeTarget', { targetId: page.targetId });
   await until('a new bridge to register', () =>
@@ -811,9 +820,29 @@ export async function stopWorker(env) {
  * Opens an extension page by URL in a tab (the side panel itself cannot be driven
  * headlessly) and returns helpers bound to it.
  */
-export async function openPanelTab(cdp, page = 'panel.html#/') {
+export async function openPanelTab(cdp, page = 'panel.html#/status') {
   const { targetId, session } = await openExtensionPage(cdp, page);
   await until('the panel to render', async () => cdp.evaluate(session, `!!document.querySelector('#app header') && !document.getElementById('starting')`));
+  return panelApi(cdp, targetId, session);
+}
+
+/**
+ * Opens the real side panel of the focused window, whose current tab stays the one the
+ * user is looking at. `sidePanel.open` needs a user gesture, so a click in an extension
+ * page makes it.
+ */
+export async function openSidePanel(cdp, windowId) {
+  const opener = await openExtensionPage(cdp, 'manifest.json');
+  await cdp.evaluate(opener.session, `chrome.sidePanel.open({ windowId: ${windowId} })`, { userGesture: true });
+  await cdp.send('Target.closeTarget', { targetId: opener.targetId });
+  const target = await until('the side panel target', async () =>
+    (await cdp.targets()).find((t) => t.url.startsWith(`chrome-extension://${EXTENSION_ID}/panel.html`)));
+  const session = await cdp.attach(target.targetId);
+  await until('the chat to render', () => cdp.evaluate(session, `!!document.getElementById('prompt')`));
+  return panelApi(cdp, target.targetId, session);
+}
+
+function panelApi(cdp, targetId, session) {
   const api = {
     targetId,
     session,

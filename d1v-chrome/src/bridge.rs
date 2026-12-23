@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,8 @@ use crate::{
     tools,
 };
 
+mod panel;
+
 #[derive(Debug, Clone)]
 pub struct BridgeConfig {
     /// The daemon's endpoint (`Paths::endpoint`).
@@ -54,11 +56,15 @@ pub struct BridgeConfig {
     pub queue: usize,
     /// Registration per browser, shown on the extension's Connection page.
     pub browsers: Vec<BrowserState>,
+    /// The folder the side panel's sessions work in. They are told apart from all other
+    /// sessions by it.
+    pub panel_dir: PathBuf,
 }
 
 impl BridgeConfig {
     pub fn new(socket: PathBuf) -> Self {
         Self {
+            panel_dir: panel::default_dir(&socket),
             socket,
             client_version: env!("CARGO_PKG_VERSION").to_string(),
             call_timeout: Duration::from_secs(100),
@@ -96,6 +102,15 @@ struct Shared {
     /// Sessions that used the browser during their current turn: their state changes go
     /// to the extension until the turn ends.
     working: Mutex<HashSet<String>>,
+    /// The connection to the daemon once registered, for the side panel's requests.
+    daemon: Mutex<Option<Arc<DaemonConn>>>,
+    /// Replies and notifications for the side panel, in order. Unlike tool calls they
+    /// wait for room towards Chrome instead of being dropped.
+    to_panel: mpsc::UnboundedSender<ToExtension>,
+    /// Sessions known to be the side panel's own.
+    panel_sessions: Mutex<HashSet<String>>,
+    /// Side panel requests being served.
+    panel_busy: AtomicUsize,
 }
 
 impl Shared {
@@ -119,6 +134,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let (to_ext, ext_rx) = mpsc::channel(config.queue);
+    let (to_panel, panel_rx) = mpsc::unbounded_channel();
     let shared = Arc::new(Shared {
         config,
         to_ext,
@@ -131,7 +147,16 @@ where
         last_session: Mutex::default(),
         browser: Mutex::default(),
         working: Mutex::default(),
+        daemon: Mutex::default(),
+        to_panel,
+        panel_sessions: Mutex::default(),
+        panel_busy: AtomicUsize::new(0),
     });
+    let forwarder = tokio::spawn(panel::forward(
+        panel_rx,
+        shared.to_ext.clone(),
+        shared.shutdown.clone(),
+    ));
     let writer = tokio::spawn(
         ext_writer(to_chrome, ext_rx, shared.shutdown.clone()).with_current_subscriber(),
     );
@@ -150,6 +175,7 @@ where
 
     shared.shutdown.cancel();
     let _ = reader.await;
+    let _ = forwarder.await;
     let _ = writer.await;
     tracing::info!("bridge stopped");
     Ok(())
@@ -240,6 +266,9 @@ async fn ext_reader<R: AsyncRead + Unpin>(reader: R, shared: Arc<Shared>) {
             }
             Ok(FromExtension::Focus) => shared.reregister.notify_one(),
             Ok(FromExtension::Control { enabled }) => set_control(&shared, enabled),
+            Ok(FromExtension::Panel { id, method, params }) => {
+                panel::serve(&shared, id, method, params);
+            }
             Ok(FromExtension::Ping) => {}
             Ok(FromExtension::Log { level, message }) => {
                 tracing::info!(target: "d1v_chrome::extension", %level, "{message}");
@@ -445,6 +474,7 @@ async fn serve_daemon(stream: ipc::Stream, shared: &Arc<Shared>) -> (bool, Strin
             outcome = &mut setup, if !registered => match outcome {
                 Ok(()) => {
                     registered = true;
+                    *shared.daemon.lock().unwrap() = Some(conn.clone());
                     shared.set_state(DaemonState::Connected, None);
                 }
                 Err(error) => break format!("the d1v daemon refused the bridge: {error}"),
@@ -465,6 +495,7 @@ async fn serve_daemon(stream: ipc::Stream, shared: &Arc<Shared>) -> (bool, Strin
             }
         }
     };
+    shared.daemon.lock().unwrap().take();
 
     if graceful {
         // Calls in flight answer the daemon with a failure; let those replies out.
@@ -566,8 +597,11 @@ fn on_line(line: &str, conn: &Arc<DaemonConn>, shared: &Arc<Shared>, calls: &mut
             if notification.method == notifications::SESSION_CHANGED =>
         {
             forward_session_state(shared, &notification.params);
+            panel::on_notification(shared, &notification.method, notification.params);
         }
-        Ok(Frame::Notification(_)) => {}
+        Ok(Frame::Notification(notification)) => {
+            panel::on_notification(shared, &notification.method, notification.params);
+        }
         Err(error) => tracing::debug!(%error, "unreadable frame from the daemon"),
     }
 }
