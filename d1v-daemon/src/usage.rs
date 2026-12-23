@@ -387,6 +387,50 @@ async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
         .ok()?
 }
 
+/// Claude Code without a subscription login here can still answer: with an API key, another
+/// provider's address and token (from its settings or the environment), or a login only it can
+/// read. Only whether these are set is looked at.
+async fn claude_works(bin: &Path) -> bool {
+    let dir = config("claude");
+    if claude_key(&read(dir.join("settings.json")), |name| {
+        std::env::var_os(name).is_some()
+    }) {
+        return true;
+    }
+    let mut command = crate::local_agents::command(bin);
+    if active("claude") != "default" {
+        command.env("CLAUDE_CONFIG_DIR", dir);
+    }
+    let output = command
+        .args(["auth", "status"])
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(5), output).await {
+        Ok(Ok(out)) => serde_json::from_slice::<Value>(&out.stdout)
+            .is_ok_and(|status| status["loggedIn"] == true),
+        _ => false,
+    }
+}
+
+fn claude_key(settings: &Value, in_environment: impl Fn(&str) -> bool) -> bool {
+    settings["apiKeyHelper"].is_string()
+        || [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+        ]
+        .iter()
+        .any(|name| {
+            in_environment(name)
+                || settings["env"][name]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty() && value != "0")
+        })
+}
+
 /// What Codex said about its account and its limits. An API key has an account and no limits.
 fn codex_status(account: &Value, limits: &Value) -> (&'static str, Vec<Value>) {
     let items = windows("codex", &limits["result"]);
@@ -427,10 +471,10 @@ async fn ask(id: &'static str, name: &str) -> (Value, Option<Duration>) {
     )
     .await
     else {
-        row["status"] = json!(if binary(id).is_some() {
-            "no_credentials"
-        } else {
-            "not_installed"
+        row["status"] = json!(match binary(id) {
+            None => "not_installed",
+            Some(bin) if id == "claude" && claude_works(&bin).await => "signed_in",
+            Some(_) => "no_credentials",
         });
         return (row, None);
     };
@@ -754,6 +798,19 @@ pub async fn list() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn claude_with_a_key_of_its_own_counts_as_signed_in() {
+        let none = |_: &str| false;
+        assert!(!claude_key(&json!({}), none));
+        assert!(!claude_key(&json!({"env":{"ANTHROPIC_API_KEY":""}}), none));
+        assert!(claude_key(
+            &json!({"env":{"ANTHROPIC_AUTH_TOKEN":"x"}}),
+            none
+        ));
+        assert!(claude_key(&json!({"apiKeyHelper":"~/key.sh"}), none));
+        assert!(claude_key(&json!({}), |name| name == "ANTHROPIC_API_KEY"));
+    }
+
     #[test]
     fn codex_reports_its_own_limits() {
         let limits = json!({"id":3,"result":{"rateLimits":{

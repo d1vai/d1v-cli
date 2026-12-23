@@ -100,40 +100,35 @@ pub fn binary(id: &str) -> Option<PathBuf> {
 }
 
 /// npm's `codex` is a script that starts a program from another package. When that program is
-/// gone (an interrupted update, a removed quarantined file) the script stays and only fails, and
-/// would hide a working Codex further down the list. Looking for the program is cheap; only when
-/// it is not where npm versions so far put it does running the script decide.
+/// gone (an interrupted update, a removed quarantined file, one for another processor) the script
+/// stays and only fails, and would hide a working Codex further down the list. npm versions put
+/// the program in different places, and each script only looks in its own, so running it decides.
+/// The answer is kept for a while: this is asked often.
 fn broken_codex(exe: &Path) -> bool {
+    static CHECKED: LazyLock<Mutex<HashMap<PathBuf, (Instant, bool)>>> =
+        LazyLock::new(Mutex::default);
     let Ok(script) = exe.canonicalize() else {
         return true;
     };
     if !script.ends_with("@openai/codex/bin/codex.js") {
         return false;
     }
-    let package = script.ancestors().nth(2).unwrap_or(&script);
-    let entries = |dir: PathBuf| {
-        std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-    };
-    let siblings = package.parent().map(Path::to_owned).unwrap_or_default();
-    let program = format!("codex{}", std::env::consts::EXE_SUFFIX);
-    let found = std::iter::once(package.to_owned())
-        .chain(entries(package.join("node_modules/@openai")))
-        .chain(entries(siblings))
-        .flat_map(|root| entries(root.join("vendor")))
-        .any(|target| {
-            ["bin", "codex"]
-                .iter()
-                .any(|dir| target.join(dir).join(&program).is_file())
-        });
-    !found && !runs(exe)
+    if let Some((at, broken)) = CHECKED.lock().unwrap().get(exe)
+        && at.elapsed() < Duration::from_secs(if *broken { 5 } else { 120 })
+    {
+        return *broken;
+    }
+    let broken = fails(exe);
+    CHECKED
+        .lock()
+        .unwrap()
+        .insert(exe.to_owned(), (Instant::now(), broken));
+    broken
 }
 
-/// True when `exe --version` succeeds within a few seconds.
-fn runs(exe: &Path) -> bool {
+/// True when `exe --version` cannot start or ends with an error. One that is only slow is not
+/// broken: a missing program shows at once.
+fn fails(exe: &Path) -> bool {
     let mut probe = command(exe);
     let probe = probe.as_std_mut().arg("--version");
     let Ok(mut child) = probe
@@ -142,11 +137,11 @@ fn runs(exe: &Path) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return true;
     };
     for _ in 0..150 {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) => return !status.success(),
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => break,
         }
@@ -599,20 +594,11 @@ mod tests {
         symlink(&script, &exe).unwrap();
         assert!(broken_codex(&exe));
 
-        // Every place npm versions put the program.
-        for place in [
-            "codex/vendor/aarch64-apple-darwin/codex/codex",
-            "codex/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
-            "codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
-        ] {
-            let program = modules.join(place);
-            write(&program, "");
-            assert!(!broken_codex(&exe), "{place}");
-            std::fs::remove_file(program).unwrap();
-        }
-        // Somewhere new: the script itself knows.
+        // The program of another layout or processor does not help: this script does not start it.
+        write(&modules.join("codex/vendor/other-triple/bin/codex"), "");
+        assert!(fails(&exe));
         write(&script, "#!/bin/sh\nexit 0\n");
-        assert!(!broken_codex(&exe));
+        assert!(!fails(&exe));
 
         // Not npm's script: taken as it is.
         let own = node.path().join("own/codex");
