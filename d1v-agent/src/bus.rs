@@ -39,8 +39,8 @@ use std::{
 use async_trait::async_trait;
 use d1v_core::{CoreError, Services, Tool, ToolContext, ToolOutput, now_ms};
 use d1v_proto::{
-    Delivery, Event, EventBody, MessageSource, SessionInfo, SessionState, ToolDescriptor,
-    ToolStatus, TurnOutcome,
+    Delivery, Event, EventBody, MessageSource, PermissionPreset, SessionInfo, SessionState,
+    ToolDescriptor, ToolStatus, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -431,6 +431,42 @@ impl SessionBus {
         ToolOutput::ok(out).with_detail(detail)
     }
 
+    /// True when what the session works on now goes back to a message from another device,
+    /// through other sessions too. A device that may not use Full Access sessions must not
+    /// reach one by asking a session it may use. A Full Access session on the way ends the
+    /// search: only a device with Full Control can have written to it.
+    fn led_from_another_device(&self, session_id: &str) -> bool {
+        let mut id = session_id.to_string();
+        let mut seen = HashSet::new();
+        while seen.insert(id.clone()) {
+            // What cannot be read is not trusted.
+            let Ok(events) = self.services.store.events(&id, 0, 0) else {
+                return true;
+            };
+            let source = events.iter().rev().find_map(|event| match &event.body {
+                EventBody::Message { source, .. }
+                    if event.agent_path == ["main"] && *source != MessageSource::System =>
+                {
+                    Some(source.clone())
+                }
+                _ => None,
+            });
+            match source {
+                Some(MessageSource::RemoteUser) => return true,
+                Some(MessageSource::Session { session_id, .. }) => {
+                    match self.services.store.session(&session_id) {
+                        Ok(sender) if sender.preset == PermissionPreset::FullAccess => {
+                            return false;
+                        }
+                        _ => id = session_id,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn send(&self, ctx: &ToolContext, arguments: &Value) -> ToolOutput {
         if ctx.agent_path.len() > 1 {
             return ToolOutput::error(
@@ -490,6 +526,14 @@ impl SessionBus {
         if message.chars().count() > MAX_MESSAGE_CHARS {
             return ToolOutput::error(format!(
                 "The message is longer than {MAX_MESSAGE_CHARS} characters. Shorten it, or write the details to a file and send its path."
+            ));
+        }
+        if target.preset == PermissionPreset::FullAccess
+            && ctx.current_preset() != PermissionPreset::FullAccess
+            && self.led_from_another_device(&ctx.session_id)
+        {
+            return ToolOutput::error(format!(
+                "Not sent: session {to} (\"{title}\") works without asking for permission, and this turn was started from another device. The user can write to that session on the computer itself."
             ));
         }
         let events = self
@@ -963,6 +1007,54 @@ mod tests {
         );
         assert!(!inbox[0].source.can_authorize());
         assert_eq!(bed.wakes(), [target]);
+    }
+
+    #[tokio::test]
+    async fn another_device_cannot_reach_a_full_access_session_through_others() {
+        let bed = Bed::new();
+        let store = &bed.harness.store;
+        let full = bed.session("Full", SessionState::Idle);
+        let patch = SessionPatch {
+            preset: Some(PermissionPreset::FullAccess),
+            ..SessionPatch::default()
+        };
+        store.update_session(&full, patch).unwrap();
+        let say = |to: &str, source: MessageSource| {
+            let body = EventBody::Message {
+                source,
+                text: "hi".into(),
+                attachments: Vec::new(),
+                mentions: Vec::new(),
+            };
+            store.append_event(to, &["main".to_string()], body).unwrap();
+        };
+        let from = |id: &str| MessageSource::Session {
+            session_id: id.into(),
+            title: None,
+        };
+        let (me, helper) = (bed.me(), bed.session("Helper", SessionState::Idle));
+        let message = json!({"to": full, "message": "do it"});
+
+        say(&me, MessageSource::RemoteUser);
+        say(&me, MessageSource::System);
+        let output = bed.send(&me, message.clone()).await;
+        assert_eq!(output.status, ToolStatus::Error, "{}", output.output);
+        // Nor through a second session.
+        say(&helper, from(&me));
+        let output = bed.send(&helper, message.clone()).await;
+        assert_eq!(output.status, ToolStatus::Error, "{}", output.output);
+        assert!(bed.inbox(&full).is_empty());
+        // Sessions that ask are still reachable, and so is this one once the user at the
+        // computer writes, or to answer the Full Access session itself.
+        let output = bed.send(&me, json!({"to": helper, "message": "a"})).await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+        say(&full, MessageSource::RemoteUser);
+        say(&helper, from(&full));
+        let output = bed.send(&helper, message.clone()).await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
+        say(&me, MessageSource::User);
+        let output = bed.send(&me, message).await;
+        assert_eq!(output.status, ToolStatus::Ok, "{}", output.output);
     }
 
     #[tokio::test]

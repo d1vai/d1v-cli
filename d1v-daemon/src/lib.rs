@@ -21,6 +21,7 @@ mod local_agents;
 pub mod mcp;
 pub mod models;
 mod opencode;
+mod remote;
 pub mod restore;
 pub mod rpc;
 pub mod runner;
@@ -85,6 +86,8 @@ pub struct DaemonConfig {
     pub trash_dir: Option<std::path::PathBuf>,
     /// Time limits of MCP servers.
     pub mcp: mcp::McpLimits,
+    /// The Cloud Computer relay; `None` is `D1V_RELAY_URL`, else D1V's own.
+    pub relay_url: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -101,6 +104,7 @@ impl Default for DaemonConfig {
             #[cfg(windows)]
             user_home: d1v_core::home_dir(),
             mcp: mcp::McpLimits::default(),
+            relay_url: None,
         }
     }
 }
@@ -175,6 +179,7 @@ pub struct Daemon {
     server: tokio::task::JoinHandle<()>,
     _lock: std::fs::File,
     warm: Arc<acp_agents::Warm>,
+    remote: Arc<remote::Remote>,
 }
 
 impl Daemon {
@@ -281,6 +286,7 @@ impl Daemon {
             runner.clone(),
         );
 
+        let remote = remote::Remote::new(&paths, hub.clone(), config.relay_url.clone());
         let rpc = Arc::new(Rpc {
             services,
             approvals,
@@ -294,8 +300,10 @@ impl Daemon {
             mcp,
             agent_tools,
             schedules: schedules.clone(),
+            remote: remote.clone(),
         });
         let listener = server::bind(&paths.endpoint())?;
+        remote.start(&rpc);
         tokio::spawn(schedules.keep(stop.clone()));
         let server = tokio::spawn(server::serve(listener, hub, rpc, stop.clone()));
         tracing::info!(endpoint = %paths.endpoint().display(), "d1vd is listening");
@@ -305,6 +313,7 @@ impl Daemon {
             runner,
             supervisor,
             warm,
+            remote,
             server,
             _lock: lock,
         })
@@ -316,6 +325,8 @@ impl Daemon {
     /// first, rather than killed at exit.
     pub async fn shutdown(self, stop_tasks: bool) {
         let stop_tasks = stop_tasks || !d1v_tasks::TASKS_OUTLIVE_DAEMON;
+        // Devices first, so nothing new arrives while turns are stopped.
+        self.remote.shutdown();
         self.runner.interrupt_all();
         // A stopped turn closes its agent, and a kept agent is closed here. Either must be
         // given the time to end its commands before the runtime goes away.

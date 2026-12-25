@@ -11,8 +11,8 @@ use std::{
 
 use d1v_core::{CancellationToken, CoreError, EventSink, Result, Store};
 use d1v_proto::{
-    Event, Frame, InboxChanged, InboxEntry, JsonRpc, Notification, Request, RpcError, SessionInfo,
-    StreamDelta, TaskInfo, notifications,
+    Event, Frame, InboxChanged, InboxEntry, JsonRpc, Notification, RemoteAccess, Request, RpcError,
+    SessionInfo, StreamDelta, TaskInfo, notifications,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -37,10 +37,34 @@ pub struct Conn {
     pending: Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, RpcError>>>>,
     next_request: AtomicU64,
     pub closed: CancellationToken,
+    /// Set for a paired device's connection, from before it can receive anything, and
+    /// never unset. Only the relay link sets it.
+    remote: Option<Remote>,
 }
+
+/// The device behind a remote connection and what it may do now.
+struct Remote {
+    device_id: String,
+    /// `None` once the device was removed or remote access turned off.
+    access: RwLock<Option<RemoteAccess>>,
+}
+
+/// The only notifications a remote connection receives: all a level `view` can read.
+const REMOTE_NOTIFICATIONS: &[&str] = &[
+    notifications::EVENT,
+    notifications::STREAM_DELTA,
+    notifications::SESSION_CHANGED,
+    notifications::TASK_CHANGED,
+    notifications::INBOX_CHANGED,
+    notifications::REMOTE_ACCESS_CHANGED,
+];
 
 impl Conn {
     pub fn new(id: u64) -> (Arc<Self>, mpsc::Receiver<String>) {
+        Self::build(id, None)
+    }
+
+    fn build(id: u64, remote: Option<Remote>) -> (Arc<Self>, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let conn = Arc::new(Self {
             id,
@@ -49,8 +73,33 @@ impl Conn {
             pending: Mutex::default(),
             next_request: AtomicU64::new(1),
             closed: CancellationToken::new(),
+            remote,
         });
         (conn, rx)
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// The paired device of a remote connection.
+    pub fn device_id(&self) -> Option<&str> {
+        self.remote.as_ref().map(|remote| remote.device_id.as_str())
+    }
+
+    /// `None` for a local connection; `Some(None)` for a remote one that may do
+    /// nothing any more.
+    pub fn remote_access(&self) -> Option<Option<RemoteAccess>> {
+        self.remote
+            .as_ref()
+            .map(|remote| *remote.access.read().unwrap())
+    }
+
+    /// Changes what a live remote connection may do. No effect on a local one.
+    pub(crate) fn set_remote_access(&self, access: Option<RemoteAccess>) {
+        if let Some(remote) = &self.remote {
+            *remote.access.write().unwrap() = access;
+        }
     }
 
     pub fn mark_hello(&self, client: &str) {
@@ -93,6 +142,9 @@ impl Conn {
     }
 
     pub fn notify(&self, method: &str, params: &impl Serialize) {
+        if self.is_remote() && !REMOTE_NOTIFICATIONS.contains(&method) {
+            return;
+        }
         let Ok(params) = serde_json::to_value(params) else {
             return;
         };
@@ -159,8 +211,24 @@ impl Hub {
     }
 
     pub fn open(&self) -> (Arc<Conn>, mpsc::Receiver<String>) {
+        self.add(None)
+    }
+
+    /// A paired device's connection.
+    pub(crate) fn open_remote(
+        &self,
+        device_id: &str,
+        access: RemoteAccess,
+    ) -> (Arc<Conn>, mpsc::Receiver<String>) {
+        self.add(Some(Remote {
+            device_id: device_id.to_string(),
+            access: RwLock::new(Some(access)),
+        }))
+    }
+
+    fn add(&self, remote: Option<Remote>) -> (Arc<Conn>, mpsc::Receiver<String>) {
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed) + 1;
-        let (conn, rx) = Conn::new(id);
+        let (conn, rx) = Conn::build(id, remote);
         self.conns.write().unwrap().insert(id, conn.clone());
         (conn, rx)
     }
@@ -181,6 +249,15 @@ impl Hub {
         }
     }
 
+    /// To this computer's own clients that said hello.
+    pub(crate) fn broadcast_local(&self, method: &str, params: &impl serde::Serialize) {
+        self.each(|conn| {
+            if !conn.is_remote() && conn.said_hello() {
+                conn.notify(method, params);
+            }
+        });
+    }
+
     /// To every client that said hello.
     pub fn broadcast(&self, method: &str, params: &impl serde::Serialize) {
         self.each(|conn| {
@@ -191,9 +268,15 @@ impl Hub {
     }
 
     /// True when at least one client that can show an approval is listening to the session.
+    /// A device that only views cannot answer one, so it does not count.
     pub fn can_ask(&self, session_id: &str) -> bool {
         let mut found = false;
-        self.each(|conn| found |= conn.wants_session(session_id));
+        self.each(|conn| {
+            let answers = conn
+                .remote_access()
+                .is_none_or(|access| access >= Some(RemoteAccess::Control));
+            found |= answers && conn.wants_session(session_id);
+        });
         found
     }
 }
@@ -237,7 +320,9 @@ impl EventSink for Hub {
         };
         let _order = self.inbox_order.lock().unwrap();
         // Nobody listening to the session: skip the read.
-        if !self.can_ask(session_id) {
+        let mut listening = false;
+        self.each(|conn| listening |= conn.wants_session(session_id));
+        if !listening {
             return;
         }
         let items = match store.pending_inbox(session_id) {

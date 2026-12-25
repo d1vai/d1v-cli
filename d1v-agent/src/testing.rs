@@ -114,6 +114,9 @@ impl SessionStore for MemStore {
         if let Some(effort) = patch.effort {
             session.effort = effort;
         }
+        if let Some(preset) = patch.preset {
+            session.preset = preset;
+        }
         session.updated_at = now_ms();
         Ok(session.clone())
     }

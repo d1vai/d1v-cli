@@ -298,6 +298,30 @@ Wire additions (protocol 1, additive): `MessageSource::Session` gains an optiona
 `{"source": {"kind": "session", "session_id": "ses_…", "title": "…"}, "text": "…"}`.
 `sessions.list` already carries `state` and `updated_at`.
 
+## Cloud Computer
+
+The user's phones and tablets control this computer's sessions through a relay, end to end
+encrypted. Off by default. The contract is [remote-control.md](remote-control.md), with
+[remote-vectors.json](remote-vectors.json); the code is `d1v-daemon/src/remote/`:
+`state.rs` (`remote.json`, 0600), `crypto.rs` (ids, pairing code, Noise), `policy.rs` (the
+allowlist), `link.rs` (the relay websocket and the connections in it), `mod.rs` (the
+service).
+
+| Method | Who may call it |
+|---|---|
+| `remote.status`, `remote.enable`, `remote.disable`, `remote.set`, `remote.respond`, `remote.update_device`, `remote.remove_device` | this computer's own clients |
+| `remote.self` | a connected device |
+
+Notifications: `remote.changed` (to local clients), `remote.access_changed` (to the device
+whose level changed).
+
+- A device's connection is an ordinary hub `Conn` with a private `remote` field that only
+  the link sets; it shares the socket's frame handling (`server::dispatch`).
+- `Rpc::handle` passes every call of such a connection through `policy::admit` before
+  dispatch. A method not listed there is refused, and `policy_tests.rs` fails until every
+  new method of `DISPATCHED` has a decided level. Remote connections receive only the
+  notifications listed in `hub.rs`.
+
 ## Composer features
 
 Attachments and `@` mentions on `sessions.send`, `files.search`, custom slash commands

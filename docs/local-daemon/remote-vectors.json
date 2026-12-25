@@ -1,0 +1,49 @@
+{
+  "noise": {
+    "handshake_1": "ST6C/HRGSlkmiBdiPSBTxeuOLMSpiLT+4XnsawENUx2b6Tpm/0MWuDRQRl3iSIMP",
+    "handshake_2": "YFpyXSpK3+6xop4X7dYhwbdZPujNvESsbEq24vgF0jxIlFFPsAcaL+dbcfzBDMpS",
+    "initiator_ephemeral_private": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp8=",
+    "initiator_static_private": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=",
+    "initiator_static_public": "eaYx7t4b+cmPEgMs3q3Q56B5OY/HhriMyEbsia+FpRo=",
+    "prologue": "d1v-remote-v1|16786d4e5ef744112f1ac45c977dffe5|67ca2ffd6fe9efab3d76e37c34990a5a",
+    "responder_ephemeral_private": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8=",
+    "responder_static_private": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=",
+    "responder_static_public": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8=",
+    "transport": [
+      {
+        "ciphertext": "CXdBLEDy6nhp5tXrfEE/l8RIZ0Jpg9xUD/K965l7v6Vgba4lkpIWFEbNsjgFo8yDUKIsNAjC++ieX3GQqiCVhFJYpvBkK7cU7WFDFa/JeLlM4V1EJG4ljd7yDPJlvTv/PKhzumhIC8fBu6LOwGxe7YCYT/cgpw==",
+        "from": "initiator",
+        "plaintext": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjEsIm1ldGhvZCI6ImhlbGxvIiwicGFyYW1zIjp7InByb3RvY29sIjoxLCJjbGllbnQiOiJpb3MiLCJjbGllbnRfdmVyc2lvbiI6IjEifX0K"
+      },
+      {
+        "ciphertext": "M8MJMtjcAW/ziXjdJRKTucfZtAJv8yePGn3vIgWF02ZA3+TSjsTClLS//AT9w/ubyYY0Erk=",
+        "from": "responder",
+        "plaintext": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjEsInJlc3VsdCI6e319Cg=="
+      },
+      {
+        "ciphertext": "FsGvY8JGCI5gfNc4GU4Az+wMMwrJ3ia59vT6jN2hgmlf+vlq/plKjUr9APK6UjGsU83u57C+1oDTMGs=",
+        "from": "responder",
+        "plaintext": "eyJqc29ucnBjIjoiMi4wIiwibWV0aG9kIjoic2Vzc2lvbi5jaGFuZ2VkIg=="
+      },
+      {
+        "ciphertext": "bdSIbApuhPAPaao25eY8RtINdi838Idr7FimjY7onCQGctXjPzAVQkToW/Gg1qJgejlAhELt+EG1fW9v+yl/1w==",
+        "from": "initiator",
+        "plaintext": "eyJqc29ucnBjIjoiMi4wIiwiaWQiOjIsIm1ldGhvZCI6InJlbW90ZS5zZWxmIn0K"
+      },
+      {
+        "ciphertext": "xUxO9vbcyiAP1CTnaX/+GLpWwupDy9tXZqo1vORJ",
+        "from": "responder",
+        "plaintext": "LCJwYXJhbXMiOnt9fQo="
+      }
+    ]
+  },
+  "pairing": {
+    "code": "601963",
+    "commit": "5a9842006a4354c15b1c89d747ba52e018b197eec6c3a3f5ab3d6106b566e631",
+    "device_id": "630dcd2966c4336691125448bbb25b4f",
+    "device_key": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+    "device_nonce": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    "host_key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+    "host_nonce": "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "name": "d1v-relay",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev --port 8799 --persist-to .wrangler/state",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
+    "test": "node --test --test-concurrency=1 tests/*.test.ts",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.5.10",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.97.0",
+    "ws": "^8.23.1"
+  }
+}

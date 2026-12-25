@@ -93,6 +93,23 @@ pub mod methods {
     /// Params: `{key, name, arguments, meta}`; result: `{ok, output, image?: {media_type, data}}`.
     /// Closing the connection cancels the call.
     pub const AGENT_TOOLS_CALL: &str = "agent_tools.call";
+    /// Cloud Computer. All but `remote.self` are for this computer's own clients.
+    /// Params: `{}`; result: [`crate::RemoteStatus`], as for the other changes below.
+    pub const REMOTE_STATUS: &str = "remote.status";
+    /// Params: [`crate::RemoteEnableParams`].
+    pub const REMOTE_ENABLE: &str = "remote.enable";
+    /// Params: [`crate::RemoteDisableParams`].
+    pub const REMOTE_DISABLE: &str = "remote.disable";
+    /// Params: [`crate::RemoteSetParams`].
+    pub const REMOTE_SET: &str = "remote.set";
+    /// Params: [`crate::RemoteRespondParams`].
+    pub const REMOTE_RESPOND: &str = "remote.respond";
+    /// Params: [`crate::RemoteUpdateDeviceParams`].
+    pub const REMOTE_UPDATE_DEVICE: &str = "remote.update_device";
+    /// Params: [`crate::RemoteDeviceRef`].
+    pub const REMOTE_REMOVE_DEVICE: &str = "remote.remove_device";
+    /// For a connected device. Params: `{}`; result: [`crate::RemoteSelf`].
+    pub const REMOTE_SELF: &str = "remote.self";
 }
 
 pub mod notifications {
@@ -107,6 +124,10 @@ pub mod notifications {
     pub const TASK_CHANGED: &str = "task.changed";
     /// Params: [`crate::InboxChanged`].
     pub const INBOX_CHANGED: &str = "inbox.changed";
+    /// Params: [`crate::RemoteStatus`]. To this computer's own clients only.
+    pub const REMOTE_CHANGED: &str = "remote.changed";
+    /// Params: [`crate::RemoteSelf`]. To a device whose level changed.
+    pub const REMOTE_ACCESS_CHANGED: &str = "remote.access_changed";
 }
 
 pub mod provider {

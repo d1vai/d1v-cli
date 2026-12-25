@@ -8,9 +8,15 @@ use d1v_core::{
     ipc::{self, Listener},
 };
 use d1v_proto::{ErrorCode, Frame, JsonRpc, Response, RpcError};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    sync::OwnedSemaphorePermit,
+};
 
-use crate::{hub::Hub, rpc::Rpc};
+use crate::{
+    hub::{Conn, Hub},
+    rpc::Rpc,
+};
 
 /// Starts listening on `endpoint`: the Unix socket with mode 0600 (replacing a stale
 /// file from a previous run), or on Windows a named pipe only this user can open.
@@ -124,40 +130,57 @@ async fn connection(stream: ipc::Stream, hub: Arc<Hub>, rpc: Arc<Rpc>, stop: Can
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<Frame>(&line) {
-            Ok(Frame::Request(request)) => {
-                let (conn, rpc) = (conn.clone(), rpc.clone());
-                tokio::spawn(async move {
-                    let outcome = rpc.handle(&conn, &request.method, request.params).await;
-                    let (result, error) = match outcome {
-                        Ok(value) => (Some(value), None),
-                        Err(error) => (None, Some(to_rpc_error(&request.method, &error))),
-                    };
-                    conn.send_frame(&Frame::Response(Response {
-                        jsonrpc: JsonRpc,
-                        id: request.id,
-                        result,
-                        error,
-                    }));
-                });
-            }
-            Ok(Frame::Response(response)) => {
-                let outcome = match (response.result, response.error) {
-                    (_, Some(error)) => Err(error),
-                    (result, None) => Ok(result.unwrap_or_default()),
-                };
-                conn.resolve(response.id, outcome);
-            }
-            Ok(Frame::Notification(_)) => {}
-            Err(error) => {
-                tracing::debug!(%error, "unreadable frame");
-            }
-        }
+        dispatch(&line, &conn, &rpc, None);
     }
 
+    finish(&conn, &hub, &rpc);
+    let _ = writer.await;
+}
+
+/// One line a client sent, on the socket or from a paired device. A request runs on its
+/// own task, which holds `permit` until it is answered.
+pub(crate) fn dispatch(
+    line: &str,
+    conn: &Arc<Conn>,
+    rpc: &Arc<Rpc>,
+    permit: Option<OwnedSemaphorePermit>,
+) {
+    match serde_json::from_str::<Frame>(line) {
+        Ok(Frame::Request(request)) => {
+            let (conn, rpc) = (conn.clone(), rpc.clone());
+            tokio::spawn(async move {
+                let _permit = permit;
+                let outcome = rpc.handle(&conn, &request.method, request.params).await;
+                let (result, error) = match outcome {
+                    Ok(value) => (Some(value), None),
+                    Err(error) => (None, Some(to_rpc_error(&request.method, &error))),
+                };
+                conn.send_frame(&Frame::Response(Response {
+                    jsonrpc: JsonRpc,
+                    id: request.id,
+                    result,
+                    error,
+                }));
+            });
+        }
+        Ok(Frame::Response(response)) => {
+            let outcome = match (response.result, response.error) {
+                (_, Some(error)) => Err(error),
+                (result, None) => Ok(result.unwrap_or_default()),
+            };
+            conn.resolve(response.id, outcome);
+        }
+        Ok(Frame::Notification(_)) => {}
+        Err(error) => {
+            tracing::debug!(%error, "unreadable frame");
+        }
+    }
+}
+
+/// Takes a connection that ended out of the daemon.
+pub(crate) fn finish(conn: &Conn, hub: &Hub, rpc: &Rpc) {
     rpc.externals.drop_connection(conn.id);
     hub.close(conn.id);
-    let _ = writer.await;
 }
 
 fn to_rpc_error(method: &str, error: &CoreError) -> RpcError {

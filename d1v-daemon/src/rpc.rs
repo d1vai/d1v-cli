@@ -38,6 +38,7 @@ use crate::{
     hub::Conn,
     import,
     models::Models,
+    remote::policy,
     titles::git_meta,
     worktree::{self, Removal},
 };
@@ -118,6 +119,7 @@ pub struct Rpc {
     pub mcp: Arc<crate::mcp::Mcp>,
     pub schedules: Arc<crate::schedules::Schedules>,
     pub(crate) agent_tools: Arc<crate::agent_tools::AgentTools>,
+    pub(crate) remote: Arc<crate::remote::Remote>,
 }
 
 /// Longest title of a side session, taken from its question.
@@ -188,7 +190,20 @@ const DISPATCHED: &[&str] = &[
     methods::MCP_REVOKE,
     methods::AGENT_TOOLS_LIST,
     methods::AGENT_TOOLS_CALL,
+    methods::REMOTE_STATUS,
+    methods::REMOTE_ENABLE,
+    methods::REMOTE_DISABLE,
+    methods::REMOTE_SET,
+    methods::REMOTE_RESPOND,
+    methods::REMOTE_UPDATE_DEVICE,
+    methods::REMOTE_REMOVE_DEVICE,
+    methods::REMOTE_SELF,
 ];
+
+/// Every name in [`DISPATCHED`], for the policy of remote connections.
+pub(crate) fn all_methods() -> &'static [&'static str] {
+    DISPATCHED
+}
 
 /// The methods this daemon dispatches, sorted, as sent in `hello`.
 pub fn dispatched_methods() -> Vec<String> {
@@ -299,6 +314,17 @@ fn reply(value: impl Serialize) -> Result<Value> {
 
 impl Rpc {
     pub async fn handle(&self, conn: &Arc<Conn>, method: &str, params: Value) -> Result<Value> {
+        // The one gate of remote connections: nothing is dispatched before it.
+        let params = match conn.remote_access() {
+            Some(access) => policy::admit(
+                access,
+                method,
+                params,
+                self.services.store.as_ref(),
+                &|id| Ok(self.services.tasks.get(id)?.origin.session_id),
+            )?,
+            None => params,
+        };
         if method == methods::HELLO {
             let hello: HelloParams = parse(params)?;
             if hello.protocol != PROTOCOL_VERSION {
@@ -312,7 +338,10 @@ impl Rpc {
                 protocol: PROTOCOL_VERSION,
                 daemon_version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
-                methods: Some(dispatched_methods()),
+                methods: Some(match conn.remote_access() {
+                    Some(access) => policy::methods_for(access),
+                    None => dispatched_methods(),
+                }),
             });
         }
         if !conn.said_hello() {
@@ -732,11 +761,19 @@ impl Rpc {
             methods::MODELS_LIST => {
                 let params: ModelsListParams = parse(params)?;
                 let list = self.models.list(params.cwd.as_deref());
-                if !params.include_agents {
-                    return reply(list.await);
+                let mut result = if params.include_agents {
+                    let (mut result, agents) = tokio::join!(list, crate::local_agents::catalog());
+                    result.providers.extend(agents);
+                    result
+                } else {
+                    list.await
+                };
+                // Endpoints are this computer's business (they can name its network).
+                if conn.is_remote() {
+                    for provider in &mut result.providers {
+                        provider.base_url = None;
+                    }
                 }
-                let (mut result, agents) = tokio::join!(list, crate::local_agents::catalog());
-                result.providers.extend(agents);
                 reply(result)
             }
             methods::ENV_STATUS => {
@@ -1036,6 +1073,35 @@ impl Rpc {
             }
             methods::AGENT_TOOLS_LIST => self.agent_tools.list(&params),
             methods::AGENT_TOOLS_CALL => self.agent_tools.call(params, &conn.closed).await,
+            methods::REMOTE_STATUS => {
+                on_this_computer(conn)?;
+                reply(self.remote.status())
+            }
+            methods::REMOTE_ENABLE => {
+                on_this_computer(conn)?;
+                reply(self.remote.enable(parse(params)?).await?)
+            }
+            methods::REMOTE_DISABLE => {
+                on_this_computer(conn)?;
+                reply(self.remote.disable(parse(params)?)?)
+            }
+            methods::REMOTE_SET => {
+                on_this_computer(conn)?;
+                reply(self.remote.set(parse(params)?)?)
+            }
+            methods::REMOTE_RESPOND => {
+                on_this_computer(conn)?;
+                reply(self.remote.respond(parse(params)?)?)
+            }
+            methods::REMOTE_UPDATE_DEVICE => {
+                on_this_computer(conn)?;
+                reply(self.remote.update_device(parse(params)?)?)
+            }
+            methods::REMOTE_REMOVE_DEVICE => {
+                on_this_computer(conn)?;
+                reply(self.remote.remove_device(parse(params)?)?)
+            }
+            methods::REMOTE_SELF => reply(self.remote.describe(conn)?),
             other => Err(CoreError::NotFound(format!("method {other}"))),
         }
     }
@@ -1381,10 +1447,10 @@ impl Rpc {
     }
 }
 
-/// The relay speaks for the same user on another device; everything else on the
-/// socket is the user at this Mac.
+/// A paired device speaks for the same user; everything on the socket is the user at
+/// this Mac, unless it calls itself `relay`, which only takes rights away.
 fn source_of(conn: &Conn) -> MessageSource {
-    if conn.client() == "relay" {
+    if conn.is_remote() || conn.client() == "relay" {
         MessageSource::RemoteUser
     } else {
         MessageSource::User

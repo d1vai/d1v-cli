@@ -34,6 +34,12 @@ sha2 = "0.10"
 ruzstd = "0.8"
 memchr = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
+# Cloud Computer (`remote`): the relay websocket and the end to end encryption.
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", features = ["sink"] }
+snow = "0.10"
+getrandom = "0.3"
+base64 = "0.22"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
