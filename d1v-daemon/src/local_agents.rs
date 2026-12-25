@@ -398,13 +398,25 @@ async fn listed(id: &'static str, bin: &Path) -> Listed {
 async fn ask_models(id: &str, bin: &Path) -> Listed {
     let mut names = std::collections::HashMap::new();
     let ids: Vec<String> = match id {
-        "codex" => read(config(id).join("models_cache.json"))["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|v| v["visibility"] != "hide")
-            .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
-            .collect(),
+        // Codex is asked: its cache file appears only after it has run, so a fresh sign-in
+        // had none and only the default was offered. The file does when it cannot answer.
+        "codex" => match crate::usage::codex_models(bin).await {
+            Some(models) => {
+                let models = models.into_iter().filter(|(id, _)| valid(id));
+                let ids = models.map(|(id, name)| {
+                    names.extend(name.map(|name| (id.clone(), name)));
+                    id
+                });
+                ids.collect()
+            }
+            None => read(config(id).join("models_cache.json"))["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["visibility"] != "hide")
+                .filter_map(|v| v["slug"].as_str().filter(|s| valid(s)).map(String::from))
+                .collect(),
+        },
         "codebuddy" => codebuddy_models(&capture(bin, &["--help"]).await.unwrap_or_default()),
         // Claude Code names them with their versions; its aliases do when it cannot be asked.
         "claude" => match crate::acp_agents::offer(id).await {

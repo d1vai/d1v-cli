@@ -344,7 +344,9 @@ async fn codex() -> Value {
     row
 }
 
-async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
+/// Asks `codex app-server` each of `requests`, and gives its answers in the same order. It
+/// knows the login wherever it is kept and renews one that has expired.
+async fn ask_codex(bin: &Path, requests: [(&str, Value); 2]) -> Option<[Value; 2]> {
     let mut command = crate::local_agents::command(bin);
     if active("codex") != "default" {
         command.env("CODEX_HOME", config("codex"));
@@ -358,33 +360,78 @@ async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let requests = [
+    let mut text = format!(
+        "{}\n{}\n",
         json!({"id":1,"method":"initialize","params":{"clientInfo":{"name":"d1v","title":"D1V","version":env!("CARGO_PKG_VERSION")}}}),
         json!({"method":"initialized"}),
-        json!({"id":2,"method":"account/read","params":{"refreshToken":false}}),
-        json!({"id":3,"method":"account/rateLimits/read"}),
-    ];
-    let text: String = requests.iter().map(|r| format!("{r}\n")).collect();
+    );
+    for (id, (method, params)) in (2..).zip(requests) {
+        let mut request = json!({"id":id,"method":method});
+        if !params.is_null() {
+            request["params"] = params;
+        }
+        text.push_str(&format!("{request}\n"));
+    }
     // Kept open until the answers are in: Codex leaves when its input ends.
     let mut input = child.stdin.take()?;
     let mut lines = BufReader::new(child.stdout.take()?).lines();
     let read = async {
         input.write_all(text.as_bytes()).await.ok()?;
-        let (mut account, mut limits) = (None, None);
-        while account.is_none() || limits.is_none() {
+        let (mut first, mut second) = (None, None);
+        while first.is_none() || second.is_none() {
             let line = lines.next_line().await.ok()??;
             let frame: Value = serde_json::from_str(&line).unwrap_or_default();
             match frame["id"].as_u64() {
-                Some(2) => account = Some(frame),
-                Some(3) => limits = Some(frame),
+                Some(2) => first = Some(frame),
+                Some(3) => second = Some(frame),
                 _ => {}
             }
         }
-        Some(codex_status(&account?, &limits?))
+        Some([first?, second?])
     };
     tokio::time::timeout(Duration::from_secs(8), read)
         .await
         .ok()?
+}
+
+async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
+    let [account, limits] = ask_codex(
+        bin,
+        [
+            ("account/read", json!({"refreshToken":false})),
+            ("account/rateLimits/read", Value::Null),
+        ],
+    )
+    .await?;
+    Some(codex_status(&account, &limits))
+}
+
+/// The models Codex offers the signed-in account, each with its display name. `None` when it
+/// is signed out (it would list its built-in ones, which it may not be able to use) or did
+/// not say.
+pub(crate) async fn codex_models(bin: &Path) -> Option<Vec<(String, Option<String>)>> {
+    let [account, list] = ask_codex(
+        bin,
+        [
+            ("account/read", json!({"refreshToken":false})),
+            ("model/list", json!({"limit":100})),
+        ],
+    )
+    .await?;
+    if account["result"]["account"].is_null() {
+        return None;
+    }
+    let models: Vec<_> = list["result"]["data"]
+        .as_array()?
+        .iter()
+        .filter(|model| model["hidden"] != true)
+        .filter_map(|model| {
+            let id = model["model"].as_str()?.to_owned();
+            let name = model["displayName"].as_str().map(str::to_owned);
+            Some((id, name))
+        })
+        .collect();
+    (!models.is_empty()).then_some(models)
 }
 
 /// Claude Code without a subscription login here can still answer: with an API key, another
@@ -809,6 +856,29 @@ mod tests {
         ));
         assert!(claude_key(&json!({"apiKeyHelper":"~/key.sh"}), none));
         assert!(claude_key(&json!({}), |name| name == "ANTHROPIC_API_KEY"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn codex_lists_the_models_of_its_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = |name: &str, account: &str| {
+            let file = dir.path().join(name);
+            let script = format!(
+                "#!/bin/sh\nprintf '%s\\n' '{{\"id\":2,\"result\":{{\"account\":{account}}}}}' \
+                 '{{\"id\":3,\"result\":{{\"data\":[{{\"model\":\"gpt-6-luna\",\"displayName\":\"GPT-6-Luna\",\"hidden\":false}},\
+                 {{\"model\":\"gpt-reserve\",\"displayName\":\"Reserve\",\"hidden\":true}}]}}}}'\ncat >/dev/null\n"
+            );
+            std::fs::write(&file, script).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            file
+        };
+        assert_eq!(
+            codex_models(&fake("in", r#"{"type":"chatgpt"}"#)).await,
+            Some(vec![("gpt-6-luna".into(), Some("GPT-6-Luna".into()))])
+        );
+        assert_eq!(codex_models(&fake("out", "null")).await, None);
     }
 
     #[test]
