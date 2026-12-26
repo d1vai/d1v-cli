@@ -227,6 +227,10 @@ const MIGRATIONS: &[&str] = &[
         intent TEXT NOT NULL
     );
     "#,
+    // 9: sessions that are planning.
+    r#"
+    ALTER TABLE sessions ADD COLUMN plan INTEGER NOT NULL DEFAULT 0;
+    "#,
 ];
 
 /// Per-connection tuning, for the writer and every reader. Each is safe for a desktop
@@ -475,7 +479,7 @@ macro_rules! session_columns {
         "id, title, cwd, parent_id, state, preset, engine, provider, \
          model, color, last_seq, created_at, updated_at, \
          emoji, title_source, project_root, branch, effort, worktree, \
-         forked_from, side_of, report_to, seeded_through, bare"
+         forked_from, side_of, report_to, seeded_through, bare, plan"
     };
 }
 macro_rules! inbox_columns {
@@ -526,6 +530,7 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionInfo> {
         report_to: row.get(21)?,
         seeded_through: row.get::<_, Option<i64>>(22)?.map(|seq| seq as u64),
         bare: row.get(23)?,
+        plan: row.get(24)?,
     })
 }
 
@@ -590,7 +595,7 @@ const SQL_INSERT_SESSION: &str = concat!(
     "INSERT INTO sessions(",
     session_columns!(),
     ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, \
-     ?20, ?21, ?22, ?23, ?24)"
+     ?20, ?21, ?22, ?23, ?24, ?25)"
 );
 
 /// Reserves `?1` sequence numbers and returns the last one.
@@ -978,6 +983,7 @@ impl SessionStore for SqliteStore {
                 report_to: new.report_to,
                 seeded_through: new.seeded_through,
                 bare: new.bare,
+                plan: false,
                 color: (created % PALETTE_SIZE) as u8,
                 last_seq: 0,
                 created_at: now,
@@ -1010,6 +1016,7 @@ impl SessionStore for SqliteStore {
                     info.report_to,
                     info.seeded_through.map(|seq| seq as i64),
                     info.bare,
+                    info.plan,
                 ])
                 .map_err(db)?;
             if let Some(base) = &new.worktree_base {
@@ -1088,12 +1095,15 @@ impl SessionStore for SqliteStore {
             if let Some(effort) = patch.effort {
                 info.effort = effort;
             }
+            if let Some(plan) = patch.plan {
+                info.plan = plan;
+            }
             info.updated_at = now_ms();
             tx.prepare_cached(
                 "UPDATE sessions SET title = ?1, cwd = ?2, state = ?3, preset = ?4,
                      provider = ?5, model = ?6, updated_at = ?7, emoji = ?9,
                      title_source = ?10, emoji_by_user = ?11, project_root = ?12,
-                     branch = ?13, effort = ?14
+                     branch = ?13, effort = ?14, plan = ?15
                  WHERE id = ?8",
             )
             .map_err(db)?
@@ -1112,6 +1122,7 @@ impl SessionStore for SqliteStore {
                 info.project_root,
                 info.branch,
                 info.effort.map(|effort| effort.as_str()),
+                info.plan,
             ])
             .map_err(db)?;
             Ok(info)

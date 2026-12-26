@@ -237,6 +237,10 @@ pub struct SessionsUpdateParams {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<Effort>,
+    /// Starts or ends planning (`SessionInfo::plan`). It cannot start while a turn runs. A
+    /// daemon that predates the field ignores it, so check `plan` in the result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<bool>,
 }
 
 /// Subscribes this connection. Durable events after `after_seq` are replayed first,

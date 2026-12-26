@@ -418,3 +418,56 @@ fn what_is_added_to_a_running_turn_reaches_it_once() {
     test.wait(&id, "turn_finished", 2);
     assert_eq!(test.read("frames").matches("and hurry").count(), 1);
 }
+
+/// Planning holds a session in full access to reading, until the plan is approved.
+#[test]
+fn a_session_plans_and_then_works_with_its_own_permissions() {
+    let mut test = Fixture::keeping();
+    let id = test.session("default", "full_access");
+    let plan = |on: bool| json!({"session_id":id,"plan":on});
+    let session = test.call("sessions.update", plan(true));
+    assert_eq!(
+        (&session["plan"], &session["preset"]),
+        (&json!(true), &json!("full_access"))
+    );
+    test.send(&id, "add a button");
+    test.wait(&id, "turn_finished", 1);
+    assert!(test.args().contains("--tools=Read,") && !test.args().contains("bypassPermissions"));
+    let asked = test.read("frames");
+    let asked = asked.lines().last().unwrap();
+    assert!(
+        asked.contains("add a button") && asked.contains("<proposed_plan>"),
+        "{asked}"
+    );
+    assert_eq!(test.wait(&id, "turn_started", 1)[0]["plan"], true);
+
+    assert!(
+        test.call("sessions.update", plan(false))
+            .get("plan")
+            .is_none()
+    );
+    test.send(&id, "carry it out");
+    test.wait(&id, "turn_finished", 2);
+    assert!(!test.args().contains("--tools=Read,"), "{}", test.args());
+    assert!(test.args().contains("--resume"));
+    let asked = test.read("frames");
+    let asked = asked.lines().last().unwrap();
+    assert!(
+        asked.contains("carry it out") && asked.contains("turned off"),
+        "{asked}"
+    );
+    assert!(!asked.contains("<proposed_plan>"));
+    assert!(test.wait(&id, "turn_started", 2)[1].get("plan").is_none());
+
+    // Not in the middle of a turn, which keeps what it started with.
+    test.send(&id, "wait for ever");
+    test.wait(&id, "tool_call", 1);
+    let request = json!({"jsonrpc":"2.0","id":7,"method":"sessions.update","params":plan(true)});
+    writeln!(test.socket.get_mut(), "{request}").unwrap();
+    let mut reply = String::new();
+    while !reply.contains(r#""id":7"#) {
+        reply.clear();
+        test.socket.read_line(&mut reply).unwrap();
+    }
+    assert!(reply.contains("running turn"), "{reply}");
+}

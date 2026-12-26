@@ -601,6 +601,27 @@ impl Rpc {
                             .into(),
                     ));
                 }
+                if params.plan == Some(true) {
+                    let session = store.session(&params.session_id)?;
+                    if session.side_of.is_some() {
+                        return Err(CoreError::Invalid("a side question cannot plan".into()));
+                    }
+                    // Another agent keeps the permissions its turn started with.
+                    if matches!(session.state, SessionState::Running | SessionState::Waiting) {
+                        return Err(CoreError::Conflict(
+                            "planning can start once the running turn has ended".into(),
+                        ));
+                    }
+                    let provider = params.provider.as_deref().or(session.provider.as_deref());
+                    let kind = crate::acp_agents::Kind::of_provider(provider);
+                    if kind.is_some_and(|kind| !kind.can_only_read()) {
+                        return Err(CoreError::Invalid(
+                            "this agent changes files without asking, so it cannot be held to \
+                             a plan. Choose another model to plan with."
+                                .into(),
+                        ));
+                    }
+                }
                 let patch = SessionPatch {
                     title_source: title.as_ref().map(|_| TitleSource::User),
                     title,
@@ -612,6 +633,7 @@ impl Rpc {
                         .map(|name| (!name.is_empty()).then_some(name)),
                     model: params.model,
                     effort: params.effort.map(Some),
+                    plan: params.plan,
                     ..SessionPatch::default()
                 };
                 let session = store.update_session(&params.session_id, patch)?;

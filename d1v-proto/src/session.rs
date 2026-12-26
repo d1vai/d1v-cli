@@ -60,12 +60,29 @@ pub struct SessionInfo {
     /// session's folder must check it. Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bare: bool,
+    /// Planning (`sessions.update` with `plan`): until it is turned off the agent only reads
+    /// and proposes a plan, whatever `preset` says, which stays as it was for afterwards.
+    /// Sent only when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plan: bool,
     /// Stable index into the client's tag palette, so a session keeps its colour.
     pub color: u8,
     /// Last event sequence number in this session.
     pub last_seq: u64,
     pub created_at: Millis,
     pub updated_at: Millis,
+}
+
+impl SessionInfo {
+    /// The preset that decides what may run now. Everything that enforces permissions must
+    /// use this and not `preset`: a session that is planning only reads.
+    pub fn effective_preset(&self) -> PermissionPreset {
+        if self.plan {
+            PermissionPreset::ReadOnly
+        } else {
+            self.preset
+        }
+    }
 }
 
 /// How hard a reasoning model thinks before it answers.
@@ -226,11 +243,25 @@ mod tests {
             report_to: None,
             seeded_through: None,
             bare: false,
+            plan: false,
             color: 3,
             last_seq: 12,
             created_at: 1,
             updated_at: 2,
         }
+    }
+
+    #[test]
+    fn a_planning_session_only_reads_and_keeps_its_preset() {
+        let planning = SessionInfo {
+            preset: PermissionPreset::FullAccess,
+            plan: true,
+            ..sample()
+        };
+        assert_eq!(planning.effective_preset(), PermissionPreset::ReadOnly);
+        assert_eq!(planning.preset, PermissionPreset::FullAccess);
+        assert_eq!(sample().effective_preset(), PermissionPreset::Ask);
+        assert_eq!(serde_json::to_value(&planning).unwrap()["plan"], true);
     }
 
     #[test]
@@ -260,6 +291,7 @@ mod tests {
         assert!(value.get("branch").is_none());
         assert!(value.get("effort").is_none());
         assert!(value.get("bare").is_none(), "sent only when true");
+        assert!(value.get("plan").is_none(), "sent only when true");
         assert_eq!(value["worktree"], false);
         assert_eq!(value["title_source"], "placeholder");
     }

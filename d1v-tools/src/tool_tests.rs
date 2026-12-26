@@ -1226,3 +1226,27 @@ fn registry_has_every_builtin_tool() {
         );
     }
 }
+
+/// A session in Full Access that plans: looking runs unasked, the rest is asked or refused.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_planning_session_looks_around_and_changes_nothing() {
+    let h = Harness::with_config(FullAccess, |config| config.sandbox = true);
+    h.store
+        .planning
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    h.answer(&[], Decision::Reject);
+    h.call("shell", json!({"command": "ls -la | head"})).await;
+    assert!(h.approvals().is_empty());
+    assert!(h.specs()[0].command.contains("deny network"));
+
+    let out = h.call("shell", json!({"command": "npm install"})).await;
+    assert_eq!(out.status, ToolStatus::Denied);
+    assert_eq!((h.approvals().len(), h.specs().len()), (1, 1));
+
+    let out = h
+        .call("write", json!({"filePath": "a.txt", "content": "x"}))
+        .await;
+    assert_eq!(out.status, ToolStatus::Denied, "{}", out.output);
+    assert!(!h.cwd.join("a.txt").exists());
+}

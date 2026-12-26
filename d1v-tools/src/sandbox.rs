@@ -73,10 +73,13 @@ fn inner_shell() -> &'static str {
 }
 
 fn wrap(command: &str, writable: Vec<PathBuf>) -> String {
-    let profile = seatbelt_profile(&writable);
+    wrap_in(&seatbelt_profile(&writable), command)
+}
+
+fn wrap_in(profile: &str, command: &str) -> String {
     format!(
         "exec {SANDBOX_EXEC} -p {} {} -c {}",
-        shell_quote(&profile),
+        shell_quote(profile),
         inner_shell(),
         shell_quote(command)
     )
@@ -95,6 +98,16 @@ pub fn sandboxed_command(command: &str, cwd: &Path, extra_writable: &[PathBuf]) 
 /// `read-only`: the first four forms of the profile only).
 pub fn sandboxed_read_only_command(command: &str) -> String {
     wrap(command, Vec::new())
+}
+
+/// [`sandboxed_read_only_command`] without the network, other programs' events or signals to
+/// them: for commands that run without being asked about.
+pub fn looking_command(command: &str) -> String {
+    let profile = format!(
+        "{} (deny network*) (deny appleevent-send) (deny signal (target others))",
+        seatbelt_profile(&[])
+    );
+    wrap_in(&profile, command)
 }
 
 /// True when this system can run the sandbox.
@@ -138,6 +151,35 @@ mod tests {
             "{line}"
         );
         assert!(!sandboxed_read_only_command("true").contains("subpath"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_looking_command_reads_and_reaches_nothing_else() {
+        if !available() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "hello").unwrap();
+        let run = |command: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-c", &looking_command(command)])
+                .current_dir(root.path())
+                .output()
+                .unwrap()
+        };
+        let read = run("cat a.txt | head -1");
+        assert_eq!(String::from_utf8_lossy(&read.stdout), "hello", "{read:?}");
+        assert!(!run("touch b.txt").status.success());
+        assert!(!root.path().join("b.txt").exists());
+        let reach = format!("/usr/bin/nc -z 127.0.0.1 {port}");
+        let plain = std::process::Command::new("/bin/sh")
+            .args(["-c", &reach])
+            .status();
+        assert!(plain.unwrap().success());
+        assert!(!run(&reach).status.success());
     }
 
     #[test]

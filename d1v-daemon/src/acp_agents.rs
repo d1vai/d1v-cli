@@ -75,6 +75,11 @@ impl Kind {
         }
     }
 
+    /// Whether it keeps to reading when it is told to: the condition for planning with it.
+    pub fn can_only_read(self) -> bool {
+        self != Self::MiniMax
+    }
+
     /// The agent a session's provider stands for.
     pub fn of_provider(provider: Option<&str>) -> Option<Self> {
         Self::of(provider?.strip_prefix("agent:")?)
@@ -203,10 +208,11 @@ impl ModelResolver for Routes {
         let bin =
             binary(kind.id()).ok_or_else(|| CoreError::NotFound(format!("{} CLI", kind.name())))?;
         let mut session = session.clone();
-        // A side chat only talks about the work; it changes nothing.
-        if session.side_of.is_some() {
-            session.preset = PermissionPreset::ReadOnly;
-        }
+        // A side chat only talks about the work; it changes nothing. Nor does a plan.
+        session.preset = match session.side_of {
+            Some(_) => PermissionPreset::ReadOnly,
+            None => session.effective_preset(),
+        };
         let model = session.model.clone();
         Ok(ResolvedModel {
             client: Arc::new(WholeAgent {
@@ -259,7 +265,7 @@ impl LlmClient for WholeAgent {
             .iter()
             .rev()
             .find_map(|event| match &event.body {
-                EventBody::TurnStarted { turn_id } => Some(turn_id.clone()),
+                EventBody::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
                 _ => None,
             })
             .ok_or_else(failed)?;

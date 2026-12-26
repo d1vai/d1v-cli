@@ -708,3 +708,46 @@ fn variables_never_hide_a_dangerous_delete() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn commands_that_only_look() {
+    let looks = |command: &str| only_looks(command, &cwd(), &cwd(), &home());
+    for command in [
+        "ls -la src",
+        "git log --oneline -5",
+        "git diff HEAD~1 -- src/a.rs",
+        "rg -n 'fn main' src | head -20",
+        "cat a.txt && wc -l b.txt",
+        "find . -name '*.rs' 2>/dev/null",
+        "grep -rn --include=*.ts foo src 2>&1 | sort | uniq -c",
+    ] {
+        assert!(looks(command), "{command}");
+    }
+    for command in [
+        "",
+        "npm test",
+        "curl https://example.com",
+        "cat ~/.ssh/id_ed25519",
+        "cat /etc/passwd",
+        "cat ../other/secret",
+        "grep -r --file=/etc/passwd x",
+        "cat $FILE",
+        "cat $(echo a)",
+        "ls > out.txt",
+        "ls; touch a",
+        "find . -delete",
+        "find . -exec cat {} +",
+        "rg --pre ./run foo",
+        "git push",
+        "git -c core.pager=x log",
+        "git diff --ext-diff",
+        "git log --output=x",
+        "sort --compress-program=./run a",
+        "awk 'BEGIN{system(\"id\")}'",
+        "env ls",
+        "ls() { rm a; }; ls",
+        "PATH=. ls",
+    ] {
+        assert!(!looks(command), "{command}");
+    }
+}

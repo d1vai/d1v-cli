@@ -716,6 +716,80 @@ fn shell_verdict(request: &Request<'_>, env: &Env, command: &str, workdir: &Path
     }
 }
 
+/// Whether every command of the line is a well-known one that only looks at files. Programs
+/// and options that can start others are left out. It still belongs in
+/// [`crate::sandbox::looking_command`]: this list is the first of two fences.
+pub fn only_looks(command: &str, cwd: &Path, workdir: &Path, home: &Path) -> bool {
+    let verdict = |action: Action<'_>| {
+        evaluate(&Request {
+            preset: PermissionPreset::ReadOnly,
+            tool: "shell",
+            action,
+            cwd,
+            home,
+            grants: &[],
+        })
+    };
+    // Anything the rules have a remark about is for the user.
+    if verdict(Action::Shell { command, workdir }) != Verdict::ask(None) {
+        return false;
+    }
+    let Ok(parsed) = shell_parse::parse(command, &fsx::display(home)) else {
+        return false;
+    };
+    if parsed.commands.is_empty() || parsed.has_substitutions || parsed.defines_function {
+        return false;
+    }
+    parsed.commands.iter().all(|simple| {
+        let redirected = simple.redirects.iter().any(|redirect| {
+            let to = redirect.target.as_ref().and_then(|to| to.value.as_deref());
+            redirect.heredoc.is_some()
+                || redirect.op.starts_with('<')
+                || redirect.writes_file() && to != Some("/dev/null")
+        });
+        let words: Option<Vec<&str>> = simple
+            .words
+            .iter()
+            .map(|word| word.value.as_deref())
+            .collect();
+        !redirected
+            && words.is_some_and(|words| {
+                looks(&words)
+                    && words[1..].iter().all(|word| {
+                        let path = word.split_once('=').map_or(*word, |(_, value)| value);
+                        !path.starts_with(['/', '~'])
+                            && !path.split('/').any(|part| part == "..")
+                            && verdict(Action::Read(&workdir.join(path))) == Verdict::Allow
+                    })
+            })
+    })
+}
+
+fn looks(words: &[&str]) -> bool {
+    let has = |starts: &[&str]| {
+        words
+            .iter()
+            .any(|word| starts.iter().any(|start| word.starts_with(start)))
+    };
+    match words {
+        [
+            "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "tree" | "file"
+            | "stat" | "du" | "pwd" | "cut" | "tr" | "uniq" | "nl" | "echo" | "basename"
+            | "dirname",
+            ..,
+        ] => true,
+        ["sort", ..] => !has(&["--co"]),
+        ["rg", ..] => !has(&["--pre", "--hostname-bin", "-z", "--search-zip"]),
+        ["find", ..] => !has(&["-exec", "-ok", "-delete", "-fprint", "-fls"]),
+        [
+            "git",
+            "status" | "log" | "diff" | "show" | "blame" | "ls-files" | "rev-parse" | "shortlog",
+            ..,
+        ] => !has(&["--ext", "--textconv", "--ou"]),
+        _ => false,
+    }
+}
+
 /// What a command line would do, as far as can be told without running it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellAnalysis {

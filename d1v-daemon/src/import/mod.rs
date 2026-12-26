@@ -282,6 +282,7 @@ pub fn events(messages: &[Message], note: String) -> (Vec<(Vec<String>, EventBod
             main.clone(),
             EventBody::TurnStarted {
                 turn_id: turn_id.clone(),
+                plan: false,
             },
         ));
         out.push((

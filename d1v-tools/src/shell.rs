@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::{
     Shared, args, fsx,
     gate::{self, Subject},
-    sandbox,
+    permissions, sandbox,
 };
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -145,7 +145,12 @@ impl Tool for ShellTool {
             command: command.clone(),
             workdir: workdir.clone(),
         };
-        if let Err(refusal) = gate::authorize(ctx, &self.0, &[subject], ask).await {
+        // While planning, looking around with common commands needs no answer from the user.
+        let looking = ctx.planning()
+            && self.0.config.sandbox
+            && sandbox::available()
+            && permissions::only_looks(&command, &ctx.cwd, &workdir, &self.0.config.home);
+        if !looking && let Err(refusal) = gate::authorize(ctx, &self.0, &[subject], ask).await {
             return refusal;
         }
         if ctx.cancel.is_cancelled() {
@@ -161,6 +166,8 @@ impl Tool for ShellTool {
         };
         let line = if !sandboxed {
             command.clone()
+        } else if looking {
+            sandbox::looking_command(&command)
         } else if preset == PermissionPreset::ReadOnly {
             sandbox::sandboxed_read_only_command(&command)
         } else {

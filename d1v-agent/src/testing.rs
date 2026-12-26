@@ -66,6 +66,7 @@ impl SessionStore for MemStore {
             report_to: new.report_to,
             seeded_through: new.seeded_through,
             bare: new.bare,
+            plan: false,
         };
         self.inner
             .lock()
@@ -116,6 +117,9 @@ impl SessionStore for MemStore {
         }
         if let Some(preset) = patch.preset {
             session.preset = preset;
+        }
+        if let Some(plan) = patch.plan {
+            session.plan = plan;
         }
         session.updated_at = now_ms();
         Ok(session.clone())

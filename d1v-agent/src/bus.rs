@@ -905,6 +905,7 @@ mod tests {
                 },
                 EventBody::TurnStarted {
                     turn_id: turn.into(),
+                    plan: false,
                 },
                 EventBody::ToolCall {
                     turn_id: turn.into(),
@@ -1360,6 +1361,7 @@ mod tests {
                 &["main"],
                 EventBody::TurnStarted {
                     turn_id: "t".into(),
+                    plan: false,
                 },
             ),
             event(2, &["main"], call("a", json!({"to": "x", "message": "m"}))),

@@ -42,7 +42,7 @@ pub fn seed(events: &[Event]) -> Vec<(Vec<String>, EventBody)> {
         .collect();
     let mut end = own.len();
     if let Some(open) = own.iter().rposition(|event| {
-        matches!(&event.body, EventBody::TurnStarted { turn_id } if !finished.contains(turn_id.as_str()))
+        matches!(&event.body, EventBody::TurnStarted { turn_id, .. } if !finished.contains(turn_id.as_str()))
     }) {
         end = open;
         while end > 0 && matches!(own[end - 1].body, EventBody::Message { .. }) {
@@ -137,7 +137,7 @@ pub fn side_digest(parent: &SessionInfo, events: &[Event]) -> EventBody {
         })
         .collect();
     let running = own.iter().rev().find_map(|event| match &event.body {
-        EventBody::TurnStarted { turn_id } if !finished.contains(turn_id.as_str()) => {
+        EventBody::TurnStarted { turn_id, .. } if !finished.contains(turn_id.as_str()) => {
             Some(turn_id.clone())
         }
         _ => None,
@@ -324,6 +324,7 @@ mod tests {
         vec![
             EventBody::TurnStarted {
                 turn_id: turn.into(),
+                plan: false,
             },
             EventBody::Reasoning {
                 turn_id: turn.into(),
@@ -410,6 +411,7 @@ mod tests {
             main,
             EventBody::TurnStarted {
                 turn_id: "t2".into(),
+                plan: false,
             },
         ));
         bodies.push((
@@ -498,7 +500,7 @@ mod tests {
         let source = log(bodies);
         let seeded = seed(&source);
         assert!(!seeded.iter().any(|(_, body)| matches!(body,
-            EventBody::TurnStarted { turn_id } if turn_id == "t2")));
+            EventBody::TurnStarted { turn_id, .. } if turn_id == "t2")));
         let text = serde_json::to_string(&seeded.iter().map(|(_, body)| body).collect::<Vec<_>>())
             .unwrap();
         assert!(!text.contains("rewound"), "{text}");
@@ -558,6 +560,7 @@ mod tests {
             &["main"],
             EventBody::TurnStarted {
                 turn_id: "live".into(),
+                plan: false,
             },
         ));
         bodies.push((

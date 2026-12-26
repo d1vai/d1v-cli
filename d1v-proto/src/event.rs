@@ -34,6 +34,11 @@ pub enum EventBody {
     },
     TurnStarted {
         turn_id: TurnId,
+        /// The session was planning (`SessionInfo::plan`): the turn only reads, and the plan
+        /// it proposes stands in its text between `<proposed_plan>` and `</proposed_plan>`,
+        /// each on a line of its own. Sent only when true.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        plan: bool,
     },
     /// Complete assistant text of one step. Live deltas are not events.
     AssistantText {

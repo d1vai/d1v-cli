@@ -40,6 +40,8 @@ pub struct Change {
 
 #[derive(Default)]
 pub struct FakeStore {
+    /// The session exists, in Full Access, and is planning.
+    pub planning: std::sync::atomic::AtomicBool,
     pub events: Mutex<Vec<Event>>,
     pub grants: Mutex<Vec<Grant>>,
     pub changes: Mutex<Vec<Change>>,
@@ -51,6 +53,14 @@ impl SessionStore for FakeStore {
         Err(CoreError::Other("not in fake".into()))
     }
     fn session(&self, id: &str) -> Result<SessionInfo> {
+        if self.planning.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(serde_json::from_value(serde_json::json!({
+                "id": id, "title": "", "cwd": "", "state": "running", "preset": "full_access",
+                "engine": "native", "model": "", "plan": true, "color": 0, "last_seq": 0,
+                "created_at": 0, "updated_at": 0,
+            }))
+            .unwrap());
+        }
         Err(CoreError::NotFound(id.into()))
     }
     fn sessions(&self, _include_archived: bool) -> Result<Vec<SessionInfo>> {

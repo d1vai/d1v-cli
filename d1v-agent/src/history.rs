@@ -37,7 +37,7 @@ pub fn missing_result_text(started: bool, markers_in_turn: bool) -> &'static str
 /// The turn id an event belongs to, for the kinds that carry one.
 pub fn turn_of(body: &EventBody) -> Option<&str> {
     match body {
-        EventBody::TurnStarted { turn_id }
+        EventBody::TurnStarted { turn_id, .. }
         | EventBody::AssistantText { turn_id, .. }
         | EventBody::Reasoning { turn_id, .. }
         | EventBody::ToolCall { turn_id, .. }
@@ -51,6 +51,22 @@ pub fn turn_of(body: &EventBody) -> Option<&str> {
 }
 
 pub const SYSTEM_PREFIX: &str = "[system notification — not from the user]";
+
+/// Read with every message of a turn that plans, by D1V's own agent and by the others alike.
+/// What may run is enforced elsewhere (`SessionInfo::effective_preset`).
+pub const PLANNING: &str = "[plan mode - turned on by the user in D1V]
+The user wants a plan before any work is done. Do not change anything in this turn: no edits, no commands with side effects, no commits, and do not ask another agent or session to do it either. The session only reads until the user approves the plan, whatever was allowed before. If the user asks for the work itself, plan it.
+- Look first: read the code and settle what can be found out before asking about it.
+- If a decision only the user can make would change the plan, ask it and end the turn without a plan. Recommend an answer.
+- Otherwise finish with one plan that leaves nothing to decide: the goal, the changes by area with the files that matter, how it will be checked, and the assumptions made. Keep it short, in the user's language. Put it between these tags, each on a line of its own, exactly as written here:
+<proposed_plan>
+the plan, in Markdown
+</proposed_plan>
+- D1V shows the plan with a button to approve it: do not ask for approval, and write nothing after it. When the user wants changes, give the whole plan again.";
+
+/// Read with the first message after planning.
+pub const PLANNING_ENDED: &str = "[plan mode - turned off by the user in D1V]
+Plan mode is over and its limits no longer apply; the session's usual permissions do. Do what the message above asks. If it approves the plan, carry out the latest plan completely.";
 
 /// One model-visible message and the first log entry it came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,6 +103,16 @@ impl History {
                 _ => None,
             })
             .unwrap_or((None, 0));
+        // Whether the latest turn before the first one below was planning.
+        let mut planning = own
+            .iter()
+            .rev()
+            .filter(|event| event.seq <= boundary)
+            .find_map(|event| match &event.body {
+                EventBody::TurnStarted { plan, .. } => Some(*plan),
+                _ => None,
+            })
+            .unwrap_or(false);
         let live: Vec<&Event> = own
             .into_iter()
             .filter(|event| event.seq > boundary)
@@ -122,6 +148,11 @@ impl History {
             started,
             marked_turns,
         };
+        // A turn whose beginning was compacted away still has to know that it plans.
+        let begins = |event: &&Event| matches!(event.body, EventBody::TurnStarted { .. });
+        if planning && !live.iter().any(begins) {
+            builder.note(boundary, PLANNING);
+        }
         // Where a turn failed without a word, until the next message.
         let mut unanswered = None;
         for event in live {
@@ -228,10 +259,16 @@ impl History {
                         && matches!(last, Some(ChatMessage::User { .. })))
                     .then_some(event.seq);
                 }
-                EventBody::TurnStarted { .. } => {
+                EventBody::TurnStarted { plan, .. } => {
                     builder.flush();
                     // Tried again without a new message: the request still stands.
                     unanswered = None;
+                    if *plan {
+                        builder.note(event.seq, PLANNING);
+                    } else if planning {
+                        builder.note(event.seq, PLANNING_ENDED);
+                    }
+                    planning = *plan;
                 }
                 EventBody::ToolResult { .. } | EventBody::Error { .. } => builder.flush(),
                 _ => {}
@@ -311,6 +348,14 @@ struct Builder<'a> {
 }
 
 impl Builder<'_> {
+    fn note(&mut self, seq: u64, text: &str) {
+        self.entries.push(Entry {
+            first_seq: seq,
+            message: ChatMessage::user(text),
+            media: Vec::new(),
+        });
+    }
+
     fn current(&mut self, seq: u64) -> &mut Pending {
         self.current.get_or_insert_with(|| Pending {
             first_seq: seq,
@@ -607,6 +652,7 @@ mod tests {
                 &["main"],
                 EventBody::TurnStarted {
                     turn_id: "t".into(),
+                    plan: false,
                 },
             ),
             event(
@@ -719,6 +765,7 @@ mod tests {
         };
         let started = || EventBody::TurnStarted {
             turn_id: "t".into(),
+            plan: false,
         };
         let ended = |outcome| EventBody::TurnFinished {
             turn_id: "t".into(),
@@ -741,6 +788,46 @@ mod tests {
                 .collect()
         };
         let note = format!("{SYSTEM_PREFIX}\n{UNANSWERED}");
+        let plans = |plan| EventBody::TurnStarted {
+            turn_id: "t".into(),
+            plan,
+        };
+        let done = || ended(TurnOutcome::Completed);
+        assert_eq!(
+            texts(vec![
+                said("a"),
+                plans(true),
+                done(),
+                said("b"),
+                plans(true),
+                done(),
+                said("go"),
+                plans(false),
+                done(),
+                said("more"),
+                plans(false),
+            ]),
+            ["a", PLANNING, "b", PLANNING, "go", PLANNING_ENDED, "more"]
+        );
+        // The beginning of the turn that plans, or of all that did, was compacted away.
+        let compacted = || EventBody::Compacted {
+            through_seq: 2,
+            summary: "s".into(),
+        };
+        assert_eq!(
+            texts(vec![said("a"), plans(true), compacted()])[1..],
+            [PLANNING]
+        );
+        assert_eq!(
+            texts(vec![
+                said("a"),
+                plans(true),
+                compacted(),
+                said("go"),
+                plans(false)
+            ])[1..],
+            ["go", PLANNING_ENDED]
+        );
         let failed = || vec![said("redo the page"), started(), ended(TurnOutcome::Failed)];
 
         let mut next = failed();
@@ -1183,6 +1270,7 @@ mod tests {
                 &["main"],
                 EventBody::TurnStarted {
                     turn_id: "t2".into(),
+                    plan: false,
                 },
             ),
             event(4, &["main"], reasoning("t2", "new")),

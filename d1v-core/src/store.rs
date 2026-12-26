@@ -74,6 +74,7 @@ pub struct SessionPatch {
     pub model: Option<String>,
     /// `Some(None)` goes back to the provider default.
     pub effort: Option<Option<Effort>>,
+    pub plan: Option<bool>,
 }
 
 pub trait SessionStore {

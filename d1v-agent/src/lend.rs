@@ -87,7 +87,7 @@ impl Agent {
     /// What a session's agent can be given right now; empty when nothing would be of use.
     pub fn lent_tools(&self, session: &SessionInfo) -> Vec<ToolDescriptor> {
         let side = session.side_of.is_some();
-        let only_looks = side || session.preset == PermissionPreset::ReadOnly;
+        let only_looks = side || session.effective_preset() == PermissionPreset::ReadOnly;
         let own = self.tools_for(side);
         let mut names: Vec<&str> = Vec::new();
         let mut found = Vec::new();
@@ -153,7 +153,7 @@ impl Agent {
             turn_id: call.turn_id,
             agent_path: vec![MAIN_AGENT.to_string()],
             cwd: PathBuf::from(&session.cwd),
-            preset: session.preset,
+            preset: session.effective_preset(),
             may_write: !side,
             cancel: call.cancel,
             services: Services {

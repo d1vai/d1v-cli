@@ -162,6 +162,7 @@ fn events_round_trip_and_paging() {
         },
         EventBody::TurnStarted {
             turn_id: "turn_1".into(),
+            plan: false,
         },
         tool_call("turn_1", "call_1"),
         tool_result("turn_1", "call_1"),
@@ -1410,7 +1411,7 @@ fn upgrades_a_version_2_database_keeping_old_titles() {
     }
     let store = SqliteStore::open(&paths).unwrap();
     assert_eq!(store.schema_version().unwrap() as usize, MIGRATIONS.len());
-    assert_eq!(MIGRATIONS.len(), 8);
+    assert_eq!(MIGRATIONS.len(), 9);
     let old = store.session("ses_old").unwrap();
     // Version 4: no effort and no worktree for sessions from before.
     assert_eq!(old.effort, None);

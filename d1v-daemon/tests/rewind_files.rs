@@ -163,6 +163,7 @@ impl Fx {
         let turn = new_id("turn");
         self.push(EventBody::TurnStarted {
             turn_id: turn.clone(),
+            plan: false,
         });
         (turn, seq - 1)
     }

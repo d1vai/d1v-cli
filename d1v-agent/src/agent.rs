@@ -373,11 +373,11 @@ impl Agent {
         }
         // After the `message` events, so a client never sees the item in neither place.
         self.services.sink.inbox_changed(session_id);
-        let side = self
-            .services
-            .store
-            .session(session_id)
+        let session = self.services.store.session(session_id);
+        let side = session
+            .as_ref()
             .is_ok_and(|session| session.side_of.is_some());
+        let plan = session.is_ok_and(|session| session.plan);
         let turn_id = new_id("turn");
         self.set_state(session_id, SessionState::Running);
         self.append(
@@ -385,6 +385,7 @@ impl Agent {
             &path,
             EventBody::TurnStarted {
                 turn_id: turn_id.clone(),
+                plan,
             },
         );
 
@@ -1443,7 +1444,7 @@ impl Agent {
                 turn_id: run.turn_id.clone(),
                 agent_path: run.path.clone(),
                 cwd: PathBuf::from(&session.cwd),
-                preset: session.preset,
+                preset: session.effective_preset(),
                 may_write: run.may_write,
                 cancel: step_cancel.clone(),
                 services: Services {

@@ -749,7 +749,7 @@ impl Follow<'_> {
                 }
                 _ => self.waiting.retain(|id| !text.contains(id.as_str())),
             },
-            EventBody::TurnStarted { turn_id } if main && self.taken => {
+            EventBody::TurnStarted { turn_id, .. } if main && self.taken => {
                 self.running = true;
                 self.text = None;
                 self.error = None;

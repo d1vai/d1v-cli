@@ -755,7 +755,7 @@ impl Mcp {
         cancel: &CancellationToken,
     ) {
         // Nothing of an MCP server may run in a read-only session.
-        if session.preset == PermissionPreset::ReadOnly {
+        if session.effective_preset() == PermissionPreset::ReadOnly {
             return;
         }
         let (configured, errors) = self.files.configured(

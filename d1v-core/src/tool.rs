@@ -22,15 +22,21 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
-    /// The session's permission preset as stored now, so a change the user makes during
-    /// a turn applies to the next tool call. Falls back to the preset the call started
+    /// The permission preset in effect now (read-only while the session plans), so a change
+    /// the user makes during a turn applies to the next tool call. Falls back to the preset the call started
     /// with when the session cannot be read.
     pub fn current_preset(&self) -> PermissionPreset {
         self.services
             .store
             .session(&self.session_id)
-            .map(|session| session.preset)
+            .map(|session| session.effective_preset())
             .unwrap_or(self.preset)
+    }
+
+    /// Whether the session is planning now.
+    pub fn planning(&self) -> bool {
+        let session = self.services.store.session(&self.session_id);
+        session.is_ok_and(|session| session.plan)
     }
 }
 

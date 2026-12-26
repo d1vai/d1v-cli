@@ -172,7 +172,7 @@ pub fn closing_events(before: &[Event], through_seq: u64) -> Vec<(Vec<String>, E
                     },
                 ));
             }
-            EventBody::TurnStarted { turn_id }
+            EventBody::TurnStarted { turn_id, .. }
                 if finished.contains(turn_id.as_str())
                     && !kept_finished.contains(turn_id.as_str()) =>
             {
@@ -373,6 +373,7 @@ mod tests {
                 main,
                 EventBody::TurnStarted {
                     turn_id: "t1".into(),
+                    plan: false,
                 },
             ),
             // A subagent's call whose result came after the rewind point.
