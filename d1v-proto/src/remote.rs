@@ -76,6 +76,13 @@ pub struct RemoteStatus {
     /// Why it is not online, for people.
     pub problem: Option<String>,
     pub name: String,
+    /// The relay paused this computer because the plan does not cover it.
+    #[serde(default)]
+    pub paused: bool,
+    /// The account's plan, as the relay last said (at most 32 characters).
+    pub plan: Option<String>,
+    /// How many computers the plan covers, when the relay said so.
+    pub max_computers: Option<u32>,
     /// `null` until it was turned on once, as are the account fields.
     pub host_id: Option<String>,
     pub account_id: Option<String>,
@@ -183,6 +190,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&status).unwrap(),
             json!({"enabled": false, "connection": "off", "problem": null, "name": "",
+                "paused": false, "plan": null, "max_computers": null,
                 "host_id": null, "account_id": null, "account_label": null,
                 "keep_awake": true, "requests": [], "signed_in": [],
                 "devices": [{"device_id": "d", "name": "iPhone", "platform": "ios",

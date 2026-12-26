@@ -6,10 +6,43 @@ this Worker (`relay.d1v.ai`). The contract is `../docs/local-daemon/remote-contr
 
 ## What it does
 
-- Checks the user's sign-in token with the D1V backend; positive answers are kept 60 seconds.
+- Checks the user's sign-in token with the D1V backend (`/api/user/cloud-computer`, which also
+  gives the plan's computer limit); positive answers are kept 60 seconds,
+  10 while the limit is enforced.
 - Keeps one Durable Object per account (`AccountRelay`) with its computers, phones and
-  token hashes, and passes frames between a phone and its computer.
+  token hashes, the latest plan limit, and passes frames between a phone and its computer.
 - Uses the WebSocket Hibernation API, so idle connections cost nothing.
+
+## Plan limit
+
+The D1V plan covers a number of computers per account. When the backend says the limit is
+enforced, the computers after that number (registration order, `POST /v1/hosts/{id}/use`
+moves one to the front) are paused: phones get 402 `host_paused`, or close 4402 if already
+connected. A paused computer stays registered and connected. An upgrade takes up to 10 seconds
+to show. When not enforced, the limit is only counted. Details are in the contract.
+
+## Counts
+
+The Analytics Engine dataset `d1v_cloud_computers` gets one data point after a registration or
+removal, and otherwise at most one a day per account: `index1` account id; `blob1` plan,
+`blob2` `enforced` or `observed`; `double1` computers, `double2` limit, `double3` computers over
+the limit. Query it with the SQL API (the API token needs Account Analytics Read):
+
+```sh
+curl "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/analytics_engine/sql" \
+  -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+  --data "SELECT blob1 AS plan, blob2 AS mode, count(DISTINCT index1) AS accounts_over_limit
+          FROM d1v_cloud_computers
+          WHERE double3 > 0 AND timestamp > NOW() - INTERVAL '30' DAY
+          GROUP BY plan, mode"
+```
+
+## Logs
+
+Every WebSocket message is an invocation, so `wrangler.jsonc` keeps 1% of logs
+(`head_sampling_rate: 0.01`) and no invocation logs. While debugging, set both
+`head_sampling_rate` values to `1` and `invocation_logs` to `true`, deploy, and revert
+afterwards.
 
 ## What it can and cannot see
 

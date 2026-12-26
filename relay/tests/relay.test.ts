@@ -8,6 +8,7 @@ import {
   bearer,
   closeAllSockets,
   connect,
+  connectComputer,
   deviceId,
   listen,
   makeHost,
@@ -63,7 +64,7 @@ async function register(label: string, host: Host, name = 'Mac'): Promise<string
   return r.json.host_token as string;
 }
 
-const connectHost = (token: string) => connect(port, '/v1/host', bearer(token));
+const connectHost = (token: string) => connectComputer(port, token);
 const connectPhone = (label: string, host: Host, device: string) =>
   connect(port, `/v1/client?host_id=${host.hostId}&device_id=${device}`, bearer(user(label)));
 
@@ -74,8 +75,8 @@ async function listHosts(label: string): Promise<Array<Record<string, any>>> {
 }
 
 test('backend answers decide between 401 (refused) and 502 (unavailable)', async () => {
-  const refused = [401, 403, 404, 302];
-  const unavailable = [429, 500, 503];
+  const refused = [401, 403, 302];
+  const unavailable = [404, 429, 500, 503];
   for (const code of refused) {
     const r = await api('GET', '/v1/hosts', `status-${code}-x`);
     assert.equal(r.status, 401, `backend ${code}`);

@@ -33,10 +33,11 @@ Worker `d1v-relay`, `https://relay.d1v.ai`, source in `relay/`. One Durable Obje
 (`idFromName("u:" + account_id)`), using the WebSocket Hibernation API.
 
 A **user token** is the app's D1V login token. The Worker checks it with
-`GET {BACKEND_URL}/api/user/info` (`Authorization: Bearer`) and takes the user's `id` as
-`account_id`. The answer is an envelope `{code, message, data}` whose `data.id` is the id; a non-200
-status or `code` other than 0/200 is a refusal. Positive answers are cached in the isolate for 60 s
-under the token's SHA-256. Tokens are never logged and never accepted in a query string.
+`GET {BACKEND_URL}/api/user/cloud-computer` (`Authorization: Bearer`) and takes the user's `id` as
+`account_id`. The answer is an envelope `{code, message, data}` with `data` =
+`{id, plan, max_computers, enforced}` (see "Plan limit"); 401, 403 or a `code` other than 0/200 is a
+refusal, any other status means the backend cannot answer (502). Positive answers are cached in the isolate for 60 s
+(10 s while `enforced`, so an upgrade shows soon) under the token's SHA-256. Tokens are never logged and never accepted in a query string.
 
 A **host token** is `hst_<account_id>_<host_id>_<43 base64url chars>`. The object stores only its
 SHA-256. It can do one thing: connect as that computer (and withdraw it).
@@ -45,15 +46,16 @@ SHA-256. It can do one thing: connect as that computer (and withdraw it).
 |---|---|---|
 | `GET /health` | none | `{"ok":true}` |
 | `POST /v1/hosts` `{host_id, name, platform, public_key}` | user | Registers the computer (again: replaces its token). → `{host_token, account_id}` |
-| `GET /v1/hosts` | user | `{hosts:[{host_id, name, platform, public_key, online, last_seen_at}]}` |
+| `GET /v1/hosts` | user | `{hosts:[{host_id, name, platform, public_key, online, last_seen_at, paused}], limit:{plan, max_computers, enforced}}` |
+| `POST /v1/hosts/{host_id}/use` | user | Puts this computer first, so it is one of those the plan covers. → `{}` |
 | `DELETE /v1/hosts/{host_id}` | user or that host's token | Forgets it and closes its connections |
 | `PUT /v1/devices/{device_id}` `{name, platform, model}` | user | A phone says it is signed in. → `{}` |
 | `DELETE /v1/devices/{device_id}` | user | Signed out |
 | `GET /v1/host` (WebSocket) | host token | The computer's connection. A newer one replaces the older (close 4409) |
-| `GET /v1/client?host_id=&device_id=` (WebSocket) | user | A phone's connection to one computer. 404 `unknown_host`, 503 `host_offline` before the upgrade |
+| `GET /v1/client?host_id=&device_id=` (WebSocket) | user | A phone's connection to one computer. 404 `unknown_host`, 402 `host_paused`, 503 `host_offline` before the upgrade (checked in that order) |
 
 Errors: `{"error": "<code>", "message": "<English>"}` with codes `unauthorized` 401, `bad_request`
-400, `unknown_host` 404, `host_offline` 503, `too_many` 429, `backend_unavailable` 502.
+400, `unknown_host` 404, `host_paused` 402, `host_offline` 503, `too_many` 429, `backend_unavailable` 502.
 Limits: 16 hosts and 32 devices per account, 16 client connections per host, names cut to 80
 characters, WebSocket messages up to 128 KiB (larger: close 1009). `last_seen_at` is Unix ms.
 
@@ -61,14 +63,38 @@ characters, WebSocket messages up to 128 KiB (larger: close 1009). `last_seen_at
 
 - relay → host: `{"t":"open","c":"<conn>","device_id":"…"}`, `{"t":"msg","c":"…","d":"<string>"}`,
   `{"t":"close","c":"…"}`, `{"t":"devices","devices":[{device_id,name,platform,model,last_seen_at}]}`
-  (on connecting and after every change).
+  (on connecting and after every change),
+  `{"t":"plan","paused":false,"plan":"free","max_computers":1}` (on connecting and when one of these
+  changes; not sent before the account's limit is known).
 - host → relay: `{"t":"msg","c":"…","d":"<string>"}`, `{"t":"close","c":"…"}`.
 
 **Phone side**: every text frame is the `d` string itself, both ways. When the computer goes away
-its phones are closed with 4410; a phone closed by the computer gets 4403.
+its phones are closed with 4410; a phone closed by the computer gets 4403; when a computer becomes
+paused its phones are closed with 4402.
 
 Keep-alive: both sides send the text frame `ping` every 25 s; the object answers `pong` through
 `setWebSocketAutoResponse`, so it is not woken. Neither is forwarded.
+
+### Plan limit
+
+The D1V plan says how many computers an account can use from other devices: Free 1, Build 3,
+Launch 10 (`docs/architecture/plans-and-entitlements.md` in the server repository is the source).
+Phones are not limited by plan.
+
+- Every checked user token brings the account's `{plan, max_computers, enforced}`; the object stores
+  the latest. Nothing is pushed by the backend: a plan can end with no event, and every use of a
+  computer from a phone starts with a user token, so asking then is enough.
+- Computers have an order: registration order, except that `use` moves one to the front. Registering
+  again keeps the place. While `enforced`, those after the first `max_computers` are **paused**. The
+  state is computed from the order and the limit, never stored, so an upgrade undoes it at once.
+- A paused computer stays registered and connected, keeps its devices and its place, and works as
+  usual on the computer itself. Only phones are refused. Registering one over the limit succeeds and
+  it is paused. Nothing is deleted because of a plan.
+- `enforced: false`: nothing is ever paused; the limit is only counted.
+- Counting: one Analytics Engine data point (dataset `d1v_cloud_computers`) after a registration or a
+  removal, and otherwise at most once a day per account, from requests with a user token. Index:
+  account id; blobs: plan, `enforced`/`observed`; doubles: computers, limit, computers over the
+  limit. No names, no tokens. A missing binding or a failed write changes nothing else.
 
 ## 3. Between phone and computer
 
@@ -148,6 +174,7 @@ All of them on the computer only, except `remote.self`.
 - `remote.status` `{}` → `RemoteStatus`:
   ```json
   {"enabled": true, "connection": "online", "problem": null, "name": "Dream's MacBook Pro",
+   "paused": false, "plan": "free", "max_computers": 1,
    "host_id": "…", "account_id": "42", "account_label": "me@example.com", "keep_awake": true,
    "devices": [{"device_id": "…", "name": "iPhone", "platform": "ios", "model": "iPhone 17",
                 "access": "control", "online": true, "added_at": 0, "last_seen_at": 0}],
@@ -156,7 +183,8 @@ All of them on the computer only, except `remote.self`.
    "signed_in": [{"device_id": "…", "name": "iPad", "platform": "ipados", "model": "…", "last_seen_at": 0}]}
   ```
   `connection`: `off`, `connecting`, `online`, `offline` (retrying), `rejected` (the relay no longer
-  accepts the host token: turn it off and on). `signed_in` lists devices of the account that are
+  accepts the host token: turn it off and on). `paused`, `plan` and `max_computers` repeat the relay's
+  last `plan` frame; before one arrives, and once it is off, they are `false`, `null`, `null`. `signed_in` lists devices of the account that are
   not in `devices`.
 - `remote.enable` `{user_token, account_id, account_label, name}` → `RemoteStatus`. The token is
   used for the one `POST /v1/hosts` and is neither stored nor logged. Another account than before
@@ -179,8 +207,9 @@ Mac does not fall asleep on mains power. Reconnects back off from 1 s to 60 s wi
 
 ## 6. Desktop interface
 
-**Sidebar, above the account row** (macOS direct build): one row, "Cloud Computer", with a small
-switch at the end and a gear button beside it. The second line is the state in plain words:
+**Account menu** (macOS direct build; the popover of the sidebar's account row): directly under the
+avatar and plan, above the first separator, one row, "Cloud Computer", with a small switch at the end
+and a gear button beside it. The switch leaves the menu open. The second line is the state in plain words:
 
 | State | Second line |
 |---|---|
@@ -190,10 +219,15 @@ switch at the end and a gear button beside it. The second line is the state in p
 | on, devices there | 2 devices connected |
 | a phone is asking | "iPhone wants to connect" (accent; click opens the request) |
 | offline | No connection, retrying… |
+| paused by the plan | Paused by your plan (click opens the settings) |
 | signed out | Sign in to use it (switch disabled) |
 
-The gear opens Settings > Cloud Computer. The first time it is turned on, a popover from the row says what to
-do next: "Open D1V on your iPhone or iPad, sign in with <account> and choose <this Mac>."
+The row and the gear close the menu and open Settings > Cloud Computer. The first time it is turned on
+there, the menu says under the row what to do next: "Open D1V on your iPhone or iPad, sign in with
+<account> and choose <this Mac>."
+
+The menu is usually closed, so the avatar in the sidebar carries a dot: green while a device is
+connected, accent while one is asking. Nothing for the other states.
 
 **Request**: a sheet over the main window, whatever is on screen; a system notification when the
 app is not in front. Device icon, "“iPhone” wants to control this Mac", the code in large digits, "Check
@@ -205,11 +239,18 @@ Control, Full Control, then Remove…); "Signed in, not connected yet" devices; 
 this Mac, the connection is end-to-end encrypted. Full Control is confirmed first: "It can run any
 command on this Mac without asking."
 
+**Paused**: a section on top of the settings page, calm, not red: "This Mac is paused", "Your Free plan
+covers 1 cloud computer, and another one is using it. Devices and permissions are kept.", then
+"Upgrade Plan" and "Use This Mac Instead". Opening the page and coming back from a purchase ask the relay for
+the list, which refreshes the limit. Permissions, removing devices and approvals are never tied to a plan.
+
 ## 7. Phone interface
 
 A "Computers" tab (iPhone) or sidebar row (iPad).
 
 1. **Computers**: name, online dot, "Allowed / Needs approval". Empty: how to turn it on on the Mac.
+   A paused computer says "Paused by your plan"; tapping it offers "Use This Computer Instead" and
+   "Upgrade Plan". While the limit is enforced the footer says how many computers the plan covers.
 2. **Waiting**: the code in large digits, "On <Mac>, check the code and click Allow."
 3. **Sessions** of that computer by project, newest first, with a state symbol, and those waiting for
    an answer first. A New Session button.

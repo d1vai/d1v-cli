@@ -9,7 +9,10 @@ import WebSocket from 'ws';
 
 export const RUN = randomBytes(3).toString('hex');
 
-/** Any ok-<label> token is a valid user, with account id t<RUN><label>. */
+/**
+ * Any ok-<label> token is a valid user, with account id t<RUN><label>. ok-<label>~<n> is
+ * another token of the same account, so the Worker's 60 s cache does not answer for it.
+ */
 export const user = (label: string) => `ok-${label}`;
 export const accountOf = (label: string) => `t${RUN}${label}`;
 
@@ -24,14 +27,18 @@ export function freePort(): Promise<number> {
   });
 }
 
-/** Stand-in backend: only GET /api/user/info, and it counts how often each token is asked. */
-export function startBackend(): { server: Server; hits: Map<string, number> } {
+/**
+ * Stand-in backend: only GET /api/user/cloud-computer. It counts how often each token is
+ * asked, and `limits` sets the plan part of an account's answer, by label.
+ */
+export function startBackend(): { server: Server; hits: Map<string, number>; limits: Map<string, object> } {
   const hits = new Map<string, number>();
+  const limits = new Map<string, object>();
   const server = createServer((req, res) => {
     const token = (req.headers.authorization ?? '').replace(/^Bearer /, '');
     hits.set(token, (hits.get(token) ?? 0) + 1);
     res.setHeader('content-type', 'application/json');
-    if (req.method !== 'GET' || req.url !== '/api/user/info') {
+    if (req.method !== 'GET' || req.url !== '/api/user/cloud-computer') {
       res.statusCode = 404;
       res.end('{}');
     } else if (/^status-\d{3}/.test(token)) {
@@ -42,20 +49,26 @@ export function startBackend(): { server: Server; hits: Map<string, number> } {
     } else if (token.startsWith('code-')) {
       res.end(JSON.stringify({ code: 7, message: 'no', data: null }));
     } else if (token.startsWith('ok-')) {
-      res.end(JSON.stringify({ code: 0, message: 'ok', data: { id: accountOf(token.slice(3)) } }));
+      const label = token.slice(3).split('~')[0]!;
+      const limit = limits.get(label) ?? { plan: 'free', max_computers: 1, enforced: false };
+      res.end(JSON.stringify({ code: 0, message: 'ok', data: { id: accountOf(label), ...limit } }));
     } else {
       res.statusCode = 401;
       res.end(JSON.stringify({ code: 401, message: 'bad token', data: null }));
     }
   });
-  return { server, hits };
+  return { server, hits, limits };
 }
 
 /** Starts a relay Worker with wrangler, binding the given plain-text variables. */
-export async function startRelay(vars: Record<string, string>): Promise<{ port: number; stop: () => Promise<void> }> {
+export async function startRelay(
+  vars: Record<string, string>,
+  entrypoint?: string,
+): Promise<{ port: number; stop: () => Promise<void> }> {
   const port = await freePort();
   const handle = await unstable_startWorker({
     config: join(dirname(fileURLToPath(import.meta.url)), '..', 'wrangler.jsonc'),
+    ...(entrypoint ? { entrypoint } : {}),
     bindings: Object.fromEntries(Object.entries(vars).map(([k, v]) => [k, { type: 'plain_text' as const, value: v }])),
     dev: { server: { hostname: '127.0.0.1', port }, inspector: false, logLevel: 'none' },
   });
@@ -101,6 +114,8 @@ export interface Peer {
   ws: WebSocket;
   /** Next text frame (throws on timeout). */
   next(ms?: number): Promise<string>;
+  /** Puts a frame back, so next() returns it first. */
+  unshift(frame: string): void;
   /** Next frame, parsed as JSON. */
   json(ms?: number): Promise<Record<string, any>>;
   /** Close code and reason, once the socket closes. */
@@ -159,15 +174,19 @@ function peerOf(ws: WebSocket): Peer {
   });
   const next = (ms = 3000): Promise<string> => {
     if (queue.length > 0) return Promise.resolve(queue.shift()!);
-    return withTimeout(
-      new Promise<string>((resolve) => waiting.push(resolve)),
-      ms,
-      'waiting for a frame',
-    );
+    let waiter!: (m: string) => void;
+    const frame = new Promise<string>((resolve) => waiting.push((waiter = resolve)));
+    // A wait that timed out must not swallow the next frame.
+    return withTimeout(frame, ms, 'waiting for a frame').catch((err) => {
+      const i = waiting.indexOf(waiter);
+      if (i >= 0) waiting.splice(i, 1);
+      throw err;
+    });
   };
   return {
     ws,
     next,
+    unshift: (frame) => void queue.unshift(frame),
     json: async (ms) => JSON.parse(await next(ms)) as Record<string, any>,
     closed,
     closeCode: (ms = 3000) => closeCodeOf(ws, closed, ms),
@@ -203,6 +222,16 @@ export function connect(port: number, path: string, headers: Record<string, stri
     });
     ws.once('error', reject);
   });
+}
+
+/** Connects a computer and takes the plan frame that follows the device list. */
+export async function connectComputer(port: number, token: string): Promise<Peer> {
+  const peer = await connect(port, '/v1/host', bearer(token));
+  const devices = await peer.next();
+  const plan = await peer.json();
+  if (plan.t !== 'plan') throw new Error(`expected a plan frame, got ${plan.t}`);
+  peer.unshift(devices);
+  return peer;
 }
 
 /** Expects the connection to be refused. Returns the status code and JSON body. */

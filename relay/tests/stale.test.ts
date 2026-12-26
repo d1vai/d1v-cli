@@ -7,6 +7,7 @@ import {
   bearer,
   closeAllSockets,
   connect,
+  connectComputer,
   deviceId,
   listen,
   makeHost,
@@ -54,7 +55,7 @@ test('a computer that stops answering pings goes offline and its phones are clos
   const label = 'stale1';
   const host = makeHost();
   const token = await register(label, host);
-  const computer = await connect(port, '/v1/host', bearer(token));
+  const computer = await connectComputer(port, token);
   await computer.json(); // devices frame
   const connectedAt = Date.now();
   const phone = await connect(port, `/v1/client?host_id=${host.hostId}&device_id=${deviceId()}`, bearer(user(label)));
@@ -78,7 +79,7 @@ test('regular pings keep a computer online, and it goes offline once they stop',
   const label = 'stale2';
   const host = makeHost();
   const token = await register(label, host);
-  const computer = await connect(port, '/v1/host', bearer(token));
+  const computer = await connectComputer(port, token);
   await computer.json();
 
   for (let i = 0; i < 8; i++) {

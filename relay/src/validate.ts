@@ -5,6 +5,7 @@ const PLATFORM = /^[a-z][a-z0-9_-]{0,31}$/;
 const ACCOUNT_ID = /^[A-Za-z0-9-]{1,64}$/;
 const HOST_TOKEN = /^hst_([A-Za-z0-9-]{1,64})_([0-9a-f]{32})_([A-Za-z0-9_-]{43})$/;
 const NAME_MAX = 80;
+const PLAN = /^[a-z0-9_-]{1,32}$/;
 
 export class ApiError extends Error {
   readonly status: number;
@@ -30,6 +31,20 @@ export function jsonResponse(body: unknown, status = 200): Response {
 
 export function isAccountId(value: string): boolean {
   return ACCOUNT_ID.test(value);
+}
+
+/** How many computers the account's D1V plan covers; `enforced` false means it is only counted. */
+export type Limit = { plan: string; max_computers: number; enforced: boolean };
+/** A checked user token: the account and its current limit. */
+export type Caller = { accountId: string; limit: Limit };
+
+/** The plan part of the backend's answer, or null when it is malformed. */
+export function parseLimit(data: Record<string, unknown>): Limit | null {
+  const { plan, max_computers, enforced } = data;
+  if (typeof plan !== 'string' || !PLAN.test(plan)) return null;
+  if (typeof max_computers !== 'number' || !Number.isInteger(max_computers) || max_computers < 1) return null;
+  if (typeof enforced !== 'boolean') return null;
+  return { plan, max_computers, enforced };
 }
 
 export function isHex32(value: unknown): value is string {

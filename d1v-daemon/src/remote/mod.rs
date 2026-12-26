@@ -67,6 +67,10 @@ struct Inner {
     connection: RemoteConnection,
     problem: Option<String>,
     signed_in: Vec<RemoteSignedIn>,
+    /// The relay's last `plan` frame; kept across retries, cleared when turned off.
+    paused: bool,
+    plan: Option<String>,
+    max_computers: Option<u32>,
     /// By the relay's connection id.
     phones: HashMap<String, Phone>,
     /// Ends the running relay link.
@@ -188,6 +192,9 @@ impl Remote {
             connection: inner.connection,
             problem: inner.problem.clone(),
             name: state.name.clone(),
+            paused: inner.paused,
+            plan: inner.plan.clone(),
+            max_computers: inner.max_computers,
             host_id: state.keys().map(|keys| crypto::id_of(&keys.public)),
             account_id: state.account_id.clone(),
             account_label: state.account_label.clone(),
@@ -249,6 +256,9 @@ impl Remote {
             if inner.state.account_id.as_deref() != Some(registered.account_id.as_str()) {
                 inner.state.devices.clear();
                 inner.signed_in.clear();
+                inner.paused = false;
+                inner.plan = None;
+                inner.max_computers = None;
             }
             inner.state.enabled = true;
             inner.state.name = name;
@@ -268,6 +278,9 @@ impl Remote {
             disconnect(&mut inner);
             inner.state.enabled = false;
             inner.problem = None;
+            inner.paused = false;
+            inner.plan = None;
+            inner.max_computers = None;
             if params.forget {
                 // Best effort: the relay forgets the computer too.
                 if let (Some(keys), Some(token)) =

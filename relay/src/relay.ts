@@ -10,7 +10,9 @@ import {
   isRecord,
   parseHostToken,
   sha256Hex,
+  type Caller,
   type DeviceInput,
+  type Limit,
 } from './validate.ts';
 
 const MAX_HOSTS = 16;
@@ -34,7 +36,8 @@ const SCHEMA = [
      public_key TEXT NOT NULL,
      token_hash TEXT NOT NULL,
      created_at INTEGER NOT NULL,
-     last_seen_at INTEGER NOT NULL
+     last_seen_at INTEGER NOT NULL,
+     position INTEGER NOT NULL DEFAULT 0
    )`,
   `CREATE TABLE IF NOT EXISTS devices (
      device_id TEXT PRIMARY KEY,
@@ -43,6 +46,14 @@ const SCHEMA = [
      model TEXT NOT NULL,
      last_seen_at INTEGER NOT NULL
    )`,
+  // One row each: the latest limit seen, and the UTC day the computers were last counted.
+  `CREATE TABLE IF NOT EXISTS plan_limit (
+     id INTEGER PRIMARY KEY CHECK (id = 1),
+     plan TEXT NOT NULL,
+     max_computers INTEGER NOT NULL,
+     enforced INTEGER NOT NULL
+   )`,
+  `CREATE TABLE IF NOT EXISTS counted (id INTEGER PRIMARY KEY CHECK (id = 1), day INTEGER NOT NULL)`,
 ];
 
 /** Socket attachments: identity that must survive hibernation. */
@@ -54,6 +65,8 @@ type HostAtt = {
   connected_at: number;
   /** Set once the connection is replaced, dropped or found stale. */
   retired?: boolean;
+  /** The last plan frame sent, so an unchanged one is not repeated. */
+  plan?: string;
 };
 type ClientAtt = { role: 'client'; conn: string; host_id: string; device_id: string; link: string; quiet?: boolean };
 type Att = HostAtt | ClientAtt;
@@ -105,6 +118,7 @@ export class AccountRelay extends DurableObject<Env> {
     this.staleMs = staleAfterMs(env.HOST_STALE_MS);
     ctx.blockConcurrencyWhile(async () => {
       for (const stmt of SCHEMA) this.db.exec(stmt);
+      this.migrate();
     });
     // Pings are answered by the runtime, so they never wake the object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
@@ -112,13 +126,14 @@ export class AccountRelay extends DurableObject<Env> {
 
   // ---- Methods called by the Worker (the Worker has already verified the account) ----
 
-  async registerHost(input: {
+  async registerHost(caller: Caller, input: {
     hostId: string;
     name: string;
     platform: string;
     publicKey: string;
     tokenHash: string;
   }): Promise<Outcome> {
+    this.saveLimit(caller.limit);
     const existing = this.one<{ host_id: string }>('SELECT host_id FROM hosts WHERE host_id = ?', input.hostId);
     const now = Date.now();
     if (existing) {
@@ -134,10 +149,12 @@ export class AccountRelay extends DurableObject<Env> {
       this.dropHost(input.hostId, 4403, 'token_replaced');
     } else {
       if (this.count('hosts') >= MAX_HOSTS) {
+        this.settle(caller.accountId);
         return fail(429, 'too_many', `This account already has ${MAX_HOSTS} computers.`);
       }
       this.db.exec(
-        'INSERT INTO hosts (host_id, name, platform, public_key, token_hash, created_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        `INSERT INTO hosts (host_id, name, platform, public_key, token_hash, created_at, last_seen_at, position)
+         VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM hosts))`,
         input.hostId,
         input.name,
         input.platform,
@@ -147,40 +164,62 @@ export class AccountRelay extends DurableObject<Env> {
         now,
       );
     }
+    this.settle(caller.accountId, true);
     return { ok: true };
   }
 
-  async listHosts(): Promise<{ hosts: Array<HostRow & { online: boolean }> }> {
-    const rows = this.db
-      .exec<HostRow>('SELECT host_id, name, platform, public_key, last_seen_at FROM hosts ORDER BY created_at')
-      .toArray();
-    const hosts = rows.map((row) => {
+  async listHosts(caller: Caller): Promise<{ hosts: Array<HostRow & { online: boolean; paused: boolean }>; limit: Limit }> {
+    this.saveLimit(caller.limit);
+    this.settle(caller.accountId);
+    const paused = this.pausedHosts(caller.limit);
+    const hosts = this.orderedHosts().map((row) => {
       const online = this.hostSocket(row.host_id) !== undefined;
-      return { ...row, online, last_seen_at: online ? Date.now() : row.last_seen_at };
+      return { ...row, online, last_seen_at: online ? Date.now() : row.last_seen_at, paused: paused.has(row.host_id) };
     });
-    return { hosts };
+    return { hosts, limit: caller.limit };
+  }
+
+  /** Puts a computer before all others, so it is one of those the plan covers. */
+  async useHost(caller: Caller, hostId: string): Promise<Outcome> {
+    this.saveLimit(caller.limit);
+    const known = this.one<{ host_id: string }>('SELECT host_id FROM hosts WHERE host_id = ?', hostId);
+    if (known) {
+      this.db.exec('UPDATE hosts SET position = (SELECT MIN(position) - 1 FROM hosts) WHERE host_id = ?', hostId);
+    }
+    this.settle(caller.accountId);
+    return known ? { ok: true } : fail(404, 'unknown_host', 'This computer is not registered to your account.');
   }
 
   /**
-   * hostToken is null when the Worker has already verified the user token. Otherwise it is
-   * the computer's own token, checked here against the stored SHA-256 in constant time.
+   * auth is the caller when the Worker has verified a user token. Otherwise it is the
+   * computer's own token, checked here against the stored SHA-256 in constant time.
    */
-  async deleteHost(hostId: string, hostToken: string | null): Promise<Outcome> {
+  async deleteHost(hostId: string, auth: Caller | { hostToken: string }): Promise<Outcome> {
+    const caller = 'limit' in auth ? auth : null;
+    if (caller) this.saveLimit(caller.limit);
     const row = this.one<{ token_hash: string }>('SELECT token_hash FROM hosts WHERE host_id = ?', hostId);
-    if (!row) return fail(404, 'unknown_host', 'This computer is not registered to your account.');
-    if (hostToken !== null) {
-      const parsed = parseHostToken(hostToken);
+    if (!row) {
+      if (caller) this.settle(caller.accountId);
+      return fail(404, 'unknown_host', 'This computer is not registered to your account.');
+    }
+    let accountId = caller?.accountId;
+    if ('hostToken' in auth) {
+      const parsed = parseHostToken(auth.hostToken);
       if (!parsed || parsed.hostId !== hostId) return fail(401, 'unauthorized', 'The host token is not valid.');
-      if (!constantTimeEqual(await sha256Hex(hostToken), row.token_hash)) {
+      if (!constantTimeEqual(await sha256Hex(auth.hostToken), row.token_hash)) {
         return fail(401, 'unauthorized', 'The host token is not valid.');
       }
+      accountId = parsed.accountId;
     }
     this.dropHost(hostId, 4403, 'host_removed');
     this.db.exec('DELETE FROM hosts WHERE host_id = ?', hostId);
+    this.settle(accountId!, true);
     return { ok: true };
   }
 
-  async putDevice(deviceId: string, input: DeviceInput): Promise<Outcome> {
+  async putDevice(caller: Caller, deviceId: string, input: DeviceInput): Promise<Outcome> {
+    this.saveLimit(caller.limit);
+    this.settle(caller.accountId);
     const known = this.one<{ device_id: string }>('SELECT device_id FROM devices WHERE device_id = ?', deviceId);
     if (!known && this.count('devices') >= MAX_DEVICES) {
       return fail(429, 'too_many', `This account already has ${MAX_DEVICES} devices.`);
@@ -199,7 +238,9 @@ export class AccountRelay extends DurableObject<Env> {
     return { ok: true };
   }
 
-  async deleteDevice(deviceId: string): Promise<Outcome> {
+  async deleteDevice(caller: Caller, deviceId: string): Promise<Outcome> {
+    this.saveLimit(caller.limit);
+    this.settle(caller.accountId);
     this.db.exec('DELETE FROM devices WHERE device_id = ?', deviceId);
     for (const ws of this.ctx.getWebSockets()) {
       const a = attOf(ws);
@@ -246,6 +287,7 @@ export class AccountRelay extends DurableObject<Env> {
     server.serializeAttachment(att);
     this.db.exec('UPDATE hosts SET last_seen_at = ? WHERE host_id = ?', Date.now(), hostId);
     this.pushDevices(server);
+    this.applyPlan();
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -255,11 +297,18 @@ export class AccountRelay extends DurableObject<Env> {
     if (!isHex32(hostId) || !isHex32(deviceId)) {
       return errorResponse(400, 'bad_request', 'host_id and device_id must be 32 lowercase hex characters.');
     }
+    // Set by the Worker from the checked user token.
+    const caller = JSON.parse(request.headers.get('x-relay-caller') ?? '') as Caller;
+    this.saveLimit(caller.limit);
+    this.settle(caller.accountId);
     if (!this.takeConnectionSlot()) {
       return errorResponse(429, 'too_many', 'Too many connections in a minute. Wait a moment and retry.');
     }
     const known = this.one<{ host_id: string }>('SELECT host_id FROM hosts WHERE host_id = ?', hostId);
     if (!known) return errorResponse(404, 'unknown_host', 'This computer is not registered to your account.');
+    if (this.pausedHosts(caller.limit).has(hostId)) {
+      return errorResponse(402, 'host_paused', "Your D1V plan's computer limit has paused this computer.");
+    }
     const host = this.hostSocket(hostId);
     if (!host) return errorResponse(503, 'host_offline', 'This computer is offline.');
     if (this.phoneSockets(hostId).length >= MAX_PHONES_PER_HOST) {
@@ -306,6 +355,8 @@ export class AccountRelay extends DurableObject<Env> {
   }
 
   private fromPhone(ws: WebSocket, a: ClientAtt, message: string | ArrayBuffer): void {
+    // Already closed from this side: nothing more goes to the computer.
+    if (a.quiet) return;
     if (typeof message !== 'string') {
       closeQuietly(ws, 1003, 'text_only');
       return;
@@ -368,6 +419,102 @@ export class AccountRelay extends DurableObject<Env> {
     const host = this.hostSocket(a.host_id);
     if (host && (attOf(host) as HostAtt).link === a.link) {
       sendQuietly(host, JSON.stringify({ t: 'close', c: a.conn }));
+    }
+  }
+
+  // ---- Plan limit ----
+
+  /** Adds the order column to a hosts table made before the plan limit: registration order. */
+  private migrate(): void {
+    const columns = this.db.exec<{ name: string }>('PRAGMA table_info(hosts)').toArray();
+    if (columns.some((c) => c.name === 'position')) return;
+    this.db.exec('ALTER TABLE hosts ADD COLUMN position INTEGER NOT NULL DEFAULT 0');
+    this.db.exec('UPDATE hosts SET position = created_at');
+  }
+
+  private limit(): Limit | undefined {
+    const row = this.one<{ plan: string; max_computers: number; enforced: number }>(
+      'SELECT plan, max_computers, enforced FROM plan_limit',
+    );
+    return row && { ...row, enforced: row.enforced === 1 };
+  }
+
+  /** Stores the latest limit, writing only when it changed. Follow with settle(). */
+  private saveLimit(next: Limit): void {
+    const old = this.limit();
+    if (old?.plan === next.plan && old.max_computers === next.max_computers && old.enforced === next.enforced) return;
+    this.db.exec(
+      'INSERT OR REPLACE INTO plan_limit (id, plan, max_computers, enforced) VALUES (1, ?, ?, ?)',
+      next.plan,
+      next.max_computers,
+      next.enforced ? 1 : 0,
+    );
+  }
+
+  private orderedHosts(): HostRow[] {
+    return this.db
+      .exec<HostRow>('SELECT host_id, name, platform, public_key, last_seen_at FROM hosts ORDER BY position, created_at')
+      .toArray();
+  }
+
+  /** Computed from the order and the limit, never stored. */
+  private pausedHosts(limit: Limit): Set<string> {
+    if (!limit.enforced) return new Set();
+    return new Set(this.orderedHosts().slice(limit.max_computers).map((h) => h.host_id));
+  }
+
+  /** Runs after a request has made its changes: tells the computers, then counts. */
+  private settle(accountId: string, changed = false): void {
+    this.applyPlan();
+    this.record(accountId, changed);
+  }
+
+  /** Sends each computer its plan frame if it differs from the last one, and closes the phones of paused ones. */
+  private applyPlan(): void {
+    const limit = this.limit();
+    const sockets = this.ctx.getWebSockets();
+    if (!limit || sockets.length === 0) return;
+    const paused = this.pausedHosts(limit);
+    for (const ws of sockets) {
+      const a = attOf(ws);
+      if (a?.role !== 'host' || a.retired) continue;
+      const frame = JSON.stringify({
+        t: 'plan',
+        paused: paused.has(a.host_id),
+        plan: limit.plan,
+        max_computers: limit.max_computers,
+      });
+      if (a.plan === frame) continue;
+      ws.serializeAttachment({ ...a, plan: frame });
+      sendQuietly(ws, frame);
+    }
+    for (const ws of sockets) {
+      const a = attOf(ws);
+      if (a?.role !== 'client' || a.quiet || !paused.has(a.host_id)) continue;
+      // Tell the computer now rather than when the phone answers the close.
+      const host = this.hostSocket(a.host_id);
+      if (host && (attOf(host) as HostAtt).link === a.link) sendQuietly(host, JSON.stringify({ t: 'close', c: a.conn }));
+      ws.serializeAttachment({ ...a, quiet: true });
+      closeQuietly(ws, 4402, 'host_paused');
+    }
+  }
+
+  /** One data point after a registration or removal (changed), otherwise at most one a UTC day. */
+  private record(accountId: string, changed: boolean): void {
+    const limit = this.limit();
+    if (!limit) return;
+    const day = Math.floor(Date.now() / 86_400_000);
+    if (!changed && this.one<{ day: number }>('SELECT day FROM counted')?.day === day) return;
+    this.db.exec('INSERT OR REPLACE INTO counted (id, day) VALUES (1, ?)', day);
+    const computers = this.count('hosts');
+    try {
+      this.env.STATS?.writeDataPoint({
+        indexes: [accountId],
+        blobs: [limit.plan, limit.enforced ? 'enforced' : 'observed'],
+        doubles: [computers, limit.max_computers, Math.max(0, computers - limit.max_computers)],
+      });
+    } catch {
+      // Counting never affects the request
     }
   }
 

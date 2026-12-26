@@ -12,7 +12,9 @@ import {
   jsonResponse,
   newHostToken,
   parseHostToken,
+  parseLimit,
   sha256Hex,
+  type Caller,
 } from './validate.ts';
 
 export { AccountRelay } from './relay.ts';
@@ -20,16 +22,20 @@ export { AccountRelay } from './relay.ts';
 export interface Env {
   RELAY: DurableObjectNamespace<AccountRelay>;
   BACKEND_URL: string;
+  /** Analytics Engine dataset for counting computers per account. */
+  STATS?: AnalyticsEngineDataset;
   /** Optional override of the stale-computer threshold in milliseconds (tests). */
   HOST_STALE_MS?: string;
 }
 
 const TOKEN_CACHE_TTL_MS = 60_000;
+// While the plan limit applies, someone who just upgraded is waiting for it to show.
+const ENFORCED_CACHE_TTL_MS = 10_000;
 const TOKEN_CACHE_MAX = 1000;
 const BODY_MAX_CHARS = 4096;
 
 // Positive user-token answers, keyed by the token's SHA-256. Refusals are never cached.
-const tokenCache = new Map<string, { accountId: string; expires: number }>();
+const tokenCache = new Map<string, { caller: Caller; expires: number }>();
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -57,6 +63,9 @@ async function route(request: Request, env: Env): Promise<Response> {
   const hostMatch = /^\/v1\/hosts\/([^/]+)$/.exec(path);
   if (hostMatch && method === 'DELETE') return deleteHost(request, env, hostMatch[1]!);
 
+  const useMatch = /^\/v1\/hosts\/([^/]+)\/use$/.exec(path);
+  if (useMatch && method === 'POST') return useHost(request, env, useMatch[1]!);
+
   const deviceMatch = /^\/v1\/devices\/([^/]+)$/.exec(path);
   if (deviceMatch && method === 'PUT') return putDevice(request, env, deviceMatch[1]!);
   if (deviceMatch && method === 'DELETE') return deleteDevice(request, env, deviceMatch[1]!);
@@ -65,10 +74,11 @@ async function route(request: Request, env: Env): Promise<Response> {
 }
 
 async function registerHost(request: Request, env: Env): Promise<Response> {
-  const accountId = await accountOf(request, env);
+  const caller = await identify(request, env);
+  const { accountId } = caller;
   const input = await checkHostBody(await jsonBody(request));
   const token = newHostToken(accountId, input.hostId);
-  const out = await relayFor(env, accountId).registerHost({
+  const out = await relayFor(env, accountId).registerHost(caller, {
     hostId: input.hostId,
     name: input.name,
     platform: input.platform,
@@ -80,9 +90,16 @@ async function registerHost(request: Request, env: Env): Promise<Response> {
 }
 
 async function listHosts(request: Request, env: Env): Promise<Response> {
-  const accountId = await accountOf(request, env);
-  const { hosts } = await relayFor(env, accountId).listHosts();
-  return jsonResponse({ hosts });
+  const caller = await identify(request, env);
+  return jsonResponse(await relayFor(env, caller.accountId).listHosts(caller));
+}
+
+async function useHost(request: Request, env: Env, hostId: string): Promise<Response> {
+  if (!isHex32(hostId)) throw new ApiError(400, 'bad_request', 'host_id must be 32 lowercase hex characters.');
+  const caller = await identify(request, env);
+  const out = await relayFor(env, caller.accountId).useHost(caller, hostId);
+  if (!out.ok) return errorResponse(out.status, out.code, out.message);
+  return jsonResponse({});
 }
 
 /** DELETE /v1/hosts/{id}: a user token, or that computer's own host token. */
@@ -90,32 +107,33 @@ async function deleteHost(request: Request, env: Env, hostId: string): Promise<R
   if (!isHex32(hostId)) throw new ApiError(400, 'bad_request', 'host_id must be 32 lowercase hex characters.');
   const token = bearer(request);
   let accountId: string;
-  let hostToken: string | null = null;
+  let auth: Caller | { hostToken: string };
   if (token.startsWith('hst_')) {
     const parsed = parseHostToken(token);
     if (!parsed || parsed.hostId !== hostId) throw new ApiError(401, 'unauthorized', 'The host token is not valid.');
     accountId = parsed.accountId;
-    hostToken = token;
+    auth = { hostToken: token };
   } else {
-    accountId = await accountOf(request, env);
+    auth = await identify(request, env);
+    accountId = auth.accountId;
   }
-  const out = await relayFor(env, accountId).deleteHost(hostId, hostToken);
+  const out = await relayFor(env, accountId).deleteHost(hostId, auth);
   if (!out.ok) return errorResponse(out.status, out.code, out.message);
   return jsonResponse({});
 }
 
 async function putDevice(request: Request, env: Env, deviceId: string): Promise<Response> {
   if (!isHex32(deviceId)) throw new ApiError(400, 'bad_request', 'device_id must be 32 lowercase hex characters.');
-  const accountId = await accountOf(request, env);
-  const out = await relayFor(env, accountId).putDevice(deviceId, checkDeviceBody(await jsonBody(request)));
+  const caller = await identify(request, env);
+  const out = await relayFor(env, caller.accountId).putDevice(caller, deviceId, checkDeviceBody(await jsonBody(request)));
   if (!out.ok) return errorResponse(out.status, out.code, out.message);
   return jsonResponse({});
 }
 
 async function deleteDevice(request: Request, env: Env, deviceId: string): Promise<Response> {
   if (!isHex32(deviceId)) throw new ApiError(400, 'bad_request', 'device_id must be 32 lowercase hex characters.');
-  const accountId = await accountOf(request, env);
-  const out = await relayFor(env, accountId).deleteDevice(deviceId);
+  const caller = await identify(request, env);
+  const out = await relayFor(env, caller.accountId).deleteDevice(caller, deviceId);
   if (!out.ok) return errorResponse(out.status, out.code, out.message);
   return jsonResponse({});
 }
@@ -142,9 +160,10 @@ async function clientSocket(request: Request, env: Env, url: URL): Promise<Respo
   if (!isHex32(hostId) || !isHex32(deviceId)) {
     throw new ApiError(400, 'bad_request', 'host_id and device_id must be 32 lowercase hex characters.');
   }
-  const accountId = await accountOf(request, env);
-  return relayFor(env, accountId).fetch(
+  const caller = await identify(request, env);
+  return relayFor(env, caller.accountId).fetch(
     internalRequest('/internal/client', {
+      'x-relay-caller': JSON.stringify(caller),
       'x-relay-host-id': hostId,
       'x-relay-device-id': deviceId,
     }),
@@ -159,8 +178,8 @@ function bearer(request: Request): string {
   return m[1]!;
 }
 
-/** User token to account id. Reads the Authorization header only, never the query string. */
-async function accountOf(request: Request, env: Env): Promise<string> {
+/** User token to account and limit. Reads the Authorization header only, never the query string. */
+async function identify(request: Request, env: Env): Promise<Caller> {
   const token = bearer(request);
   if (token.startsWith('hst_')) {
     throw new ApiError(401, 'unauthorized', 'This route needs your D1V sign-in token.');
@@ -168,15 +187,15 @@ async function accountOf(request: Request, env: Env): Promise<string> {
   const key = await sha256Hex(token);
   const cached = cacheGet(key);
   if (cached) return cached;
-  const accountId = await askBackend(token, env);
-  cachePut(key, accountId);
-  return accountId;
+  const caller = await askBackend(token, env);
+  cachePut(key, caller);
+  return caller;
 }
 
-async function askBackend(token: string, env: Env): Promise<string> {
+async function askBackend(token: string, env: Env): Promise<Caller> {
   let res: Response;
   try {
-    res = await fetch(new URL('/api/user/info', env.BACKEND_URL), {
+    res = await fetch(new URL('/api/user/cloud-computer', env.BACKEND_URL), {
       headers: { authorization: `Bearer ${token}` },
       // Do not follow redirects: the token must never reach another host
       redirect: 'manual',
@@ -185,12 +204,14 @@ async function askBackend(token: string, env: Env): Promise<string> {
   } catch {
     throw new ApiError(502, 'backend_unavailable', 'Could not check your sign-in right now. Try again.');
   }
-  // 429 and 5xx mean the backend is busy: the user is not signed out, so this is 502.
-  if (res.status === 429 || res.status >= 500) {
+  // Redirects (not followed) and 401/403 mean the token is refused.
+  if (res.status === 401 || res.status === 403 || (res.status >= 300 && res.status < 400)) {
+    throw new ApiError(401, 'unauthorized', 'Sign in to D1V again.');
+  }
+  // Anything else (404, 429, 5xx) means the backend cannot answer: the user is not signed out.
+  if (res.status !== 200) {
     throw new ApiError(502, 'backend_unavailable', 'Could not check your sign-in right now. Try again.');
   }
-  // Redirects (not followed), 401/403 and other 4xx mean the token is refused.
-  if (res.status !== 200) throw new ApiError(401, 'unauthorized', 'Sign in to D1V again.');
 
   let body: unknown;
   try {
@@ -203,23 +224,24 @@ async function askBackend(token: string, env: Env): Promise<string> {
   const data = isRecord(body) ? body.data : undefined;
   const id = isRecord(data) ? data.id : undefined;
   const accountId = typeof id === 'number' ? String(id) : typeof id === 'string' ? id : '';
-  if (!isAccountId(accountId)) {
+  const limit = isRecord(data) ? parseLimit(data) : null;
+  if (!isAccountId(accountId) || !limit) {
     throw new ApiError(502, 'backend_unavailable', 'Could not check your sign-in right now. Try again.');
   }
-  return accountId;
+  return { accountId, limit };
 }
 
-function cacheGet(key: string): string | undefined {
+function cacheGet(key: string): Caller | undefined {
   const hit = tokenCache.get(key);
   if (!hit) return undefined;
   if (hit.expires <= Date.now()) {
     tokenCache.delete(key);
     return undefined;
   }
-  return hit.accountId;
+  return hit.caller;
 }
 
-function cachePut(key: string, accountId: string): void {
+function cachePut(key: string, caller: Caller): void {
   const now = Date.now();
   if (tokenCache.size >= TOKEN_CACHE_MAX) {
     for (const [k, v] of tokenCache) if (v.expires <= now) tokenCache.delete(k);
@@ -229,7 +251,8 @@ function cachePut(key: string, accountId: string): void {
     if (oldest === undefined) break;
     tokenCache.delete(oldest);
   }
-  tokenCache.set(key, { accountId, expires: now + TOKEN_CACHE_TTL_MS });
+  const ttl = caller.limit.enforced ? ENFORCED_CACHE_TTL_MS : TOKEN_CACHE_TTL_MS;
+  tokenCache.set(key, { caller, expires: now + ttl });
 }
 
 // ---- Helpers ----

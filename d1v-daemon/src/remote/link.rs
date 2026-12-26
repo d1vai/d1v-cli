@@ -33,6 +33,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// A link with no frame for this long is dead.
 const SILENCE: Duration = Duration::from_secs(60);
+/// Longest plan name kept, in characters.
+const MAX_PLAN: usize = 32;
 /// Largest websocket message taken: the relay's limit and its envelope.
 const MAX_MESSAGE: usize = 512 * 1024;
 /// Frames waiting to go to the relay; a full queue holds the senders back.
@@ -63,10 +65,26 @@ enum End {
 #[derive(Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 enum FromRelay {
-    Open { c: String, device_id: String },
-    Msg { c: String, d: String },
-    Close { c: String },
-    Devices { devices: Vec<RemoteSignedIn> },
+    Open {
+        c: String,
+        device_id: String,
+    },
+    Msg {
+        c: String,
+        d: String,
+    },
+    Close {
+        c: String,
+    },
+    Devices {
+        devices: Vec<RemoteSignedIn>,
+    },
+    Plan {
+        #[serde(default)]
+        paused: bool,
+        plan: Option<String>,
+        max_computers: Option<u32>,
+    },
 }
 
 fn url(relay: &str) -> String {
@@ -299,6 +317,28 @@ fn relayed(
                     return;
                 }
                 inner.signed_in = devices;
+            }
+            remote.changed();
+        }
+        FromRelay::Plan {
+            paused,
+            plan,
+            max_computers,
+        } => {
+            let plan: Option<String> = plan.map(|plan| plan.chars().take(MAX_PLAN).collect());
+            {
+                let mut inner = remote.lock();
+                if link.is_cancelled() {
+                    return;
+                }
+                if (inner.paused, &inner.plan, inner.max_computers)
+                    == (paused, &plan, max_computers)
+                {
+                    return;
+                }
+                inner.paused = paused;
+                inner.plan = plan;
+                inner.max_computers = max_computers;
             }
             remote.changed();
         }

@@ -208,6 +208,34 @@ impl Local {
         self.call(method, params).await.unwrap()
     }
 
+    /// The next notification `method` whose params `ready` accepts, read from the socket.
+    async fn notice(&mut self, method: &str, ready: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let found = self
+                .notes
+                .iter()
+                .find(|note| note["method"] == method && ready(&note["params"]))
+                .cloned();
+            if let Some(note) = found {
+                return note;
+            }
+            let line = tokio::time::timeout(WAIT, self.lines.next_line())
+                .await
+                .expect("no notice")
+                .unwrap()
+                .unwrap();
+            self.notes.push(serde_json::from_str(&line).unwrap());
+        }
+    }
+
+    /// The `remote.changed` notifications so far.
+    fn changes(&self) -> usize {
+        self.notes
+            .iter()
+            .filter(|note| note["method"] == "remote.changed")
+            .count()
+    }
+
     /// `remote.status` once `ready` accepts it.
     async fn status(&mut self, ready: impl Fn(&Value) -> bool) -> Value {
         let deadline = tokio::time::Instant::now() + WAIT;
@@ -722,5 +750,67 @@ async fn it_stays_on_over_a_restart_until_disabled() {
     let status = local.ok("remote.disable", json!({"forget": true})).await;
     assert_eq!(status["devices"], json!([]));
     assert_eq!(status["host_id"], Value::Null);
+    daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_shows_and_a_change_is_told_once() {
+    let home = tempfile::tempdir().unwrap();
+    let relay = Relay::start().await;
+    let daemon = start(home.path(), &relay).await;
+    let mut local = Local::connect(&daemon).await;
+    let status = enable(&mut local).await;
+    assert_eq!(
+        (&status["paused"], &status["plan"], &status["max_computers"]),
+        (&json!(false), &Value::Null, &Value::Null)
+    );
+
+    // A long plan name is cut to 32 characters.
+    let plan = json!({"t": "plan", "paused": true, "plan": "x".repeat(40), "max_computers": 1});
+    relay.send(plan.clone()).await;
+    local
+        .notice("remote.changed", |p| p["paused"] == true)
+        .await;
+    let status = local.ok("remote.status", json!({})).await;
+    assert_eq!(
+        (&status["paused"], &status["plan"], &status["max_computers"]),
+        (&json!(true), &json!("x".repeat(32)), &json!(1))
+    );
+    // The daemon stays connected while paused.
+    assert_eq!(status["connection"], "online");
+
+    // The same plan again changes nothing, and tells nobody. The devices frame
+    // after it is told, so anything the plan sent would be read before it.
+    let told = local.changes();
+    relay.send(plan).await;
+    relay
+        .send(json!({"t": "devices", "devices": [
+            {"device_id": "d", "name": "iPad", "platform": "ipados", "model": "iPad",
+             "last_seen_at": 5}]}))
+        .await;
+    local
+        .notice("remote.changed", |p| p["signed_in"][0]["device_id"] == "d")
+        .await;
+    assert_eq!(local.changes(), told + 1);
+
+    // Offline and retrying keeps the last plan.
+    *relay.to_host.lock().await = None;
+    local
+        .status(|status| status["connection"] == "offline")
+        .await;
+    let status = local.ok("remote.status", json!({})).await;
+    assert_eq!(status["plan"], "x".repeat(32));
+    local
+        .status(|status| status["connection"] == "online")
+        .await;
+    let status = local.ok("remote.status", json!({})).await;
+    assert_eq!(status["paused"], true);
+
+    // Turning off clears it.
+    let status = local.ok("remote.disable", json!({})).await;
+    assert_eq!(
+        (&status["paused"], &status["plan"], &status["max_computers"]),
+        (&json!(false), &Value::Null, &Value::Null)
+    );
     daemon.shutdown(true).await;
 }

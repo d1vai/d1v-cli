@@ -4,5 +4,5 @@
     "types": ["node"],
     "lib": ["ES2022"]
   },
-  "include": ["tests/**/*.ts"]
+  "include": ["tests/*.ts"]
 }
