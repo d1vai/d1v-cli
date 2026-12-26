@@ -10,13 +10,15 @@
 //! - `FullAccess` ("Bypass Permissions"): everything allowed except what follows. It
 //!   does not ask about what merely cannot be checked or lies outside the working
 //!   directory: a command the parser cannot read (unless it names a delete or disk
-//!   tool), a write, move or permission change outside the working directory, a
-//!   single-file delete in a temporary directory.
+//!   tool), a program, script or moved path that is known only at run time (with the
+//!   same exception), a write, move or permission change outside the working directory,
+//!   a delete below a temporary directory.
 //! - Under every preset: a file write or delete outside the working directory is asked
 //!   at best (and only an exact-file grant can settle it); writes into `~/.ssh`,
 //!   `~/.claude`, `~/.codex`, `~/.d1v` and the keychains are denied; a recursive
 //!   delete of `~`, `~/Library`, `~/.ssh`, `~/.claude`, `~/.codex`, `~/.d1v`, `/`,
-//!   anything above them, or anything outside the working directory is denied; a
+//!   anything above them, or anything outside the working directory (but for folders
+//!   below a temporary directory, which are asked) is denied; a
 //!   destructive command whose target cannot be known without running it is asked
 //!   with no grant offered; reading a likely secret outside the working directory is
 //!   asked regardless of grants.
@@ -26,13 +28,16 @@
 //! Evaluation reads the file system only to resolve symlinks and to tell a directory
 //! from a file; it never changes anything.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use d1v_proto::{Grant, PermissionPreset};
 
 use crate::{
     fsx,
-    shell_parse::{self, Simple, Word},
+    shell_parse::{self, Parsed, Simple, Word},
 };
 
 /// What a tool is about to do.
@@ -390,6 +395,14 @@ impl Env {
         self.temp.iter().any(|root| within(path, root))
     }
 
+    /// A folder of its own below a temporary directory: made to be thrown away.
+    fn is_below_temp(&self, path: &Path) -> bool {
+        cfg!(not(windows))
+            && self.is_temp(path)
+            && !self.temp.iter().any(|root| within(root, path))
+            && !within(path, &self.home)
+    }
+
     fn looks_secret(&self, path: &Path) -> bool {
         if self.secret_dirs.iter().any(|dir| within(path, dir)) {
             return true;
@@ -732,6 +745,8 @@ fn analyze_shell(command: &str, workdir: &Path, env: &Env) -> ShellAnalysis {
         env,
         out: ShellAnalysis::default(),
         depth: 0,
+        variables: HashMap::new(),
+        nested: false,
     };
     let parsed = analyzer.script(command, Some(workdir.to_path_buf()));
     if let Some(parsed) = parsed
@@ -888,6 +903,7 @@ fn is_assignment(text: &str) -> bool {
     let Some((name, _)) = text.split_once('=') else {
         return false;
     };
+    let name = name.strip_suffix('+').unwrap_or(name);
     !name.is_empty()
         && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.starts_with(|c: char| c.is_ascii_digit())
@@ -897,9 +913,51 @@ struct Analyzer<'a> {
     env: &'a Env,
     out: ShellAnalysis,
     depth: usize,
+    /// What the script set so far.
+    variables: HashMap<String, Variable>,
+    /// Inside a loop or a condition.
+    nested: bool,
 }
 
+/// A variable the script sets.
+#[derive(Clone)]
+struct Variable {
+    /// Nothing when it depends on run time.
+    value: Option<String>,
+    /// As written: what a name computed from it might be.
+    raw: String,
+    /// The chain it was set in; set for certain, it is known everywhere after.
+    chain: usize,
+    certain: bool,
+    /// The value stands for a fresh `mktemp` path. It is empty when that failed, so it
+    /// is only good on its own: `"$DIR/"` could be `/`.
+    temporary: bool,
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+/// Words in front of a command inside a loop, a condition or a group.
+const RESERVED: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "{", "}", "!",
+];
+
 const DELETE_VERBS: &[&str] = &["rm", "rmdir", "unlink", "trash", "shred", "srm"];
+
+/// `text` names a tool that deletes or erases.
+fn names_eraser(text: &str) -> bool {
+    let named = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+        .any(|word| {
+            DELETE_VERBS.contains(&word)
+                || matches!(word, "dd" | "mkfs" | "newfs" | "fdisk" | "diskutil")
+                || word.starts_with("mkfs.")
+                || word.starts_with("newfs_")
+        });
+    // Windows: the PowerShell and cmd delete and wipe words too, in any case.
+    #[cfg(windows)]
+    let named = named || windows::risky_word(text).is_some();
+    named
+}
 
 impl Analyzer<'_> {
     fn deny(&mut self, reason: String) {
@@ -911,6 +969,16 @@ impl Analyzer<'_> {
         self.out.ask.push(reason);
     }
 
+    /// A delete whose target is not known. Loops run over names that are only known then:
+    /// asking about each `rm "$file"` in one would ask all the time.
+    fn unknown_target(&mut self, reason: String) {
+        if self.nested {
+            self.uncertain(reason);
+        } else {
+            self.ask(reason);
+        }
+    }
+
     /// Like `ask`, but `FullAccess` goes ahead without asking.
     fn uncertain(&mut self, reason: String) {
         self.out.uncertain.push(reason);
@@ -919,21 +987,7 @@ impl Analyzer<'_> {
     /// A script that cannot be read at all. It is only `uncertain` when nothing in it
     /// names a tool that deletes or erases.
     fn unreadable(&mut self, script: &str, reason: String) {
-        let risky = script
-            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-            .any(|word| {
-                DELETE_VERBS.contains(&word)
-                    || matches!(
-                        word,
-                        "dd" | "mkfs" | "newfs" | "fdisk" | "diskutil" | "format"
-                    )
-                    || word.starts_with("mkfs.")
-                    || word.starts_with("newfs_")
-            });
-        // Windows: the PowerShell and cmd delete and wipe words too, in any case.
-        #[cfg(windows)]
-        let risky = risky || windows::risky_word(script).is_some();
-        if risky {
+        if names_eraser(script) {
             self.out.destructive = true;
             self.ask(reason);
         } else {
@@ -941,8 +995,29 @@ impl Analyzer<'_> {
         }
     }
 
+    /// Checks a script that starts with this one's variables and keeps its own to itself.
+    fn subscript(&mut self, script: &str, cwd: Option<PathBuf>, chain: usize) {
+        let outer = self.variables.clone();
+        for variable in self.variables.values_mut() {
+            if !variable.certain && variable.chain != chain {
+                variable.value = None;
+            }
+            variable.certain = true;
+        }
+        self.script(script, cwd);
+        self.variables = outer;
+    }
+
+    /// Checks a script another shell runs: it sees only what was exported, so nothing
+    /// is taken as known.
+    fn other_shell(&mut self, script: &str, cwd: Option<PathBuf>) {
+        let outer = std::mem::take(&mut self.variables);
+        self.script(script, cwd);
+        self.variables = outer;
+    }
+
     /// Checks a whole script; returns the parse for the caller to inspect.
-    fn script(&mut self, script: &str, cwd: Option<PathBuf>) -> Option<shell_parse::Parsed> {
+    fn script(&mut self, script: &str, cwd: Option<PathBuf>) -> Option<Parsed> {
         if self.depth > 8 {
             self.unreadable(script, "the command nests too deeply to check".into());
             return None;
@@ -959,12 +1034,222 @@ impl Analyzer<'_> {
                 return None;
             }
         };
+        // A here-document may reach a shell by a pipe or through a file.
+        let runs_text = parsed
+            .commands
+            .iter()
+            .flat_map(|command| &command.words)
+            .filter_map(|word| word.value.as_deref())
+            .any(|word| SHELLS.contains(&basename(word)) || matches!(word, "source" | "."));
         let mut cwd = cwd;
         for command in &parsed.commands {
-            cwd = self.simple(command, cwd);
+            for heredoc in command.redirects.iter().filter_map(|r| r.heredoc.as_ref()) {
+                for inner in &heredoc.substitutions {
+                    self.subscript(inner, cwd.clone(), command.chain);
+                }
+                if runs_text {
+                    self.other_shell(&heredoc.body, cwd.clone());
+                }
+            }
+            let mut filled = command.clone();
+            self.fill(&mut filled, cwd.as_deref());
+            let outer = self.nested;
+            self.nested |= command.nested;
+            cwd = self.simple(&filled, cwd);
+            self.nested = outer;
+            self.remember(&filled, parsed.defines_function);
         }
         self.depth -= 1;
         Some(parsed)
+    }
+
+    /// Puts in the variables whose value is known here.
+    fn fill(&self, command: &mut Simple, cwd: Option<&Path>) {
+        let chain = command.chain;
+        let known = |name: &str| {
+            self.variables
+                .get(name)
+                .filter(|variable| variable.certain || variable.chain == chain)
+        };
+        let fill = |word: &mut Word| {
+            let alone = word.partial.is_empty() && word.holes.len() == 1;
+            word.fill(|name| match known(name) {
+                Some(variable) if variable.temporary && !alone => None,
+                Some(variable) => variable.value.clone(),
+                None if name == "PWD" && !self.variables.contains_key(name) => {
+                    cwd.map(fsx::display)
+                }
+                None => None,
+            });
+        };
+        command.words.iter_mut().for_each(fill);
+        for redirect in &mut command.redirects {
+            redirect.target.iter_mut().for_each(fill);
+        }
+        // An empty variable without quotes is no word at all: `$SUDO rm …`.
+        command.words.retain(|word| {
+            word.value.as_deref() != Some("")
+                || !word.partial.is_empty()
+                || word.holes.is_empty()
+                || word.holes.iter().any(|hole| hole.quoted)
+                || word.raw.contains(['"', '\''])
+        });
+    }
+
+    /// Keeps what `command` does to the script's variables.
+    fn remember(&mut self, command: &Simple, defines_function: bool) {
+        // Behind `then` or `do`: set, but nobody knows whether.
+        let skip = command
+            .words
+            .iter()
+            .take_while(|word| RESERVED.contains(&word.raw.as_str()))
+            .count();
+        let words = &command.words[skip..];
+        // `IFS= read -r name` too.
+        let first = words
+            .iter()
+            .map(|word| word.raw.as_str())
+            .find(|word| !is_assignment(word) && !matches!(*word, "builtin" | "command"));
+        let declares = matches!(
+            first,
+            Some("export" | "readonly" | "local" | "declare" | "typeset")
+        );
+        let assigns = declares || words.iter().all(|word| is_assignment(&word.raw));
+        if defines_function
+            || matches!(
+                first,
+                Some(
+                    "read"
+                        | "unset"
+                        | "source"
+                        | "."
+                        | "eval"
+                        | "mapfile"
+                        | "readarray"
+                        | "getopts"
+                        | "let"
+                )
+            )
+            || (first == Some("printf") && words.iter().any(|word| word.raw == "-v"))
+            || (declares && words[1..].iter().any(|word| word.raw.starts_with('-')))
+        {
+            for variable in self.variables.values_mut() {
+                variable.value = None;
+            }
+            if !assigns {
+                return;
+            }
+        }
+        // `for name in …`
+        if matches!(first, Some("for" | "select")) {
+            if let Some(name) = words.get(1) {
+                let raw = words[2..].iter().map(|word| word.raw.as_str());
+                let raw = raw.collect::<Vec<_>>().join(" ");
+                self.set(command, &name.raw, None, raw, false);
+            }
+            return;
+        }
+        if !declares && !words.iter().all(|word| is_assignment(&word.raw)) {
+            return;
+        }
+        for word in words {
+            let Some((name, raw)) = word.raw.split_once('=') else {
+                continue;
+            };
+            let unknown = defines_function
+                || skip > 0
+                || name.ends_with('+')
+                || (declares && command.words.iter().any(|word| word.raw.starts_with('-')));
+            let name = name.trim_end_matches('+');
+            let mut value = word
+                .value
+                .as_deref()
+                .and_then(|value| value.split_once('='))
+                .map(|(_, value)| value.to_string());
+            // The shell expands `~` after the `=` and after a `:`.
+            if let Some(rest) = raw.strip_prefix('~') {
+                value = (rest.is_empty() || rest.starts_with('/'))
+                    .then(|| value.map(|value| value.replacen('~', &self.env.home_text, 1)))
+                    .flatten();
+            }
+            if raw.contains(":~") {
+                value = None;
+            }
+            let temporary = value.is_none() && self.makes_temporary(word, name);
+            if temporary {
+                let folder = self.env.temp.last().map(|path| path.join("mktemp.d1v"));
+                value = folder.map(|path| fsx::display(&path));
+            }
+            if unknown {
+                value = None;
+            }
+            self.set(command, name, value, raw.to_string(), temporary);
+        }
+    }
+
+    fn set(
+        &mut self,
+        command: &Simple,
+        name: &str,
+        value: Option<String>,
+        raw: String,
+        temporary: bool,
+    ) {
+        let earlier = self.variables.get(name).map(|variable| &variable.raw);
+        // A name computed from it may still be the earlier one.
+        let raw = earlier.map_or(raw.clone(), |earlier| format!("{earlier} {raw}"));
+        self.variables.insert(
+            name.to_string(),
+            Variable {
+                value,
+                raw,
+                chain: command.chain,
+                certain: command.certain,
+                temporary,
+            },
+        );
+    }
+
+    /// `NAME=$(mktemp -d)`, with nothing that puts it elsewhere.
+    fn makes_temporary(&self, word: &Word, name: &str) -> bool {
+        let [script] = word.substitutions.as_slice() else {
+            return false;
+        };
+        if word.holes.len() != 1 || word.partial.len() != name.len() + 1 {
+            return false;
+        }
+        let Ok(parsed) = shell_parse::parse(script, &self.env.home_text) else {
+            return false;
+        };
+        let [command] = parsed.commands.as_slice() else {
+            return false;
+        };
+        command
+            .words
+            .first()
+            .is_some_and(|word| word.is_literal("mktemp"))
+            && command.words[1..].iter().all(|word| {
+                matches!(
+                    word.value.as_deref(),
+                    Some("-d" | "-q" | "-dq" | "-qd" | "-u")
+                )
+            })
+    }
+
+    /// Everything `words` may turn into, as far as the script says.
+    fn possible_text(&self, words: &[&Word]) -> String {
+        let mut text = String::new();
+        for word in words {
+            text.push_str(&word.raw);
+            text.push(' ');
+            for hole in &word.holes {
+                if let Some(variable) = hole.name.as_ref().and_then(|n| self.variables.get(n)) {
+                    text.push_str(&variable.raw);
+                    text.push(' ');
+                }
+            }
+        }
+        text
     }
 
     /// Checks one simple command; returns the working directory after it.
@@ -978,7 +1263,7 @@ impl Analyzer<'_> {
             .chain(command.redirects.iter().filter_map(|r| r.target.as_ref()))
         {
             for inner in &word.substitutions {
-                self.script(inner, cwd.clone());
+                self.subscript(inner, cwd.clone(), command.chain);
             }
         }
         for redirect in &command.redirects {
@@ -992,6 +1277,7 @@ impl Analyzer<'_> {
         let words: Vec<&Word> = command
             .words
             .iter()
+            .skip_while(|word| RESERVED.contains(&word.raw.as_str()))
             .filter(|word| !matches!(word.raw.as_str(), "{" | "}" | "!"))
             .collect();
         let mut index = 0;
@@ -1115,12 +1401,25 @@ impl Analyzer<'_> {
             return cwd;
         };
         let args: Vec<&Word> = words[index + 1..].to_vec();
-        let Some(program) = program_word.value.as_deref() else {
-            self.out.destructive = true;
-            self.ask(format!(
+        let Some(program) = program_word
+            .value
+            .as_deref()
+            .or_else(|| program_word.literal_name())
+        else {
+            let reason = format!(
                 "the program to run is computed at run time ({})",
                 program_word.raw
-            ));
+            );
+            // `$CMD -rf ~` is a delete, whatever the script calls it.
+            let forced = args
+                .iter()
+                .any(|word| matches!(word.value.as_deref(), Some("-rf" | "-fr" | "-Rf" | "-fR")));
+            if forced {
+                self.out.destructive = true;
+                self.ask(reason);
+            } else {
+                self.unreadable(&self.possible_text(&words[index..]), reason);
+            }
             return cwd;
         };
         let program = basename(program).to_string();
@@ -1187,7 +1486,7 @@ impl Analyzer<'_> {
                             raw: target.to_string(),
                             value: Some(target.to_string()),
                             glob_at: None,
-                            substitutions: Vec::new(),
+                            ..Word::default()
                         };
                         self.write_target(&target_word, cwd.as_deref());
                     } else if word.value.is_none() && word.raw.starts_with("of=") {
@@ -1216,6 +1515,17 @@ impl Analyzer<'_> {
                 }
             }
             "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" => {
+                for text in command.redirects.iter().filter(|r| r.op == "<<<") {
+                    if let Some(word) = &text.target {
+                        match &word.value {
+                            Some(script) => self.other_shell(script, cwd.clone()),
+                            None => self.unreadable(
+                                &self.possible_text(&[word]),
+                                format!("{program} runs a script computed at run time"),
+                            ),
+                        }
+                    }
+                }
                 let mut iter = args.iter();
                 while let Some(word) = iter.next() {
                     let Some(value) = word.value.as_deref() else {
@@ -1224,15 +1534,11 @@ impl Analyzer<'_> {
                     if value.starts_with('-') && !value.starts_with("--") && value.contains('c') {
                         if let Some(script) = iter.next() {
                             match &script.value {
-                                Some(text) => {
-                                    self.script(text, cwd.clone());
-                                }
-                                None => {
-                                    self.out.destructive = true;
-                                    self.ask(format!(
-                                        "{program} runs a script computed at run time"
-                                    ));
-                                }
+                                Some(text) => self.other_shell(text, cwd.clone()),
+                                None => self.unreadable(
+                                    &self.possible_text(&[*script]),
+                                    format!("{program} runs a script computed at run time"),
+                                ),
                             }
                         }
                         break;
@@ -1247,12 +1553,12 @@ impl Analyzer<'_> {
                     args.iter().map(|word| word.value.as_deref()).collect();
                 match parts {
                     Some(parts) => {
-                        self.script(&parts.join(" "), cwd.clone());
+                        self.subscript(&parts.join(" "), cwd.clone(), command.chain);
                     }
-                    None => {
-                        self.out.destructive = true;
-                        self.ask("eval runs a command computed at run time".into());
-                    }
+                    None => self.unreadable(
+                        &self.possible_text(&args),
+                        "eval runs a command computed at run time".into(),
+                    ),
                 }
             }
             "mkfs" | "newfs" | "fdisk" | "diskutil" | "format" => {
@@ -1325,13 +1631,15 @@ impl Analyzer<'_> {
                                 deletes = true
                             }
                             Some(program) if matches!(basename(program), "sh" | "bash" | "zsh") => {
-                                self.out.destructive = true;
-                                self.ask("find runs a shell for every match".into());
+                                self.unreadable(
+                                    &self.possible_text(&expressions[position + 1..]),
+                                    "find runs a shell for every match".into(),
+                                );
                             }
-                            None => {
-                                self.out.destructive = true;
-                                self.ask("find runs a program computed at run time".into());
-                            }
+                            None => self.unreadable(
+                                &self.possible_text(&expressions[position + 1..]),
+                                "find runs a program computed at run time".into(),
+                            ),
                             _ => {}
                         }
                     }
@@ -1361,7 +1669,7 @@ impl Analyzer<'_> {
                 raw: ".".into(),
                 value: Some(".".into()),
                 glob_at: None,
-                substitutions: Vec::new(),
+                ..Word::default()
             };
             self.delete_target_with(&here, true, selective, cwd);
         } else {
@@ -1574,12 +1882,12 @@ impl Analyzer<'_> {
                 raw: dir.to_string(),
                 value: Some(dir.to_string()),
                 glob_at: None,
-                substitutions: Vec::new(),
+                ..Word::default()
             };
             let dir = match self.resolve_word(&dir_word, cwd) {
                 Ok(dir) => dir,
                 Err(reason) => {
-                    self.ask(format!("the command {verb} {}: {reason}", word.raw));
+                    self.unknown_target(format!("the command {verb} {}: {reason}", word.raw));
                     return;
                 }
             };
@@ -1592,7 +1900,12 @@ impl Analyzer<'_> {
                     word.raw
                 ));
             } else if !self.env.inside_cwd(&dir) {
-                if recursive {
+                if self.env.is_below_temp(&dir) {
+                    self.uncertain(format!(
+                        "the command {verb} {} in {shown}, outside the working directory",
+                        word.raw
+                    ));
+                } else if recursive {
                     self.deny(format!(
                         "the command {verb} {} in {shown}, outside the working directory",
                         word.raw
@@ -1614,7 +1927,7 @@ impl Analyzer<'_> {
         let path = match self.resolve_word(word, cwd) {
             Ok(path) => path,
             Err(reason) => {
-                self.ask(format!(
+                self.unknown_target(format!(
                     "the command {verb} a path that cannot be checked: {reason}"
                 ));
                 return;
@@ -1626,7 +1939,7 @@ impl Analyzer<'_> {
         if self.env.is_protected_root(&path) {
             self.deny(format!("the command {verb} {shown}, a protected location"));
         } else if !self.env.inside_cwd(&path) {
-            if recursive {
+            if recursive && !self.env.is_below_temp(&path) {
                 self.deny(format!(
                     "the command {verb} {shown}, outside the working directory"
                 ));
@@ -1651,7 +1964,7 @@ impl Analyzer<'_> {
         let path = match self.resolve_word(word, cwd) {
             Ok(path) => path,
             Err(reason) => {
-                self.ask(format!(
+                self.uncertain(format!(
                     "the command changes a path that cannot be checked: {reason}"
                 ));
                 return;
@@ -1743,6 +2056,8 @@ fn analyze_native(command: &str, dialect: Dialect, workdir: &Path, env: &Env) ->
         env,
         out: ShellAnalysis::default(),
         depth: 0,
+        variables: HashMap::new(),
+        nested: false,
     };
     analyzer.native(command, dialect, Some(workdir.to_path_buf()));
     analyzer.out
@@ -2074,6 +2389,7 @@ impl Analyzer<'_> {
                 &Simple {
                     words: words.iter().map(|word| (*word).clone()).collect(),
                     redirects: Vec::new(),
+                    ..Simple::default()
                 },
                 *dialect,
                 cwd.map(Path::to_path_buf),
@@ -2149,6 +2465,7 @@ impl Analyzer<'_> {
                         &Simple {
                             words: rest,
                             redirects: Vec::new(),
+                            ..Simple::default()
                         },
                         cwd.map(Path::to_path_buf),
                     );
@@ -2593,6 +2910,7 @@ impl Analyzer<'_> {
                 let rest = Simple {
                     words: words[1..].to_vec(),
                     redirects: Vec::new(),
+                    ..Simple::default()
                 };
                 return self.native_simple(&rest, dialect, cwd);
             }
@@ -2603,6 +2921,7 @@ impl Analyzer<'_> {
                     &Simple {
                         words,
                         redirects: Vec::new(),
+                        ..Simple::default()
                     },
                     cwd,
                 );
@@ -2653,7 +2972,7 @@ fn literal(text: &str) -> Word {
         raw: text.to_string(),
         value: Some(text.to_string()),
         glob_at: None,
-        substitutions: Vec::new(),
+        ..Word::default()
     }
 }
 

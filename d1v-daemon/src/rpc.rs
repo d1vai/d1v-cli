@@ -616,6 +616,10 @@ impl Rpc {
                 };
                 let session = store.update_session(&params.session_id, patch)?;
                 self.services.sink.session_changed(&session);
+                if params.preset == Some(PermissionPreset::FullAccess) {
+                    self.approvals
+                        .stop_asking(&params.session_id, &source_of(conn));
+                }
                 reply(session)
             }
             methods::EVENTS_SUBSCRIBE => {

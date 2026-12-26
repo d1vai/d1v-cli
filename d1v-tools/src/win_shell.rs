@@ -74,7 +74,11 @@ pub fn parse(script: &str, dialect: Dialect, home: &str) -> Result<Parsed, Strin
                 if target.is_none() && op != "<" {
                     return Err(format!("a redirect ({op}) has no target"));
                 }
-                current.redirects.push(Redirect { op, target });
+                current.redirects.push(Redirect {
+                    op,
+                    target,
+                    heredoc: None,
+                });
             }
             Token::Word(word) => current.words.push(word),
         }
@@ -109,7 +113,7 @@ impl Building {
             raw: self.raw,
             value: (!self.computed).then_some(self.value),
             glob_at: if self.computed { None } else { self.glob_at },
-            substitutions: Vec::new(),
+            ..Word::default()
         }
     }
 }

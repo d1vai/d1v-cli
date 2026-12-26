@@ -86,7 +86,10 @@ fn protected_shell_commands_under_full_access() {
         ("rm -rf .", "ask"),
         ("rm -rf ..", "deny"),
         ("rm -rf ../other", "deny"),
-        ("rm -rf /tmp/build", "deny"),
+        ("rm -rf /tmp/build", "allow"),
+        ("rm -rf /tmp", "deny"),
+        ("rm -rf /tmp/*", "deny"),
+        ("rm -rf /tmp/../etc", "deny"),
         ("env FOO=1 rm -rf ~", "deny"),
         ("command rm -rf ~", "deny"),
         ("bash -c \"rm -rf ~\"", "deny"),
@@ -138,7 +141,7 @@ fn protected_shell_commands_under_full_access() {
         ("nice -n 5 rm -rf /", "deny"),
         ("rm -rf ~/proj", "ask"),
         ("rm -rf $HOME/proj/src", "allow"),
-        ("x=1; rm -rf \"$x\"", "ask"),
+        ("x=1; rm -rf \"$x\"", "allow"),
         ("cat <<EOF > notes.md\nhi\nEOF", "allow"),
         ("dd if=/dev/zero of=/dev/disk2", "ask"),
         ("find . -exec sh -c 'rm -rf \"$1\"' _ {} \\;", "ask"),
@@ -597,4 +600,111 @@ fn mcp_tools_count_as_acting_and_grants_are_for_one_definition() {
     }
     let grants = [grant(tool, "mcp:1")];
     assert_eq!(kind(&run(ReadOnly, tool, action(), &grants)), "deny");
+}
+
+/// What Bypass Permissions used to stop for although nothing dangerous was in sight.
+#[test]
+fn full_access_does_not_ask_about_what_the_script_says_itself() {
+    let cases = [
+        // A program under a folder the script names, or that only the machine knows.
+        "export ANDROID_HOME=/opt/android; \"$ANDROID_HOME/platform-tools/adb\" devices 2>&1 | head -5",
+        "BT=$(ls -d /opt/build-tools/* | tail -1); $BT/aapt2 dump badging a.apk",
+        "$(brew --prefix)/bin/node -v",
+        "$EDITOR notes.md",
+        "PY=python3; $PY -m pytest",
+        "for t in a b; do \"$t\" --version; done",
+        // Cleaning up its own folders.
+        "D=$(mktemp -d); cd \"$D\" && touch a; rm -rf \"$D\"",
+        "OUT=/tmp/harness && rm -rf $OUT/build && mkdir -p $OUT",
+        "S=build; rm -rf \"$S\"",
+        "rm -rf \"$PWD/build\"",
+        "cd /tmp/harness && for n in A B; do\n rm -rf $n.app; mkdir -p $n.app\ndone",
+        // Text that is not a command.
+        "python3 - <<'EOF'\nprint(\"it's fine: rm, dd, format\")\nEOF",
+        "git commit -m \"$(cat <<'EOF'\nDon't rm the file (yet\nEOF\n)\"",
+        "cat > a.txt <<EOF\n$NAME isn't here; rm -rf $X\nEOF",
+        // Scripts and paths only known at run time.
+        "sh -c \"$SCRIPT\"",
+        "find . -name '*.sh' -exec sh -c 'wc -l \"$1\"' _ {} \\;",
+        "mv \"$f\" build/",
+        "git log --format=\"$F",
+    ];
+    for command in cases {
+        let verdict = shell(PermissionPreset::FullAccess, command);
+        assert_eq!(kind(&verdict), "allow", "{command:?}: {verdict:?}");
+        // Every other mode still asks.
+        let asked = shell(PermissionPreset::AcceptEdits, command);
+        assert_eq!(kind(&asked), "ask", "{command:?}: {asked:?}");
+    }
+}
+
+/// Knowing variables must not make a delete look safer than it is.
+#[test]
+fn variables_never_hide_a_dangerous_delete() {
+    let cases = [
+        ("D=~; rm -rf \"$D\"", "deny"),
+        ("D=~/Library; rm -rf $D", "deny"),
+        ("export D=/; rm -rf $D", "deny"),
+        ("D=; rm -rf \"$D/\"", "deny"),
+        ("X=rm; $X -r ~", "deny"),
+        ("SUDO=; $SUDO rm -rf ~", "deny"),
+        ("B=/bin; $B/rm -r ~", "deny"),
+        ("P=$UNKNOWN; $P/bin/rm -r ~", "deny"),
+        ("if true; then rm -rf ~; fi", "deny"),
+        ("for i in 1; do rm -rf ~; done", "deny"),
+        ("while true; do rm -rf /; done", "deny"),
+        ("bash <<EOF\nrm -rf ~\nEOF", "deny"),
+        ("cat <<'EOF' | sh\nrm -rf ~\nEOF", "deny"),
+        ("cat > x.sh <<'EOF'\nrm -rf ~\nEOF\nbash x.sh", "deny"),
+        ("bash <<< 'rm -rf ~'", "deny"),
+        ("cat <<EOF\n$(rm -rf ~)\nEOF", "deny"),
+        // The name of the program is computed from a delete.
+        ("X=$(echo rm); $X -r ~", "ask"),
+        ("$SUDO rm -r ~", "ask"),
+        ("eval \"rm -r $X\"", "ask"),
+        // Set only perhaps, elsewhere, later or by something else.
+        ("[ -d a ] && D=/tmp/a; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; [ -d b ] && D=~; rm -rf \"$D\"", "ask"),
+        ("if a; then D=/tmp/a; fi; rm -rf \"$D\"", "ask"),
+        ("case $1 in a) D=/tmp/a;; esac; rm -rf \"$D\"", "ask"),
+        ("(D=/tmp/a); rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a | true; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a & rm -rf \"$D\"", "ask"),
+        ("rm -rf \"$D\"; D=/tmp/a", "ask"),
+        ("D=/tmp/a cmd; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; read D; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; IFS= read -r D; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; while read D; do :; done; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; printf -v D /; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; . ./env.sh; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; f() { D=~; }; f; rm -rf \"$D\"", "ask"),
+        ("for D in ~ /; do :; done; rm -rf \"$D\"", "ask"),
+        ("D=(/); rm -rf $D", "ask"),
+        ("D=/tmp/a; D+=/../..; rm -rf \"$D\"", "ask"),
+        ("D=/tmp/a; bash -c 'rm -rf \"$D/\"'", "ask"),
+        ("D='/tmp/a /'; rm -rf $D", "ask"),
+        ("D='/*'; rm -rf $D", "ask"),
+        ("D=~root; rm -rf $D", "ask"),
+        (
+            "for d in 2 3; do\n dd if=/dev/zero of=/dev/disk2\ndone",
+            "ask",
+        ),
+        (
+            "for d in 2 3; do diskutil eraseDisk APFS x disk2; done",
+            "ask",
+        ),
+        ("for d in a; do rm -rf *; done", "ask"),
+        // `mktemp` may fail: `$D/` is then `/`.
+        ("D=$(mktemp -d); rm -rf \"$D/\"", "ask"),
+        ("D=$(mktemp -d); rm -rf \"$D\"/*", "ask"),
+        ("D=$(mktemp -d -p ~); rm -rf \"$D\"", "ask"),
+    ];
+    let mut failures = Vec::new();
+    for (command, expected) in cases {
+        let verdict = shell(PermissionPreset::FullAccess, command);
+        if kind(&verdict) != expected {
+            failures.push(format!("{command:?}: expected {expected}, got {verdict:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

@@ -169,6 +169,27 @@ impl Approvals {
         Ok(ApprovalReply::Answered)
     }
 
+    /// The session no longer asks (Bypass Permissions was turned on): what it is waiting
+    /// for only because it had to ask then goes ahead. What needs a confirmation in every
+    /// mode, and which apps may be used, still waits for its answer.
+    pub fn stop_asking(&self, session_id: &str, by: &MessageSource) {
+        let mut pending = self.pending.lock().unwrap();
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, entry)| {
+                entry.session_id == session_id
+                    && !entry.approval.local_only
+                    && !entry.approval.tool.ends_with("computer_request_access")
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ids {
+            if let Some(entry) = pending.remove(&id) {
+                let _ = entry.answer.send((Decision::AllowOnce, by.clone(), None));
+            }
+        }
+    }
+
     /// Cancels everything a session is waiting on, when its turn is interrupted.
     pub fn cancel_session(&self, session_id: &str) {
         let mut pending = self.pending.lock().unwrap();
@@ -398,6 +419,40 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    /// Turning on Bypass Permissions answers what waits only because of the old mode.
+    #[test]
+    fn turning_asking_off_answers_what_was_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open(&Paths::new(dir.path())).unwrap());
+        let approvals = Approvals::new(store, Hub::new(), Duration::from_secs(1));
+        let wait = |session: &str, id: &str, change: fn(&mut Approval)| {
+            let mut approval = approval(id);
+            change(&mut approval);
+            let (answer, rx) = oneshot::channel();
+            let session_id = session.to_string();
+            approvals.pending.lock().unwrap().insert(
+                id.into(),
+                Pending {
+                    session_id,
+                    approval,
+                    answer,
+                },
+            );
+            rx
+        };
+        let mut plain = wait("a", "1", |_| {});
+        let mut confirm = wait("a", "2", |approval| approval.local_only = true);
+        let mut apps = wait("a", "3", |approval| {
+            approval.tool = "computer_request_access".into()
+        });
+        let mut other = wait("b", "4", |_| {});
+        approvals.stop_asking("a", &MessageSource::User);
+        assert_eq!(plain.try_recv().unwrap().0, Decision::AllowOnce);
+        for rx in [&mut confirm, &mut apps, &mut other] {
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     fn store_other(approvals: &Approvals) -> String {
