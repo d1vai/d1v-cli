@@ -231,15 +231,15 @@ pub fn command(bin: &Path) -> Command {
     if let Ok(path) = std::env::join_paths(dirs) {
         cmd.env("PATH", path);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     cmd.envs(missing_proxy());
     cmd
 }
 
-/// The proxy of System Settings, for agents that only read the environment. A daemon started by
+/// The system's proxy, for agents that only read the environment. A daemon started by
 /// the app has none of the shell's proxy variables, so an agent behind a proxy never reached its
 /// model although D1V, which does follow System Settings, showed its plan and models.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 fn missing_proxy() -> Vec<(&'static str, String)> {
     const SET: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
     let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
@@ -249,11 +249,28 @@ fn missing_proxy() -> Vec<(&'static str, String)> {
     {
         return vec![];
     }
+    #[cfg(target_os = "macos")]
     let out = std::process::Command::new("/usr/sbin/scutil")
         .arg("--proxy")
         .output();
-    out.map(|out| proxy_variables(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or_default()
+    #[cfg(windows)]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        const NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ])
+            .creation_flags(NO_WINDOW)
+            .output()
+    };
+    let Ok(out) = out else { return vec![] };
+    let settings = String::from_utf8_lossy(&out.stdout);
+    #[cfg(target_os = "macos")]
+    return proxy_variables(&settings);
+    #[cfg(windows)]
+    return registry_variables(&settings);
 }
 
 /// The variables for what `scutil --proxy` printed; none without an HTTP or HTTPS proxy.
@@ -265,33 +282,78 @@ fn proxy_variables(settings: &str) -> Vec<(&'static str, String)> {
             (name.trim() == key).then(|| value.trim())
         })
     };
+    let server = |kind: &str| {
+        let on = value(&format!("{kind}Enable")) == Some("1");
+        let host = value(&format!("{kind}Proxy"))?;
+        let port = value(&format!("{kind}Port"))?;
+        on.then(|| format!("{host}:{port}"))
+    };
+    // The exceptions are the list entries, "0 : *.local".
+    let exceptions = settings.lines().filter_map(|line| {
+        let (index, host) = line.split_once(" : ")?;
+        index.trim().parse::<usize>().ok().map(|_| host)
+    });
+    variables_for(server("HTTPS"), server("HTTP"), exceptions)
+}
+
+/// The variables for what `reg query` printed of Windows' Internet Settings. The server is one
+/// for everything, "host:port", or one a kind, "http=host:port;https=host:port".
+#[cfg(any(windows, test))]
+fn registry_variables(settings: &str) -> Vec<(&'static str, String)> {
+    let value = |key: &str| {
+        settings.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            (words.next() == Some(key)).then(|| words.nth(1))?
+        })
+    };
+    if value("ProxyEnable") != Some("0x1") {
+        return vec![];
+    }
+    let Some(servers) = value("ProxyServer") else {
+        return vec![];
+    };
+    let server = |kind: &str| {
+        if !servers.contains('=') {
+            return Some(servers.to_owned());
+        }
+        let mut entries = servers.split(';').filter_map(|entry| entry.split_once('='));
+        entries
+            .find(|(name, _)| *name == kind)
+            .map(|(_, server)| server.to_owned())
+    };
+    let exceptions = value("ProxyOverride").unwrap_or_default();
+    let exceptions = exceptions.split(';').filter(|host| *host != "<local>");
+    variables_for(server("https"), server("http"), exceptions)
+}
+
+/// Servers on this machine, D1V's own tools among them, are never behind the proxy.
+#[cfg(any(target_os = "macos", windows, test))]
+fn variables_for<'a>(
+    https: Option<String>,
+    http: Option<String>,
+    exceptions: impl Iterator<Item = &'a str>,
+) -> Vec<(&'static str, String)> {
     let mut variables = vec![];
-    for (kind, upper, lower) in [
-        ("HTTPS", "HTTPS_PROXY", "https_proxy"),
-        ("HTTP", "HTTP_PROXY", "http_proxy"),
+    for (server, upper, lower) in [
+        (https, "HTTPS_PROXY", "https_proxy"),
+        (http, "HTTP_PROXY", "http_proxy"),
     ] {
-        if value(&format!("{kind}Enable")) == Some("1")
-            && let Some(host) = value(&format!("{kind}Proxy"))
-            && let Some(port) = value(&format!("{kind}Port"))
-        {
-            let url = format!("http://{host}:{port}");
+        if let Some(server) = server {
+            let url = match server.contains("://") {
+                true => server,
+                false => format!("http://{server}"),
+            };
             variables.extend([(upper, url.clone()), (lower, url)]);
         }
     }
     if variables.is_empty() {
         return variables;
     }
-    // Servers on this machine, D1V's own tools among them, are never behind the proxy. The
-    // exceptions of System Settings are the list entries, "0 : *.local".
     let mut direct = vec!["localhost", "127.0.0.1", "::1"];
-    for line in settings.lines() {
-        if let Some((index, host)) = line.split_once(" : ")
-            && index.trim().parse::<usize>().is_ok()
-        {
-            let host = host.trim().trim_start_matches('*');
-            if !host.is_empty() && !direct.contains(&host) {
-                direct.push(host);
-            }
+    for host in exceptions {
+        let host = host.trim().trim_start_matches('*');
+        if !host.is_empty() && !direct.contains(&host) {
+            direct.push(host);
         }
     }
     let direct = direct.join(",");
@@ -699,7 +761,25 @@ mod tests {
 
 #[cfg(test)]
 mod proxy_tests {
-    use super::proxy_variables;
+    use super::{proxy_variables, registry_variables};
+
+    #[test]
+    fn the_windows_proxy_becomes_variables() {
+        let settings = "\r\nHKEY_CURRENT_USER\\...\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x1\r\n    \
+            ProxyServer    REG_SZ    127.0.0.1:7890\r\n    ProxyOverride    REG_SZ    *.local;<local>\r\n";
+        let variables = registry_variables(settings);
+        assert_eq!(
+            variables[0],
+            ("HTTPS_PROXY", "http://127.0.0.1:7890".into())
+        );
+        assert_eq!(
+            variables[4],
+            ("NO_PROXY", "localhost,127.0.0.1,::1,.local".into())
+        );
+        let by_kind = settings.replace("127.0.0.1:7890", "http=a:1;https=b:2");
+        assert_eq!(registry_variables(&by_kind)[0].1, "http://b:2");
+        assert!(registry_variables(&settings.replace("0x1", "0x0")).is_empty());
+    }
 
     #[test]
     fn the_system_proxy_becomes_variables() {
