@@ -195,11 +195,29 @@ fn credential(id: &str, home: &Path) -> Option<String> {
     }
 }
 
+/// Normalize provider timestamps to Unix seconds. Missing and malformed values stay absent.
+fn reset_seconds(value: &Value) -> Option<i64> {
+    let seconds = value.as_i64().or_else(|| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str()?)
+            .ok()
+            .map(|date| date.timestamp())
+    })?;
+    (1..253_402_300_800).contains(&seconds).then_some(seconds)
+}
+
+fn set_reset(window: &mut Value, reset_at: Option<i64>) {
+    if let Some(seconds) = reset_at {
+        window["reset_at"] = json!(seconds);
+    }
+}
+
 fn windows(id: &str, v: &Value) -> Vec<Value> {
     let mut rows = vec![];
-    let mut add = |label: &str, n: Option<f64>| {
+    let mut add = |label: &str, n: Option<f64>, reset_at| {
         if let Some(used) = n.filter(|n| (0.0..=100.0).contains(n)) {
-            rows.push(json!({"label":label,"used":used}));
+            let mut window = json!({"label":label,"used":used});
+            set_reset(&mut window, reset_at);
+            rows.push(window);
         }
     };
     match id {
@@ -218,12 +236,20 @@ fn windows(id: &str, v: &Value) -> Vec<Value> {
                     None => label.into(),
                 };
                 let used = w["used_percent"].as_f64();
-                add(&label, used.or_else(|| cli["usedPercent"].as_f64()));
+                add(
+                    &label,
+                    used.or_else(|| cli["usedPercent"].as_f64()),
+                    reset_seconds(&w["reset_at"]).or_else(|| reset_seconds(&cli["resetsAt"])),
+                );
             }
         }
         "claude" => {
             for (key, label) in [("five_hour", "5h"), ("seven_day", "7d")] {
-                add(label, v[key]["utilization"].as_f64());
+                add(
+                    label,
+                    v[key]["utilization"].as_f64(),
+                    reset_seconds(&v[key]["resets_at"]),
+                );
             }
         }
         "copilot" => add(
@@ -234,6 +260,7 @@ fn windows(id: &str, v: &Value) -> Vec<Value> {
                     v["quotaSnapshots"]["premium_interactions"]["remainingPercentage"].as_f64()
                 })
                 .map(|p| 100. - p),
+            reset_seconds(&v["quota_reset_date"]),
         ),
         _ => {
             for (keys, label) in [
@@ -242,17 +269,24 @@ fn windows(id: &str, v: &Value) -> Vec<Value> {
                 (["monthly", "month", "thirty_day"], "30d"),
             ] {
                 let data = v.get("usage").unwrap_or(v);
-                add(
-                    label,
-                    keys.iter().find_map(|k| {
-                        let w = &data[k];
-                        w["used_percent"]
-                            .as_f64()
-                            .or_else(|| w["percent"].as_f64())
-                            .or_else(|| w["utilization"].as_f64())
-                            .or_else(|| Some(100. * w["used"].as_f64()? / w["limit"].as_f64()?))
-                    }),
-                );
+                if let Some((used, window)) = keys.iter().find_map(|key| {
+                    let window = &data[key];
+                    let used = window["used_percent"]
+                        .as_f64()
+                        .or_else(|| window["percent"].as_f64())
+                        .or_else(|| window["utilization"].as_f64())
+                        .or_else(|| {
+                            Some(100. * window["used"].as_f64()? / window["limit"].as_f64()?)
+                        })?;
+                    Some((used, window))
+                }) {
+                    add(
+                        label,
+                        Some(used),
+                        reset_seconds(&window["reset_at"])
+                            .or_else(|| reset_seconds(&window["resets_at"])),
+                    );
+                }
             }
         }
     }
@@ -811,7 +845,13 @@ fn antigravity_windows(answer: &Value) -> Vec<Value> {
                 .as_f64()
                 .filter(|left| (0.0..=1.0).contains(left))
             {
-                limits.push(json!({"label":label,"group":name,"used":(1.0-left)*100.0}));
+                let mut limit = json!({"label":label,"group":name,"used":(1.0-left)*100.0});
+                set_reset(
+                    &mut limit,
+                    reset_seconds(&bucket["reset_at"])
+                        .or_else(|| reset_seconds(&bucket["reset_time"])),
+                );
+                limits.push(limit);
             }
         }
         limits.sort_by_key(|limit| limit["label"] != "5h");
@@ -925,6 +965,24 @@ mod tests {
             windows("opencode", &json!({"weekly":{"used":1,"limit":4}}))[0]["used"],
             25.
         );
+    }
+
+    #[test]
+    fn quota_resets_keep_the_provider_timestamp() {
+        let codex = windows(
+            "codex",
+            &json!({"rateLimits":{"primary":{"usedPercent":40,"resetsAt":1767225600}}}),
+        );
+        assert_eq!(codex[0]["reset_at"], 1767225600);
+        let claude = windows(
+            "claude",
+            &json!({
+                "five_hour":{"utilization":5,"resets_at":"2026-01-01T09:00:00+09:00"},
+                "seven_day":{"utilization":7,"resets_at":"unknown"}
+            }),
+        );
+        assert_eq!(claude[0]["reset_at"], 1767225600);
+        assert!(claude[1].get("reset_at").is_none());
     }
 
     #[test]

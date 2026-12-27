@@ -1276,6 +1276,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "chrono",
  "d1v-agent",
  "d1v-chrome",
  "d1v-core",

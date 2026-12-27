@@ -1,3 +1,13 @@
+# Provider quota reset times
+
+- Goal: report provider-supplied reset times through the existing local and remote usage RPC.
+- Background: quota values are already available to paired clients through `usage.list`.
+- Validators: @api-backend-qa (provider fixtures and the remote method policy).
+- [x] Preserve valid reset timestamps and omit missing or malformed values.
+  - Evidence: all 13 usage tests passed, including Codex Unix seconds, Claude RFC3339
+    and missing dates. The serial workspace run passed with the timing test run
+    separately. The remote method policy still grants only the existing view access.
+
 # Agent comparison benchmark
 
 - Goal: a repeatable, free benchmark of d1vd against Claude Code, Codex, pi and OpenCode

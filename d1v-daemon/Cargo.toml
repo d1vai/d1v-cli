@@ -12,6 +12,7 @@ name = "d1vd"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 d1v-chrome.workspace = true
 d1v-core.workspace = true
 d1v-proto.workspace = true
