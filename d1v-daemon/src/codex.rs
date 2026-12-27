@@ -24,6 +24,7 @@ use std::{
     collections::VecDeque,
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 use tokio::process::Command;
 
@@ -242,7 +243,12 @@ struct Bridge {
     /// Whether there was text since the last step.
     said: bool,
     thought: bool,
+    /// Since when the turn has only been reconnecting. Codex waits for a network forever.
+    stalled: Option<Instant>,
 }
+
+/// How long a turn may do nothing but reconnect before it is ended with the reason.
+const STALL: Duration = Duration::from_secs(60);
 
 fn request(id: impl Into<Value>, method: &str, params: Value) -> Value {
     json!({"id":id.into(),"method":method,"params":params})
@@ -338,6 +344,7 @@ impl Dialect for Bridge {
         let mut out = Frames::default();
         match (frame["method"].as_str(), frame.get("id")) {
             (Some(method), Some(id)) => self.question(method, id, &frame["params"], &mut out),
+            (Some("error"), None) => self.trouble(&frame["params"], Instant::now(), &mut out),
             (Some(method), None) => {
                 let updates = self.event(method, &frame["params"]);
                 out.to_client.extend(updates);
@@ -649,6 +656,10 @@ impl Bridge {
     fn event(&mut self, method: &str, params: &Value) -> Vec<Value> {
         let item = &params["item"];
         let ours = params["threadId"] == self.thread.as_str();
+        // Anything the model does means it was reached again.
+        if ours && method.starts_with("item/") {
+            self.stalled = None;
+        }
         match method {
             "thread/tokenUsage/updated" => self.count(params),
             "turn/started" if ours && self.prompt.is_some() => {
@@ -714,6 +725,48 @@ impl Bridge {
             _ => {}
         }
         vec![]
+    }
+
+    /// An error of a running turn. Those Codex gets over by itself were once dropped, which
+    /// left a turn that could not reach its model "thinking" for good: the first is now said,
+    /// and a turn that gets nowhere is ended with what Codex said. The last error of a turn
+    /// that fails arrives with `turn/completed`.
+    fn trouble(&mut self, params: &Value, now: Instant, out: &mut Frames) {
+        if params["threadId"] != self.thread.as_str()
+            || params["willRetry"] != true
+            || self.prompt.is_none()
+        {
+            return;
+        }
+        let error = &params["error"];
+        let why = error["additionalDetails"]
+            .as_str()
+            .or_else(|| error["message"].as_str())
+            .unwrap_or_default();
+        let Some(since) = self.stalled else {
+            self.stalled = Some(now);
+            let note = format!("Codex cannot reach its model and is trying again: {why}\n\n");
+            out.to_client.push(self.chunk("agent_thought_chunk", &note));
+            return;
+        };
+        if now.duration_since(since) < STALL {
+            return;
+        }
+        self.stalled = None;
+        if !self.turn.is_empty() {
+            let params = json!({"threadId":self.thread,"turnId":self.turn});
+            out.to_agent.push(request(STOP, "turn/interrupt", params));
+        }
+        self.steering.clear();
+        self.waiting.clear();
+        if let Some(id) = self.prompt.take() {
+            let message = format!(
+                "Codex could not reach its model. Check this computer's network or proxy, then \
+                 try again. {why}"
+            );
+            out.to_client
+                .push(json!({"id":id,"error":{"code":-32603,"d1v":message}}));
+        }
     }
 
     fn update(&self, update: Value) -> Value {
@@ -1088,6 +1141,47 @@ mod tests {
             frames.to_agent[1]["params"]["input"][0]["text"],
             "use mv instead"
         );
+    }
+
+    #[test]
+    fn a_turn_that_only_reconnects_says_why_and_ends() {
+        let mut bridge = Bridge {
+            thread: "th".into(),
+            turn: "t1".into(),
+            prompt: Some(json!(7)),
+            ..Default::default()
+        };
+        let params = json!({"threadId":"th","willRetry":true,
+            "error":{"message":"Reconnecting... 2/5","additionalDetails":"Connection refused"}});
+        let start = Instant::now();
+        let mut out = Frames::default();
+        bridge.trouble(&params, start, &mut out);
+        bridge.trouble(&params, start + Duration::from_secs(10), &mut out);
+        assert_eq!(out.to_client.len(), 1);
+        let text = &out.to_client[0]["params"]["update"]["content"]["text"];
+        assert!(text.as_str().unwrap().contains("Connection refused"));
+
+        bridge.trouble(&params, start + STALL, &mut out);
+        assert_eq!(out.to_agent[0]["method"], "turn/interrupt");
+        assert_eq!(out.to_client[1]["id"], 7);
+        let message = out.to_client[1]["error"]["d1v"].as_str().unwrap();
+        assert!(message.contains("proxy") && message.contains("Connection refused"));
+        assert!(bridge.prompt.is_none());
+    }
+
+    #[test]
+    fn progress_starts_the_wait_again() {
+        let mut bridge = Bridge {
+            thread: "th".into(),
+            prompt: Some(json!(7)),
+            stalled: Some(Instant::now()),
+            ..Default::default()
+        };
+        bridge.event(
+            "item/agentMessage/delta",
+            &json!({"threadId":"th","itemId":"a","delta":"x"}),
+        );
+        assert!(bridge.stalled.is_none());
     }
 
     #[test]
