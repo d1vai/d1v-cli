@@ -202,8 +202,9 @@ All of them on the computer only, except `remote.self`.
 State is `<local root>/remote.json`, mode 0600, written to a temporary file and renamed.
 `D1V_RELAY_URL` overrides the relay (tests, development).
 
-While it is on and `keep_awake` is set, macOS runs `/usr/bin/caffeinate -s -w <pid of d1vd>`: the
-Mac does not fall asleep on mains power. Reconnects back off from 1 s to 60 s with jitter.
+While it is on and `keep_awake` is set, macOS runs `/usr/bin/caffeinate -s -w <pid of d1vd>`, and on
+Windows a thread holds `ES_SYSTEM_REQUIRED` while on mains power: the computer does not fall asleep
+on its own. Reconnects back off from 1 s to 60 s with jitter.
 
 ## 6. Desktop interface
 

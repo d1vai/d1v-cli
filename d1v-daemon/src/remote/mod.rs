@@ -2,6 +2,8 @@
 //! relay, end to end encrypted. Off until it is turned on on this computer. See
 //! `docs/local-daemon/remote-control.md`.
 
+#[cfg(windows)]
+mod awake;
 pub mod crypto;
 mod link;
 pub mod policy;
@@ -76,6 +78,8 @@ struct Inner {
     /// Ends the running relay link.
     link: Option<CancellationToken>,
     caffeinate: Option<tokio::process::Child>,
+    #[cfg(windows)]
+    awake: Option<awake::KeepAwake>,
     /// Counts enables and disables, so an older one that finishes late changes nothing.
     generation: u64,
     saved_at: i64,
@@ -479,17 +483,29 @@ fn disconnect(inner: &mut Inner) {
 }
 
 fn stop_caffeinate(inner: &mut Inner) {
+    #[cfg(windows)]
+    {
+        inner.awake = None;
+    }
     if let Some(mut child) = inner.caffeinate.take() {
         let _ = child.start_kill();
     }
 }
 
-/// macOS: `caffeinate` runs while this is on and keeping awake is wanted, and ends
-/// with the daemon (`-w`). Other systems: nothing.
+/// While this is on and keeping awake is wanted: on macOS `caffeinate` runs, and ends
+/// with the daemon (`-w`); on Windows a thread asks the system to stay awake. Other
+/// systems: nothing.
 fn keep_awake_as_wanted(inner: &mut Inner) {
     if !(inner.state.enabled && inner.state.keep_awake) {
         stop_caffeinate(inner);
         return;
+    }
+    #[cfg(windows)]
+    if inner.awake.is_none() {
+        match awake::KeepAwake::start() {
+            Ok(awake) => inner.awake = Some(awake),
+            Err(error) => tracing::warn!(%error, "could not keep the computer awake"),
+        }
     }
     if cfg!(target_os = "macos") && inner.caffeinate.is_none() {
         let spawned = tokio::process::Command::new("/usr/bin/caffeinate")
