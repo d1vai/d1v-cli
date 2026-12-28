@@ -1503,20 +1503,19 @@ impl Turn<'_> {
         Some(paths)
     }
 
-    /// Passes on what the user sent to be read before the turn ends. A message with files or
-    /// mentions is left for the next turn, which is where those are read.
+    /// Forward live input in the same format as the initial prompt.
     async fn steer(&mut self, process: &mut Process) -> std::result::Result<(), LlmError> {
         let store = &self.host.store;
-        let items = store.take_inbox(&self.session.id, true).unwrap_or_default();
+        let route = (self.session.provider.clone(), self.session.model.clone());
+        let items = store
+            .take_steer_for(&self.session.id, &route)
+            .map_err(|e| LlmError::Unreachable(e.to_string()))?;
         if items.is_empty() {
             return Ok(());
         }
         for item in items {
             // A command of the agent's own starts a turn by itself.
-            if !item.attachments.is_empty()
-                || !item.mentions.is_empty()
-                || item.text.trim_start().starts_with('/')
-            {
+            if item.text.trim_start().starts_with('/') {
                 let extras = MessageExtras {
                     target: None,
                     attachments: item.attachments,
@@ -1532,13 +1531,16 @@ impl Turn<'_> {
                 continue;
             }
             self.flush().await;
-            self.users.push(item.text.clone());
-            let parts = json!([{"type":"text","text":item.text}]);
+            let agent = self.host.tools.agent().map_err(|_| LlmError::Cancelled)?;
+            let message = agent.inbox_message(&item, &self.session.model);
+            let parts = prompt(std::slice::from_ref(&message), 0);
+            self.users
+                .extend(user_texts(&[message]).into_iter().map(str::to_owned));
             self.append(EventBody::Message {
                 source: item.source,
                 text: item.text,
-                attachments: vec![],
-                mentions: vec![],
+                attachments: item.attachments,
+                mentions: item.mentions,
             });
             let params = json!({"sessionId":process.session,"prompt":parts});
             let steer = json!({"jsonrpc":"2.0","method":"session/steer","params":params});

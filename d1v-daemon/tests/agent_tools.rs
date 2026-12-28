@@ -327,3 +327,44 @@ fn a_read_only_session_gets_what_only_looks_or_nothing() {
     go(&world);
     world.wait("turn_finished", 1);
 }
+
+#[test]
+fn side_handoff_previews_the_exact_message_and_wakes_only_the_parent() {
+    let mut world = World::new();
+    world.create("ask");
+    let parent = world.session.clone();
+    let tool = "send_to_parent";
+    let message = "Show quota reset time on hover";
+    let args = json!({"message":message});
+    fs::write(
+        world.home.join("turn"),
+        format!("{}{HOLD}{ENDED}", step(tool, args.clone())),
+    )
+    .unwrap();
+    let side = world.client.call(
+        "sessions.side",
+        json!({"session_id":parent,"text":"Please pass this on"}),
+    );
+    world.session = side["id"].clone();
+    let mut watcher = world.connect();
+    watcher.call("events.subscribe", json!({"session_id":world.session}));
+    world.wait("tool_started", 1);
+    let mut mcp = Mcp::start(&world.servers()[0]);
+    assert_eq!(mcp.names(), [tool, "connect_browser"]);
+    mcp.ask(tool, args);
+    let asked = world.wait("approval_requested", 1);
+    let approval = &asked[0]["approval"];
+    assert_eq!(approval["subject"], message);
+    assert_eq!(approval["local_only"], true);
+    assert!(approval["grant_pattern"].is_null());
+    fs::write(world.home.join("turn"), "").unwrap();
+    world.answer(&asked[0], "allow_once");
+    let reply = mcp.read();
+    assert!(text(&reply).contains("Delivered"), "{reply}");
+    go(&world);
+    world.session = parent;
+    let messages = world.wait("message", 1);
+    assert_eq!(messages[0]["text"], message);
+    assert_eq!(messages[0]["source"]["kind"], "session");
+    assert_eq!(messages[0]["source"]["session_id"], side["id"]);
+}

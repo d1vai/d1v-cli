@@ -172,13 +172,7 @@ impl History {
                             media: Vec::new(),
                         });
                     }
-                    let mut text = render_message(source, text, from_parent);
-                    let blocks = composer_blocks(attachments, mentions);
-                    if text.is_empty() {
-                        text = blocks.trim_start().to_string();
-                    } else {
-                        text.push_str(&blocks);
-                    }
+                    let text = composed_text(source, text, attachments, mentions, from_parent);
                     builder.entries.push(Entry {
                         first_seq: event.seq,
                         message: ChatMessage::user(text),
@@ -471,6 +465,23 @@ fn restore_note(conversation: bool, report: &FileRestoreReport) -> Option<String
     }
     text.push_str(" Read a file again before relying on its content.");
     Some(text)
+}
+
+/// Keep live input identical to replay so resumed agents recognize it.
+pub(crate) fn composed_text(
+    source: &MessageSource,
+    text: &str,
+    attachments: &[Attachment],
+    mentions: &[Mention],
+    from_parent: bool,
+) -> String {
+    let mut text = render_message(source, text, from_parent);
+    let blocks = composer_blocks(attachments, mentions);
+    if text.is_empty() {
+        return blocks.trim_start().to_string();
+    }
+    text.push_str(&blocks);
+    text
 }
 
 /// What the model reads after the text of a message with attachments or mentions: an

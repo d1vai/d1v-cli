@@ -277,7 +277,8 @@ impl Agent {
             // Subagents get neither `subagent` nor the session bus: they report to their
             // parent, which decides what leaves the session.
             let base_tools = tools.filtered(|tool| {
-                tool.name != WRAP_UP_TOOL
+                tool.name != crate::bus::SEND_TO_PARENT_TOOL
+                    && tool.name != WRAP_UP_TOOL
                     && tool.name != CONNECT_BROWSER_TOOL
                     && tool.name != crate::subagent::SUBAGENT_TOOL
                     && tool.name != SESSIONS_LIST_TOOL
@@ -292,12 +293,14 @@ impl Agent {
             main_tools.register(Arc::new(SessionsListTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionSendTool::new(bus.clone())));
             main_tools.register(Arc::new(SessionReadTool::new(bus.clone())));
-            let side_tools = crate::deferred::with_more_tools(main_tools.filtered(|tool| {
+            let mut side_tools = main_tools.filtered(|tool| {
                 tool.name != crate::subagent::SUBAGENT_TOOL
                     && tool.name != SESSIONS_LIST_TOOL
                     && tool.name != SESSION_SEND_TOOL
                     && tool.name != SESSION_READ_TOOL
-            }));
+            });
+            side_tools.register(Arc::new(crate::bus::SendToParentTool(bus.clone())));
+            let side_tools = crate::deferred::with_more_tools(side_tools);
             let main_tools = crate::deferred::with_more_tools(main_tools);
             let base_tools = crate::deferred::with_more_tools(base_tools);
             Self {
@@ -448,6 +451,19 @@ impl Agent {
         self.bus.subscribe(subscriber, target);
     }
 
+    /// Prepare a live message for an agent that accepts input during a turn.
+    pub fn inbox_message(&self, item: &d1v_core::InboxItem, model: &str) -> ChatMessage {
+        let mut text = crate::history::composed_text(
+            &item.source,
+            &item.text,
+            &item.attachments,
+            &item.mentions,
+            false,
+        );
+        let images = self.load_media(&item.attachments, model, &mut text);
+        ChatMessage::User { text, images }
+    }
+
     /// Reads attached pictures and PDFs for a request. A model that cannot see them, or
     /// a file that is gone, gets a note in the text instead.
     fn load_media(
@@ -458,6 +474,9 @@ impl Agent {
     ) -> Vec<ImagePart> {
         let mut parts = Vec::new();
         for attachment in media {
+            if attachment.kind == d1v_proto::AttachmentKind::File {
+                continue;
+            }
             let pdf = attachment.kind == d1v_proto::AttachmentKind::Pdf;
             let visible = if pdf {
                 catalog::supports_pdf(model)

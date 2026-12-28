@@ -177,7 +177,14 @@ turn, and the messages it took, are left out. Subagents' own events are not copi
   forced to `read_only`, no subagent and no session-bus tools (`sessions_list`,
   `session_send`, `session_read`), only read-only client tools, and runs the question as
   its first turn (a `user` message after the seed and the system note). The parent's log
-  is not touched and the parent is never woken by it.
+  is not touched by creating a side chat.
+- For example, ask in the side pane, “Send the hover countdown requirement to the main
+  session.” The side agent can call `send_to_parent({"message":"Show time until quota reset on hover."})`.
+  The local user must approve that exact text once. The daemon derives the destination
+  from `side_of`. It sends only the approved text with the side session ID and a generic
+  “Side Chat” title, using the existing session inbox. Idle parents start a turn,
+  busy parents finish their current turn first, and interrupted parents wait for resume.
+  The message carries session provenance and grants no additional permissions.
 - Follow-ups go through plain `sessions.send` to the side session.
 - Side sessions are excluded from the agent tools `sessions_list` and `session_read`, and
   are archived when their parent is archived. `sessions.list` returns them (clients
@@ -268,6 +275,9 @@ session takes everything at once). Clients can see, cancel and hurry those items
   A running turn takes it before its next model request; a turn whose model already
   gave its final answer ends and the item starts the next turn at once. On an idle
   session it starts a turn, as `sessions.send` does.
+  For example, queue a screenshot with ⌘Return, then click **Send now**. Codex and
+  Claude Code receive the picture, text and resolved mentions in the running turn.
+  Agent slash commands still start their own turn.
 - `inbox.changed` goes to the clients that get the session's events (subscribed to it,
   or to all sessions), after every push (`sessions.send`, `sessions.side`, `session_send`,
   idle notices, task notes), take, cancel and promote. When a turn takes items, their

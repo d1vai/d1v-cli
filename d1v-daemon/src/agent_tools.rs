@@ -113,7 +113,7 @@ impl AgentTools {
         let _ = self.agent.set(Arc::downgrade(agent));
     }
 
-    fn agent(&self) -> Result<Arc<Agent>> {
+    pub(crate) fn agent(&self) -> Result<Arc<Agent>> {
         let agent = self.agent.get().and_then(Weak::upgrade);
         agent.ok_or_else(|| CoreError::Unavailable("the daemon is stopping".into()))
     }

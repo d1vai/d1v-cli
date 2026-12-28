@@ -95,11 +95,12 @@ impl Agent {
             found.push(task_start());
             names.extend(TASK_TOOLS);
         }
-        if !side
-            && self
-                .bus
-                .others(&session.id)
-                .is_ok_and(|all| !all.is_empty())
+        if side {
+            names.push(crate::bus::SEND_TO_PARENT_TOOL);
+        } else if self
+            .bus
+            .others(&session.id)
+            .is_ok_and(|all| !all.is_empty())
         {
             names.extend(SESSION_TOOLS);
         }
@@ -110,7 +111,9 @@ impl Agent {
         found.extend(known.map(|tool| tool.descriptor()));
         for tool in self.services.external.descriptors() {
             // As for D1V's own agent, a client cannot stand in for a built-in tool.
-            let taken = own.get(&tool.name).is_some() || tool.name == TASK_START_TOOL;
+            let taken = own.get(&tool.name).is_some()
+                || tool.name == TASK_START_TOOL
+                || tool.name == crate::bus::SEND_TO_PARENT_TOOL;
             if !taken
                 && !crate::deferred::is_mcp(&tool.name)
                 && fits(&tool.name)

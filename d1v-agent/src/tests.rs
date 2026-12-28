@@ -2160,6 +2160,25 @@ async fn a_side_session_gets_no_subagent_or_session_bus_tools() {
         assert!(!main.iter().any(|name| name == tool), "{main:?}");
     }
     let side_tools = names(1);
+    assert!(!main.iter().any(|n| n == "send_to_parent"));
+    assert!(side_tools.iter().any(|n| n == "send_to_parent"));
+    let lent = agent.lent_tools(&side);
+    assert!(lent.iter().any(|t| t.name == "send_to_parent"));
+    assert!(
+        !agent
+            .lent_tools(&harness.session)
+            .iter()
+            .any(|t| t.name == "send_to_parent")
+    );
+    for tool in [
+        "subagent",
+        "sessions_list",
+        "session_send",
+        "session_read",
+        "task_start",
+    ] {
+        assert!(!lent.iter().any(|t| t.name == tool));
+    }
     assert!(side_tools.iter().any(|name| name == "read"));
     for tool in ["subagent", "sessions_list", "session_send", "session_read"] {
         assert!(

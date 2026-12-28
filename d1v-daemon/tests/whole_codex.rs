@@ -53,7 +53,8 @@ while read -r line; do
       fi;; esac
       say '{"id":'$id',"result":{"thread":{"id":"conv"},"approvalPolicy":'"$policy"',"approvalsReviewer":"user","sandbox":'"$sandbox"'}}';;
     *'"turn/interrupt"'*) say '{"id":'$id',"result":{}}';;
-    *'"turn/steer"'*) say '{"id":'$id',"result":{"turnId":"t1"}}';;
+    *'"turn/steer"'*) say '{"id":'$id',"result":{"turnId":"t1"}}'
+      case "$line" in *"inspect this"*) text m4 'Seen.'; note turn/completed '"turn":{"id":"t1","status":"completed","error":null}' ;; esac;;
     *'"turn/start"'*)
       say '{"method":"thread/tokenUsage/updated","params":{"threadId":"conv","turnId":"t0","tokenUsage":{"total":{"inputTokens":100,"cachedInputTokens":50,"outputTokens":20},"last":{"inputTokens":100,"cachedInputTokens":50,"outputTokens":20}}}}'
       say '{"id":'$id',"result":{"turn":{"id":"t1"}}}'
@@ -456,4 +457,65 @@ fn what_is_wrong_is_said_in_our_words() {
         assert!(said.contains(words) && !said.contains("a@b.c"), "{said}");
         fs::remove_file(daemon.home().join(file)).unwrap();
     }
+}
+
+#[test]
+fn send_now_passes_a_queued_screenshot_and_mention_to_the_running_turn() {
+    let mut daemon = Daemon::start();
+    let id = daemon.session("ask", "gpt-6.2");
+    let shot = daemon.work().join("shot.png");
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR composer";
+    fs::write(&shot, png).unwrap();
+    fs::write(daemon.work().join("note.txt"), "hello").unwrap();
+    call(
+        &mut daemon.socket,
+        "sessions.send",
+        json!({"session_id":id,"text":"wait"}),
+    );
+    daemon.wait(&id, &|events| {
+        of(events, "tool_call").iter().any(|c| c["call_id"] == "w1")
+    });
+    let queued = call(
+        &mut daemon.socket,
+        "sessions.send",
+        json!({"session_id":id,"text":"inspect this","delivery":"queue",
+        "attachments":[{"path":shot,"name":"shot.png","mime":"image/png","kind":"image"}],
+        "mentions":[{"kind":"file","path":"note.txt"}]}),
+    );
+    let promoted = call(
+        &mut daemon.socket,
+        "inbox.promote",
+        json!({"session_id":id,"id":queued["inbox_id"]}),
+    );
+    assert_eq!(promoted["delivery"], "steer");
+    let events = daemon.wait(&id, &|events| !of(events, "turn_finished").is_empty());
+    let added = daemon.sent("turn/steer");
+    assert_eq!(added["expectedTurnId"], "t1");
+    let text = added["input"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("inspect this") && text.contains("shot.png") && text.contains("note.txt")
+    );
+    assert_eq!(
+        added["input"][1]["url"],
+        format!("data:image/png;base64,{}", d1v_core::base64(png))
+    );
+    let messages: Vec<_> = of(&events, "message")
+        .into_iter()
+        .filter(|m| m["text"] == "inspect this")
+        .collect();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["attachments"][0]["name"], "shot.png");
+    assert_eq!(messages[0]["mentions"][0]["path"], "note.txt");
+    assert_eq!(
+        call(&mut daemon.socket, "inbox.list", json!({"session_id":id}))["items"],
+        json!([])
+    );
+    daemon.turn(&id, "another question", yes());
+    let input = daemon.sent("turn/start")["input"].to_string();
+    assert!(
+        input.contains("another question")
+            && !input.contains("inspect this")
+            && !input.contains("shot.png"),
+        "{input}"
+    );
 }

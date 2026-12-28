@@ -94,7 +94,7 @@ pub fn fork_note(source: &SessionInfo) -> EventBody {
 /// The system note at the end of a side question's seed.
 pub fn side_note(parent: &SessionInfo) -> EventBody {
     note(format!(
-        "This is a side conversation about session {} (\"{}\"): the conversation above is a copy of that session's history. The user is asking a quick question on the side; the original session does not see this conversation and is not interrupted. You may read files and run read-only commands, but do not change anything. Answer the question directly and briefly.",
+        "This is a side conversation about session {} (\"{}\"): the conversation above is a copy of that session's history. The user is asking a quick question on the side; the original session does not see this conversation and is not interrupted. You may read files and run read-only commands, but do not change anything. Answer the question directly and briefly. Only when the user explicitly asks to pass something to the main session, use send_to_parent with a concise, self-contained message for their review. Report whether it was delivered or queued.",
         parent.id,
         xml_attribute(&parent.title)
     ))
@@ -209,7 +209,7 @@ pub fn side_digest(parent: &SessionInfo, events: &[Event]) -> EventBody {
     let _ = asks;
 
     let mut out = format!(
-        "This is a side conversation about session {} (\"{}\"). The user is asking a quick question on the side; the original session does not see this conversation and is not interrupted. Answer directly and briefly, from the digest below first: it is the latest state of that session. Read files or run read-only commands only when the digest cannot answer. You may not change anything.\n\n<session-digest state=\"{}\">",
+        "This is a side conversation about session {} (\"{}\"). The user is asking a quick question on the side; the original session does not see this conversation and is not interrupted. Answer directly and briefly, from the digest below first: it is the latest state of that session. Read files or run read-only commands only when the digest cannot answer. You may not change anything. Only when the user explicitly asks to pass something to the main session, use send_to_parent with a concise, self-contained message for their review. Report whether it was delivered or queued.\n\n<session-digest state=\"{}\">",
         parent.id,
         xml_attribute(&parent.title),
         if running.is_some() { "working" } else { "idle" },

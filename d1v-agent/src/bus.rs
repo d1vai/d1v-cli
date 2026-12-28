@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use crate::history::xml_attribute;
 
 pub const SESSIONS_LIST_TOOL: &str = "sessions_list";
+pub(crate) const SEND_TO_PARENT_TOOL: &str = "send_to_parent";
 pub const SESSION_SEND_TOOL: &str = "session_send";
 pub const SESSION_READ_TOOL: &str = "session_read";
 /// Messages `session_read` returns by default, and at most.
@@ -123,7 +124,9 @@ pub(crate) fn unattended_sends(events: &[Event]) -> u32 {
                 call_id,
                 name,
                 arguments,
-            } if name == SESSION_SEND_TOOL && message_of(arguments).is_some() => {
+            } if matches!(name.as_str(), SESSION_SEND_TOOL | SEND_TO_PARENT_TOOL)
+                && message_of(arguments).is_some() =>
+            {
                 sends.insert((turn_id, call_id));
             }
             EventBody::ToolResult {
@@ -467,7 +470,7 @@ impl SessionBus {
         false
     }
 
-    fn send(&self, ctx: &ToolContext, arguments: &Value) -> ToolOutput {
+    fn send(&self, ctx: &ToolContext, arguments: &Value, to_parent: bool) -> ToolOutput {
         if ctx.agent_path.len() > 1 {
             return ToolOutput::error(
                 "Only a session's main agent can message other sessions; report to your parent instead.",
@@ -560,12 +563,16 @@ impl SessionBus {
                 wait.as_secs().max(1)
             ));
         }
-        let sender_title = self
-            .services
-            .store
-            .session(&ctx.session_id)
-            .ok()
-            .map(|session| session.title);
+        // The side title is derived from the private first question.
+        let sender_title = if to_parent {
+            Some("Side Chat".into())
+        } else {
+            self.services
+                .store
+                .session(&ctx.session_id)
+                .ok()
+                .map(|session| session.title)
+        };
         let source = MessageSource::Session {
             session_id: ctx.session_id.clone(),
             title: sender_title,
@@ -606,6 +613,9 @@ impl SessionBus {
             ),
         };
         detail["delivery"] = json!(delivery);
+        if to_parent {
+            return ToolOutput::ok(opening).with_detail(detail);
+        }
         let follow = if notify {
             format!(
                 " You will receive a <session-idle session=\"{to}\"> notice when it next ends a turn."
@@ -739,6 +749,77 @@ impl Tool for SessionsListTool {
     }
 }
 
+/// The only way a side conversation can initiate a message. The model never
+/// supplies a destination and a grant cannot carry over to another message.
+pub(crate) struct SendToParentTool(pub(crate) Arc<SessionBus>);
+
+#[async_trait]
+impl Tool for SendToParentTool {
+    fn descriptor(&self) -> ToolDescriptor {
+        ToolDescriptor {
+            name: SEND_TO_PARENT_TOOL.into(),
+            description: "When the user explicitly asks to forward something from this side chat to its main session, submit a short standalone message for one-time review. Only the approved text is sent. A busy main session queues it.".into(),
+            parameters: json!({
+                "type":"object", "properties":{"message":{"type":"string","minLength":1,"maxLength":1500}},
+                "required":["message"],"additionalProperties":false
+            }),
+            read_only: false,
+        }
+    }
+
+    async fn call(&self, ctx: &ToolContext, arguments: Value) -> ToolOutput {
+        use d1v_proto::{Approval, Decision};
+        let Some(message) = message_of(&arguments).filter(|s| {
+            s.chars().count() <= 1500 && arguments.as_object().is_some_and(|o| o.len() == 1)
+        }) else {
+            return ToolOutput::error("Provide only message (1–1500 characters).");
+        };
+        let store = &ctx.services.store;
+        let Ok(side) = store.session(&ctx.session_id) else {
+            return ToolOutput::error("Side chat unavailable.");
+        };
+        if ctx.agent_path != [MAIN_AGENT_PATH]
+            || side.parent_id.is_some()
+            || side.state == SessionState::Archived
+        {
+            return ToolOutput::denied("Only an active side chat can forward a message.");
+        }
+        let Some(parent) = side
+            .side_of
+            .and_then(|id| store.session(&id).ok())
+            .filter(|p| {
+                p.side_of.is_none() && p.parent_id.is_none() && p.state != SessionState::Archived
+            })
+        else {
+            return ToolOutput::error("No active main session for this side chat.");
+        };
+        let approval = Approval {
+            id: d1v_core::new_id("apr"),
+            call_id: String::new(),
+            tool: SEND_TO_PARENT_TOOL.into(),
+            summary: format!("Send to main session “{}”?", parent.title),
+            subject: message.clone(),
+            diff: None,
+            grant_pattern: None,
+            local_only: true,
+            unsandboxed: false,
+        };
+        let answer = tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => return ToolOutput::denied("Cancelled. Nothing sent."),
+            answer = ctx.services.approver.request_with_feedback(&ctx.session_id, &ctx.turn_id, &ctx.agent_path, approval) => answer,
+        };
+        if answer.decision != Decision::AllowOnce || ctx.cancel.is_cancelled() {
+            return ToolOutput::denied(format!(
+                "Not approved. Nothing sent. {}",
+                answer.feedback.unwrap_or_default()
+            ));
+        }
+        self.0
+            .send(ctx, &json!({"to":parent.id,"message":message}), true)
+    }
+}
+
 pub struct SessionSendTool {
     bus: Arc<SessionBus>,
 }
@@ -770,7 +851,7 @@ impl Tool for SessionSendTool {
     }
 
     async fn call(&self, ctx: &ToolContext, arguments: Value) -> ToolOutput {
-        self.bus.send(ctx, &arguments)
+        self.bus.send(ctx, &arguments, false)
     }
 }
 
@@ -1435,6 +1516,54 @@ mod tests {
             turn_id: "t".into(),
             text: text.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn side_handoff_requires_one_time_consent_and_never_accepts_a_recipient() {
+        use crate::testing::FixedApprover;
+        use d1v_proto::Decision;
+        let bed = Bed::new();
+        let parent = bed.session("Main", SessionState::Running);
+        let from = side(&bed, &parent);
+        let mut ctx = bed.ctx(&from);
+        ctx.preset = PermissionPreset::ReadOnly;
+        ctx.may_write = false;
+        let tool = SendToParentTool(bed.bus.clone());
+        let message = json!({"message":"Show reset time on hover"});
+        for decision in [
+            Decision::Reject,
+            Decision::Unavailable,
+            Decision::Cancelled,
+            Decision::AllowAlways,
+        ] {
+            ctx.services.approver = Arc::new(FixedApprover(decision));
+            assert_eq!(
+                tool.call(&ctx, message.clone()).await.status,
+                ToolStatus::Denied
+            );
+        }
+        ctx.services.approver = Arc::new(FixedApprover(Decision::AllowOnce));
+        for invalid in [
+            json!({"message":"forward","to":bed.me()}),
+            json!({"message":" "}),
+            json!({"message":"x".repeat(1501)}),
+        ] {
+            assert_eq!(tool.call(&ctx, invalid).await.status, ToolStatus::Error);
+        }
+        assert!(bed.wakes().is_empty());
+        let out = tool.call(&ctx, message.clone()).await;
+        assert_eq!(out.detail.unwrap()["delivery"], "queued");
+        assert_eq!(bed.wakes(), [parent.clone()]);
+        let inbox = bed.inbox(&parent);
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].text, "Show reset time on hover");
+        assert_eq!(inbox[0].delivery, Delivery::Queue);
+        assert!(
+            matches!(&inbox[0].source,MessageSource::Session{session_id,title: Some(title)} if session_id == &from && title == "Side Chat")
+        );
+        ctx.cancel.cancel();
+        assert_eq!(tool.call(&ctx, message).await.status, ToolStatus::Denied);
+        assert!(bed.wakes().is_empty());
     }
 
     #[tokio::test]

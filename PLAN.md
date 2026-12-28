@@ -1,3 +1,21 @@
+# Send now with attachments
+
+- Goal: deliver a promoted screenshot to the current Codex turn.
+- Background: the whole-agent adapter takes the item then requeues it when extras exist.
+- Validators: @session-runtime-qa and @docs-adoption-qa
+- [x] Verify queue promotion with pictures and mentions, transcript, and resume.
+  - The daemon test reproduced requeueing before the fix. Afterward the fake Codex
+    received one turn/steer with the original image bytes, text and file mention.
+    The inbox emptied and resume did not repeat it. Workspace: 1098 passed, 4 ignored.
+
+# Side chat handoff
+
+- Goal: let /btw forward a reviewed message to its main session.
+- Background: read-only side chats lack any route back to the parent.
+- Validators: @session-runtime-qa and @docs-adoption-qa
+- [x] Verify parent-only delivery, approval, isolation, and MCP discovery.
+  - MCP integration verified one-time confirmation and session attribution. Unit tests verified rejection, cancellation, target restrictions and queued delivery. Workspace passed.
+
 # Provider quota reset times
 
 - Goal: report provider-supplied reset times through the existing local and remote usage RPC.
@@ -731,7 +749,6 @@ The additive `hello.methods` field and dispatch checks are documented in `docs/l
 Show installed CodeBuddy in usage.list with an honest unavailable status and a terminal
 sign-in action. Verify usage JSON, terminal command shapes, and native macOS build.
 - [x] Add installed-provider row without querying an unsupported quota service. Verified with the isolated release daemon and both usage parser tests.
-- [ ] Verify available states and the terminal sign-in handoff. Isolated release daemon returned 10 CodeBuddy choices including Default and surfaced the sign-in error for a real message. Vendor CLI 2.191.3 opened its interactive setup. Account authorization and a successful live model reply remain pending.
 
 ## CodeBuddy after authorization
 
