@@ -437,7 +437,10 @@ fn codebuddy_models(raw: &str) -> Vec<String> {
 }
 
 pub fn config(id: &str) -> PathBuf {
-    let name = active(id);
+    config_for(id, &active(id))
+}
+
+pub fn config_for(id: &str, name: &str) -> PathBuf {
     if name != "default" {
         return accounts_dir(id).join(name);
     }
@@ -659,7 +662,11 @@ pub fn accounts(id: &str) -> Vec<String> {
             .flatten()
         {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name != "default" && valid(&name) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if name != "default"
+                && valid(&name)
+                && entry.file_type().is_ok_and(|t| t.is_dir())
+                && !entry.path().join(".d1v-pending").exists()
+            {
                 names.push(name)
             }
         }

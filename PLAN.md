@@ -1,12 +1,9 @@
-# Provider quota reset times
-
-- Goal: report provider-supplied reset times through the existing local and remote usage RPC.
-- Background: quota values are already available to paired clients through `usage.list`.
-- Validators: @api-backend-qa (provider fixtures and the remote method policy).
-- [x] Preserve valid reset timestamps and omit missing or malformed values.
-  - Evidence: all 13 usage tests passed, including Codex Unix seconds, Claude RFC3339
-    and missing dates. The serial workspace run passed with the timing test run
-    separately. The remote method policy still grants only the existing view access.
+# Paired mobile sessions and quotas
+Goal: let phones fork a reachable session, inspect account limits and select an existing Codex or Claude account.
+Background: paired clients currently cannot fork or switch and usage lists only the active account.
+Validators: @api-backend-qa remote relay and access policy, provider fixtures, workspace tests.
+- [x] Verified view/control separation, full-access sources, account snapshots and release build.
+  - cargo test --workspace passed. The additional relay test verified a fork, inherited permissions and rejected an unknown account. Isolated socket smoke on 0.1.57 selected existing Codex and Claude accounts, returned active and alternate rows, and rejected unknown and pending names.
 
 # Agent comparison benchmark
 

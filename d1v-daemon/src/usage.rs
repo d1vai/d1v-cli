@@ -1,6 +1,6 @@
 //! Credentials and raw provider responses never cross the daemon boundary.
 use crate::acp_agents::Offer;
-use crate::local_agents::{AGENTS, accounts, active, binary, command, config, read};
+use crate::local_agents::{AGENTS, accounts, active, binary, command, config_for, read};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
@@ -121,11 +121,14 @@ fn token(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
 
-fn credentials(id: &str, home: &Path) -> Vec<Login> {
+fn credentials(id: &str, home: &Path, account: &str) -> Vec<Login> {
     if id == "opencode" {
         return go_credentials(home);
     }
-    credential(id, home).map(Login::from).into_iter().collect()
+    credential(id, home, account)
+        .map(Login::from)
+        .into_iter()
+        .collect()
 }
 
 fn opencode_data(home: &Path) -> PathBuf {
@@ -153,30 +156,46 @@ fn go_credentials(home: &Path) -> Vec<Login> {
         .collect()
 }
 
-fn credential(id: &str, home: &Path) -> Option<String> {
+#[cfg(target_os = "macos")]
+fn claude_keychain_service(directory: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+
+    let service = "Claude Code-credentials";
+    match directory.filter(|path| !path.is_empty()) {
+        Some(path) => {
+            let hash = format!("{:x}", Sha256::digest(path));
+            format!("{service}-{}", &hash[..8])
+        }
+        None => service.into(),
+    }
+}
+
+fn credential(id: &str, home: &Path, account: &str) -> Option<String> {
     match id {
-        "codex" => token(&read(config(id).join("auth.json"))["tokens"]["access_token"]),
+        "codex" => {
+            token(&read(config_for(id, account).join("auth.json"))["tokens"]["access_token"])
+        }
         "claude" => {
-            let auth = read(config(id).join(".credentials.json"));
+            let auth = read(config_for(id, account).join(".credentials.json"));
             let key = token(&auth["claudeAiOauth"]["accessToken"]).or_else(|| {
-                if active(id) == "default" {
+                if account == "default" {
                     env("CLAUDE_CODE_OAUTH_TOKEN")
                 } else {
                     None
                 }
             });
             #[cfg(target_os = "macos")]
-            if active(id) == "default"
-                && key.is_none()
-                && std::env::var_os("CLAUDE_CONFIG_DIR").is_none()
-            {
+            if key.is_none() {
+                let directory = if account == "default" {
+                    std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+                        .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR"))
+                } else {
+                    Some(config_for(id, account).into_os_string())
+                };
+                let service =
+                    claude_keychain_service(directory.as_deref().and_then(|dir| dir.to_str()));
                 let out = std::process::Command::new("/usr/bin/security")
-                    .args([
-                        "find-generic-password",
-                        "-s",
-                        "Claude Code-credentials",
-                        "-w",
-                    ])
+                    .args(["find-generic-password", "-s", &service, "-w"])
                     .output()
                     .ok()?;
                 let data: Value = serde_json::from_slice(&out.stdout).ok()?;
@@ -327,12 +346,12 @@ impl Answer {
 }
 
 /// [`ask`], asking no more often than it helps: a passing failure keeps the last numbers.
-async fn fetch(id: &'static str, name: &str) -> Value {
-    let key = format!("{id}/{}", active(id));
+async fn fetch(id: &'static str, name: &str, account: &str) -> Value {
+    let key = format!("{id}/{account}");
     if let Some(row) = ANSWERS.lock().unwrap().get(&key).and_then(Answer::ready) {
         return row;
     }
-    let (row, wait) = ask(id, name).await;
+    let (row, wait) = ask(id, name, account).await;
     let mut answers = ANSWERS.lock().unwrap();
     let status = row["status"].as_str().unwrap_or_default().to_owned();
     let last = answers.remove(&key);
@@ -362,13 +381,13 @@ async fn fetch(id: &'static str, name: &str) -> Value {
 
 /// Codex: from its login file, which is quick; otherwise it is asked itself. It also knows a
 /// login kept in the keychain, and renews one that has expired.
-async fn codex() -> Value {
-    let mut row = fetch("codex", AGENTS[0].1).await;
+async fn codex(account: &str) -> Value {
+    let mut row = fetch("codex", AGENTS[0].1, account).await;
     if matches!(
         row["status"].as_str(),
         Some("no_credentials" | "denied" | "unavailable")
     ) && let Some(bin) = binary("codex")
-        && let Some((status, items)) = codex_limits(&bin).await
+        && let Some((status, items)) = codex_limits(&bin, account).await
         // Numbers from before are better than none.
         && (!items.is_empty() || row["windows"] == json!([]))
     {
@@ -380,10 +399,14 @@ async fn codex() -> Value {
 
 /// Asks `codex app-server` each of `requests`, and gives its answers in the same order. It
 /// knows the login wherever it is kept and renews one that has expired.
-async fn ask_codex(bin: &Path, requests: [(&str, Value); 2]) -> Option<[Value; 2]> {
+async fn ask_codex(bin: &Path, account: &str, requests: [(&str, Value); 2]) -> Option<[Value; 2]> {
     let mut command = crate::local_agents::command(bin);
-    if active("codex") != "default" {
-        command.env("CODEX_HOME", config("codex"));
+    if account != "default" {
+        command
+            .env("CODEX_HOME", config_for("codex", account))
+            .env_remove("OPENAI_API_KEY")
+            .env_remove("CODEX_API_KEY")
+            .env_remove("CODEX_SQLITE_HOME");
     }
     let mut child = command
         .arg("app-server")
@@ -428,9 +451,10 @@ async fn ask_codex(bin: &Path, requests: [(&str, Value); 2]) -> Option<[Value; 2
         .ok()?
 }
 
-async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
+async fn codex_limits(bin: &Path, account: &str) -> Option<(&'static str, Vec<Value>)> {
     let [account, limits] = ask_codex(
         bin,
+        account,
         [
             ("account/read", json!({"refreshToken":false})),
             ("account/rateLimits/read", Value::Null),
@@ -446,6 +470,7 @@ async fn codex_limits(bin: &Path) -> Option<(&'static str, Vec<Value>)> {
 pub(crate) async fn codex_models(bin: &Path) -> Option<Vec<(String, Option<String>)>> {
     let [account, list] = ask_codex(
         bin,
+        &active("codex"),
         [
             ("account/read", json!({"refreshToken":false})),
             ("model/list", json!({"limit":100})),
@@ -471,16 +496,24 @@ pub(crate) async fn codex_models(bin: &Path) -> Option<Vec<(String, Option<Strin
 /// Claude Code without a subscription login here can still answer: with an API key, another
 /// provider's address and token (from its settings or the environment), or a login only it can
 /// read. Only whether these are set is looked at.
-async fn claude_works(bin: &Path) -> bool {
-    let dir = config("claude");
+async fn claude_works(bin: &Path, account: &str) -> bool {
+    let dir = config_for("claude", account);
     if claude_key(&read(dir.join("settings.json")), |name| {
-        std::env::var_os(name).is_some()
+        account == "default" && std::env::var_os(name).is_some()
     }) {
         return true;
     }
     let mut command = crate::local_agents::command(bin);
-    if active("claude") != "default" {
+    if account != "default" {
         command.env("CLAUDE_CONFIG_DIR", dir);
+        for name in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        ] {
+            command.env_remove(name);
+        }
     }
     let output = command
         .args(["auth", "status"])
@@ -530,9 +563,9 @@ fn codex_status(account: &Value, limits: &Value) -> (&'static str, Vec<Value>) {
 }
 
 /// The agent's usage, and how long to wait when its provider refused for being asked too often.
-async fn ask(id: &'static str, name: &str) -> (Value, Option<Duration>) {
+async fn ask(id: &'static str, name: &str, account: &str) -> (Value, Option<Duration>) {
     let mut wait = None;
-    let mut row = json!({"id":id,"name":name,"status":"unavailable","windows":[],"account":active(id),"accounts":accounts(id)});
+    let mut row = json!({"id":id,"name":name,"status":"unavailable","windows":[],"account":account,"accounts":["default"]});
     if id == "copilot"
         && let Some(bin) = binary(id)
         && let Some(data) = crate::acp::copilot_info(&bin, "account.getQuota").await
@@ -544,17 +577,19 @@ async fn ask(id: &'static str, name: &str) -> (Value, Option<Duration>) {
         }
         return (row, None);
     }
+    let credential_account = account.to_owned();
     let Ok(Ok(Some(logins))) = tokio::time::timeout(
         Duration::from_secs(4),
         tokio::task::spawn_blocking(move || {
-            Some(credentials(id, &d1v_core::home_dir()?)).filter(|l| !l.is_empty())
+            Some(credentials(id, &d1v_core::home_dir()?, &credential_account))
+                .filter(|l| !l.is_empty())
         }),
     )
     .await
     else {
         row["status"] = json!(match binary(id) {
             None => "not_installed",
-            Some(bin) if id == "claude" && claude_works(&bin).await => "signed_in",
+            Some(bin) if id == "claude" && claude_works(&bin, account).await => "signed_in",
             Some(_) => "no_credentials",
         });
         return (row, None);
@@ -602,7 +637,7 @@ async fn ask(id: &'static str, name: &str) -> (Value, Option<Duration>) {
 /// OpenCode: the Go plan's limits when there is one, otherwise what it is signed in to; and in
 /// both cases what it used here.
 async fn opencode() -> Value {
-    let mut row = fetch("opencode", AGENTS[3].1).await;
+    let mut row = fetch("opencode", AGENTS[3].1, "default").await;
     if row["status"] == "not_installed" {
         return row;
     }
@@ -860,11 +895,45 @@ fn antigravity_windows(answer: &Value) -> Vec<Value> {
     windows
 }
 
-pub async fn list() -> Value {
+async fn account_usage(id: &'static str, name: &str, include_accounts: bool) -> Value {
+    use futures_util::{StreamExt, stream};
+
+    let selected = active(id);
+    let mut names = accounts(id);
+    names[1..].sort();
+    let read = |account: String| async move {
+        if id == "codex" {
+            codex(&account).await
+        } else {
+            fetch(id, name, &account).await
+        }
+    };
+    let (mut row, usage) = tokio::join!(read(selected.clone()), async {
+        if !include_accounts || names.len() < 2 {
+            return Vec::new();
+        }
+        let others: Vec<_> = names
+            .iter()
+            .filter(|name| **name != selected)
+            .cloned()
+            .collect();
+        stream::iter(others.into_iter().map(read))
+            .buffered(4)
+            .collect()
+            .await
+    });
+    if !usage.is_empty() {
+        row["account_usage"] = json!(usage);
+    }
+    row["accounts"] = json!(names);
+    row
+}
+
+pub async fn list(include_accounts: bool) -> Value {
     let (a, b, c, d, e, f, g, h, i) = tokio::join!(
-        codex(),
-        fetch("claude", AGENTS[1].1),
-        fetch("copilot", AGENTS[2].1),
+        account_usage("codex", AGENTS[0].1, include_accounts),
+        account_usage("claude", AGENTS[1].1, include_accounts),
+        fetch("copilot", AGENTS[2].1, "default"),
         opencode(),
         codebuddy(),
         antigravity(),

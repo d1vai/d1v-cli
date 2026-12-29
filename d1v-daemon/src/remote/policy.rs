@@ -37,6 +37,8 @@ pub fn minimum(method: &str) -> Option<RemoteAccess> {
         | methods::SESSIONS_UPDATE
         | methods::SESSIONS_ARCHIVE
         | methods::SESSIONS_COMPACT
+        | methods::SESSIONS_FORK
+        | methods::ACCOUNT_SWITCH
         | methods::SESSIONS_SIDE
         | methods::APPROVALS_RESPOND
         | methods::INBOX_CANCEL
@@ -149,7 +151,10 @@ pub fn admit(
                 }
             }
         }
-        methods::SESSIONS_INTERRUPT | methods::SESSIONS_ARCHIVE | methods::SESSIONS_COMPACT => {
+        methods::SESSIONS_FORK
+        | methods::SESSIONS_INTERRUPT
+        | methods::SESSIONS_ARCHIVE
+        | methods::SESSIONS_COMPACT => {
             in_reach(&read::<SessionRef>(&params)?.session_id)?;
         }
         methods::SESSIONS_SIDE => {

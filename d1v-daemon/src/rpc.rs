@@ -783,7 +783,9 @@ impl Rpc {
                 }
                 reply(crate::local_agents::switch(params)?)
             }
-            methods::USAGE_LIST => reply(crate::usage::list().await),
+            methods::USAGE_LIST => {
+                reply(crate::usage::list(params["include_accounts"].as_bool() == Some(true)).await)
+            }
             methods::MODELS_LIST => {
                 let params: ModelsListParams = parse(params)?;
                 let list = self.models.list(params.cwd.as_deref());
