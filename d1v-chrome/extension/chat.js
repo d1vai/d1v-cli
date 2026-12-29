@@ -267,7 +267,12 @@ export function createChat({ ask, go, getState, allow, inTab }) {
         await ask({ type: 'sitesChanged' });
       }
       if (!chat.sessionId) {
-        const { session } = await request('create', chat.choice || {});
+        // Started on a tab another session brought in, the chat keeps its permissions.
+        const origin = tab ? await ask({ type: 'tabOrigin', tabId: tab.id }) : null;
+        const { session } = await request('create', {
+          ...(chat.choice || {}),
+          ...(origin?.sessionId ? { from: origin.sessionId } : {}),
+        });
         reset(session.id);
         chat.session = session;
         await load(session.id);

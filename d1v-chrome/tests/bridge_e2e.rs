@@ -717,6 +717,76 @@ async fn panel(
     }
 }
 
+/// The preset of the chat the panel's `create` made.
+async fn preset_of(client: &mut Client, created: &Value) -> Value {
+    let id = created["result"]["session"]["id"].clone();
+    client
+        .call("sessions.get", json!({"session_id": id}))
+        .await
+        .unwrap()["session"]["preset"]
+        .clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panel_chat_takes_over_the_preset_of_the_session_that_brought_the_tab() {
+    let mut fx = fixture(vec![
+        tool_reply("chrome_tabs_list", json!({})),
+        text_reply("Done."),
+    ])
+    .await;
+    let mut ext = FakeExtension::start(&fx.daemon.paths.endpoint(), answer_tabs_list());
+    ext.send(json!({"type": "hello", "browser": "Google Chrome", "install_id": "one"}))
+        .await;
+    ext.daemon_state("connected").await;
+    let mut notes = Vec::new();
+
+    let origin = fx
+        .client
+        .call(
+            "sessions.create",
+            json!({"cwd": fx.project.path(), "preset": "full_access", "model": "fake-model", "provider": "fake"}),
+        )
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let create = |from: &str| json!({"model": "fake-model", "provider": "fake", "from": from});
+
+    // A session that never used the browser gives nothing away.
+    let early = panel(&mut ext, &mut notes, 1, "create", create(&origin)).await;
+    assert_eq!(preset_of(&mut fx.client, &early).await, "ask", "{early}");
+
+    fx.client
+        .call(
+            "events.subscribe",
+            json!({"session_id": origin, "after_seq": 0}),
+        )
+        .await
+        .unwrap();
+    fx.client
+        .call(
+            "sessions.send",
+            json!({"session_id": origin, "text": "list my tabs"}),
+        )
+        .await
+        .unwrap();
+    fx.client.event("turn_finished").await;
+
+    let taken = panel(&mut ext, &mut notes, 2, "create", create(&origin)).await;
+    assert_eq!(
+        preset_of(&mut fx.client, &taken).await,
+        "full_access",
+        "{taken}"
+    );
+    let unknown = panel(&mut ext, &mut notes, 3, "create", create("no-such-session")).await;
+    assert_eq!(
+        preset_of(&mut fx.client, &unknown).await,
+        "ask",
+        "{unknown}"
+    );
+}
+
 /// Reads until a notification about an event of `kind`, looking at the kept ones first.
 async fn panel_event(ext: &mut FakeExtension, notes: &mut Vec<Value>, kind: &str) -> Value {
     let wanted = |m: &Value| {

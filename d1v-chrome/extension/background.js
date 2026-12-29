@@ -422,6 +422,9 @@ async function onPanel(message) {
       changed();
       break;
     }
+    case 'tabOrigin':
+      await Groups.load();
+      return { sessionId: Groups.sessionOfTab(message.tabId) };
     case 'chat':
       return chatRequest(String(message.method || ''), message.params);
     case 'approvalTarget':

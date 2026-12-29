@@ -5,6 +5,10 @@
 //! fields, and the bridge builds the daemon request itself, so nothing else (another
 //! method, a folder, a permission preset) can be chosen from the browser. A session is
 //! the panel's own when it works in the panel's folder.
+//!
+//! A new chat asks before acting, unless it starts on a tab that another session brought
+//! into the browser: then it takes over that session's preset. The browser only names
+//! the session; the bridge accepts one it has served and reads the preset itself.
 
 use std::{
     path::{Path, PathBuf},
@@ -162,6 +166,9 @@ struct Target {
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// The session that brought in the tab the first message shares.
+    #[serde(default)]
+    from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -327,13 +334,14 @@ async fn handle(
         "create" => {
             let target: Target = parse(params)?;
             create_dir(&shared.config.panel_dir)?;
+            let preset = preset(conn, shared, target.from.as_deref()).await;
             let session = daemon(
                 conn,
                 methods::SESSIONS_CREATE,
-                // Always asks before acting, and reads no configuration from the folder.
+                // Reads no configuration from the folder.
                 json!({
                     "cwd": dir,
-                    "preset": "ask",
+                    "preset": preset,
                     "bare": true,
                     "provider": target.provider,
                     "model": target.model,
@@ -470,6 +478,21 @@ async fn handle(
             Ok(json!({}))
         }
         _ => Err(refuse("not_allowed", "this method is not available")),
+    }
+}
+
+/// The permission preset of a new chat: that of `from` when it has used this browser and
+/// is still there, else `ask`.
+async fn preset(conn: &DaemonConn, shared: &Shared, from: Option<&str>) -> Value {
+    let ask = json!("ask");
+    let Some(from) = from.filter(|id| shared.drivers.lock().unwrap().contains(*id)) else {
+        return ask;
+    };
+    match daemon(conn, methods::SESSIONS_GET, json!({"session_id": from})).await {
+        Ok(got) if got["session"]["state"] != "archived" => Some(got["session"]["preset"].clone())
+            .filter(Value::is_string)
+            .unwrap_or(ask),
+        _ => ask,
     }
 }
 
