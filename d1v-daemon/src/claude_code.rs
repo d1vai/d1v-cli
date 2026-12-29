@@ -39,6 +39,7 @@ pub fn serve(command: &mut Command, launch: &Launch) -> Box<dyn Dialect> {
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
         ] {
             command.env_remove(name);
         }

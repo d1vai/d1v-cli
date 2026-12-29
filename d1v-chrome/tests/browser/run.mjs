@@ -112,6 +112,71 @@ test('find matches text, labels and placeholders', async () => {
   assert(/No visible element/.test(body(await ok('chrome_find', { query: 'hidden text' }))), 'hidden elements are not found');
 });
 
+test('guide: shared tab, live highlight, trusted click, fresh text, Esc and cleanup', async () => {
+  const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+  const args = { tab_id: tabId, ref, caption: 'Click <Press me>', timeout_ms: 30000 };
+  await refused('chrome_guide', { ...args, tab_id: -1 }, /not shared/);
+  await refused('chrome_guide', { ...args, ref: 'e99999' }, /fresh refs/);
+  await refused('chrome_guide', { ...args, expect_text: 'Small fixture' }, /already visible/);
+  await refused('chrome_batch', { actions: [{ tool: 'chrome_guide', arguments: args }] }, /not allowed/);
+  const { cdp } = env;
+  const page = (await cdp.targets()).find((t) => t.url === site.url('/small'));
+  const session = await cdp.attach(page.targetId);
+  const evaluate = (expression) => cdp.evaluate(session, expression);
+  const overlay = () => worker(`chrome.scripting.executeScript({ target: { tabId: ${tabId} }, func: () => {
+    const root = chrome.dom.openOrClosedShadowRoot(document.documentElement.lastElementChild);
+    return root && { caption: root.textContent, top: root.firstChild.getBoundingClientRect().top };
+  }}).then((r) => r[0].result)`);
+  const click = async () => {
+    const { x, y } = await evaluate('document.getElementById("go").getBoundingClientRect().toJSON()');
+    for (const type of ['mousePressed', 'mouseReleased']) {
+      await cdp.send('Input.dispatchMouseEvent', { type, x: x + 6, y: y + 6, button: 'left', clickCount: 1 }, session);
+    }
+  };
+  const start = await evaluate('window.clicks');
+  const pending = call('chrome_guide', { ...args, expect_text: 'clicked:' + (start + 2) });
+  const shown = await L.until('guide', overlay, { timeout: 4000 });
+  assert(shown.caption.includes(args.caption), 'literal caption', shown);
+  assert(await evaluate('window.clicks') === start, 'no automatic click');
+  await evaluate('scrollBy(0, 30)');
+  await L.until('guide to follow scroll', async () => (await overlay())?.top === shown.top - 30);
+  await evaluate('document.getElementById("go").click()');
+  await L.sleep(100);
+  assert(await overlay(), 'synthetic click ignored');
+  await click();
+  const result = await pending;
+  assert(result.status === 'ok' && body(result).includes('status=verified'), 'verified', result);
+  assert(!await overlay(), 'removed on success');
+  // A drawn control has no ref. Its guide is tied to the screenshot pixels.
+  await evaluate(`(() => { const c=document.createElement('canvas'); c.id='guideCanvas'; c.width=140; c.height=60;
+    c.style.cssText='position:fixed;left:100px;top:100px;width:140px;height:60px';
+    const g=c.getContext('2d');g.fillStyle='#1680ff';g.fillRect(0,0,140,60);
+    c.onclick=()=>{document.getElementById('out').textContent='canvas done'};document.body.append(c); })()`);
+  const rectArgs = {tab_id: tabId, rect:[100,100,140,60], caption:'Click canvas', expect_text:'canvas done', timeout_ms:30000};
+  await refused('chrome_guide', rectArgs, /fresh chrome_screenshot/);
+  await ok('chrome_screenshot', {tab_id:tabId});
+  const visual = call('chrome_guide', rectArgs);
+  await L.until('canvas guide', overlay);
+  for (const type of ['mousePressed','mouseReleased']) await cdp.send('Input.dispatchMouseEvent', {type,x:130,y:130,button:'left',clickCount:1}, session);
+  assert(body(await visual).includes('status=verified'), 'canvas clicked and verified');
+  await evaluate(`document.getElementById('out').textContent='';`);
+  await ok('chrome_screenshot', {tab_id:tabId});
+  await evaluate(`(()=>{const g=document.getElementById('guideCanvas').getContext('2d');g.fillStyle='#000';g.fillRect(0,0,140,60)})()`);
+  await refused('chrome_guide', rectArgs, /target changed/);
+  await evaluate(`document.getElementById('guideCanvas').remove()`);
+  const clicked = call('chrome_guide', args);
+  await L.until('second guide', overlay);
+  await click();
+  assert(body(await clicked).includes('status=clicked'), 'no expected text');
+  const cancelled = refused('chrome_guide', args, /status=cancelled/);
+  await L.until('third guide', overlay);
+  await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape' }, session);
+  await cancelled;
+  await refused('chrome_guide', { ...args, timeout_ms: 150 }, /status=timeout/);
+  assert(!await overlay(), 'removed on timeout');
+  await cdp.send('Target.detachFromTarget', { sessionId: session });
+});
+
 test('click by ref and by coordinates (trusted CDP input)', async () => {
   const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
   const before = Number(await js('window.clicks'));
@@ -503,6 +568,53 @@ test('real side panel: toolbar click opens it; it renders', async () => {
   await L.until('the side panel to render', () => env.cdp.evaluate(session, `!!document.getElementById('prompt') && !document.getElementById('prompt').disabled`));
   await env.cdp.send('Target.closeTarget', { targetId: target.targetId }).catch(() => {});
   await env.cdp.send('Target.detachFromTarget', { sessionId: session }).catch(() => {});
+});
+
+test('select: exact option, events, disabled and ambiguous controls', async () => {
+  await ok('chrome_navigate', { url: site.url('/small') });
+  await js(`document.body.insertAdjacentHTML('beforeend', \`<label for="seat">Seat</label><select id="seat"><option value="">Choose</option><option value="aisle">Aisle</option><option value="window">Window</option><option value="hidden" hidden>Hidden</option><option value="disabled" disabled>Unavailable</option><option value="duplicate1">Duplicate</option><option value="duplicate2">Duplicate</option></select><label for="blocked">Blocked</label><select id="blocked" disabled><option>One</option></select><label for="multi">Multi</label><select id="multi" multiple><option>One</option></select>\`); window.optionEvents=[]; document.querySelector('#seat').addEventListener('input',e=>optionEvents.push([e.type,e.isTrusted])); document.querySelector('#seat').addEventListener('change',e=>optionEvents.push([e.type,e.isTrusted])); true`);
+  const outline = body(await ok('chrome_read_page'));
+  assert(outline.includes('options "Choose", "Aisle", "Window"'), 'visible options listed', outline);
+  assert(!outline.includes('"Hidden"'), 'hidden option not listed', outline);
+  const seat = outline.match(/combobox "Seat" \[ref=(e\d+)\]/)[1];
+  const blocked = outline.match(/combobox "Blocked" \[ref=(e\d+)\]/)[1];
+  const multi = outline.match(/listbox "Multi" \[ref=(e\d+)\]/)[1];
+  await refused('chrome_type', { ref: seat, text: 'Duplicate' }, /Ambiguous option/);
+  await refused('chrome_type', { ref: seat, text: 'Unavailable' }, /hidden or disabled/);
+  await refused('chrome_type', { ref: seat, text: 'Hidden' }, /hidden or disabled/);
+  await refused('chrome_type', { ref: seat, text: 'Missing' }, /No option matches/);
+  await refused('chrome_type', { ref: blocked, text: 'One' }, /hidden or disabled/);
+  await refused('chrome_type', { ref: multi, text: 'One' }, /Multiple-select/);
+  const named = await ok('chrome_batch', { tab_id: tabId, actions: [['Seat', 'Window']] });
+  assert(/Selected "Window" \(value "window"\)/.test(named.output), 'selected actual value', named.output);
+  const state = JSON.parse(await js(`JSON.stringify({value:document.querySelector('#seat').value,events:optionEvents})`));
+  assert(state.value === 'window' && JSON.stringify(state.events) === JSON.stringify([['input',false],['change',false]]), 'events and readback', state);
+  await ok('chrome_type', { ref: seat, text: 'aisle' });
+  assert(await js(`document.querySelector('#seat').value`) === 'aisle', 'exact value selection');
+  await js(`document.querySelector('#seat').remove(); true`);
+  await refused('chrome_type', { ref: seat, text: 'Window' }, /no longer on the page/);
+});
+
+test('batch: unique exact names, dynamic controls and mixed refs', async () => {
+  await ok('chrome_navigate', { url: site.url('/small') });
+  const ref = body(await ok('chrome_find', { query: 'Press me' })).match(/ref=(e\d+)/)[1];
+  const batch = (actions) => ({ tab_id: tabId, actions });
+  await refused('chrome_batch', batch(['Press']), /No visible control/);
+  await refused('chrome_batch', batch(['Search']), /text fields/);
+  await refused('chrome_batch', batch([['Press me', 'oops']]), /text fields/);
+  await refused('chrome_batch', batch([['Password', 'secret']]), /password/i);
+  await js(`document.getElementById("later").insertAdjacentHTML("afterend",
+    '<button id="copy">Press me</button><button id="save" disabled>Save draft</button>'); true`);
+  await refused('chrome_batch', batch(['Press me', 'Go']), /Ambiguous control name[\s\S]*1 action\(s\) not run/);
+  await refused('chrome_batch', batch(['Save draft']), /disabled/);
+  assert(Number(await js('window.clicks')) === 0, 'no accidental clicks');
+  await js(`document.getElementById("copy").hidden = true;
+    document.getElementById("go").addEventListener("click", () => document.getElementById("save").disabled = false);
+    document.getElementById("save").onclick = () => document.body.dataset.saved = document.getElementById("q").value;
+    true`);
+  await ok('chrome_batch', { ...batch([['Search', 32], ['Press me'], 'Save draft', { tool: 'chrome_click', arguments: { ref } }]), checks: ['Search is 32; the enabled draft is ready.'] });
+  assert(await js('document.body.dataset.saved') === '32', 'filled by exact name');
+  assert(Number(await js('window.clicks')) === 2, 'named and ref clicks');
 });
 
 test('batch: several actions in one call; stops at the first failure', async () => {

@@ -850,13 +850,14 @@ impl Process {
     fn start(kind: Kind, bin: &Path, launch: &Launch) -> std::result::Result<Self, LlmError> {
         let failed = || kind.failed();
         let preset = launch.preset;
-        let mut command = command(bin);
+        let mut command = if kind == Kind::ZCode {
+            crate::zcode::command(bin).ok_or_else(failed)?
+        } else {
+            command(bin)
+        };
         // What speaks a protocol of its own is translated; the rest serve the shared one.
         let bridge: Option<Box<dyn Dialect>> = match kind {
-            Kind::ZCode => {
-                crate::zcode::serve(&mut command, bin);
-                Some(Box::<crate::zcode::Bridge>::default())
-            }
+            Kind::ZCode => Some(Box::<crate::zcode::Bridge>::default()),
             Kind::Claude => Some(crate::claude_code::serve(&mut command, launch)),
             Kind::Codex => Some(crate::codex::serve(&mut command, launch)),
             Kind::Copilot => Some(crate::copilot::serve(&mut command, launch)),

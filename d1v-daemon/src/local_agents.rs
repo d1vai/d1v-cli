@@ -181,7 +181,7 @@ pub fn command_dir(id: &str) -> Option<PathBuf> {
 
 /// Where Node version managers and other package managers put commands. A daemon started from
 /// Finder does not get them on PATH, so an installed agent would look missing.
-fn node_dirs(home: &Path) -> Vec<PathBuf> {
+pub(crate) fn node_dirs(home: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = [
         ".volta/bin",
         ".bun/bin",

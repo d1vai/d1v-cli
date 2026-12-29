@@ -36,8 +36,7 @@ function connect() {
     if (message.type === 'chat') {
       chat.notify(message.method, message.params);
     } else if (message.type === 'state') {
-      state = message.state;
-      render();
+      applyState(message.state);
     }
   });
   port.onDisconnect.addListener(() => {
@@ -49,12 +48,17 @@ function connect() {
   port.postMessage({ type: 'sync' });
 }
 
+function applyState(next) {
+  if (next.connectionId !== state?.connectionId || next.bridge !== 'connected' || next.daemon !== 'connected') {
+    chat.disconnected();
+  }
+  state = next;
+  render();
+}
+
 async function ask(message) {
   const reply = await chrome.runtime.sendMessage(message);
-  if (reply && reply.state) {
-    state = reply.state;
-    render();
-  }
+  if (reply?.state) applyState(reply.state);
   return reply;
 }
 
@@ -358,9 +362,11 @@ function viewHistory() {
   return [
     header(t('history'), { back: '#/' }),
     section(t('history'),
-      chat.error() ? h('p', { class: 'bad-text', text: chat.error() }) : null,
+      chat.error() ? h('div', {},
+        h('p', { class: 'bad-text', text: chat.error() }),
+        h('button', { type: 'button', onclick: () => chat.loadSessions().then(render) }, t('retry'))) : null,
       h('button', { class: 'wide', id: 'history-new', onclick: () => { chat.newChat(); go('#/'); } }, t('newChat')),
-      sessions === null
+      sessions === null && chat.error() ? null : sessions === null
         ? h('p', { class: 'muted', text: t('starting') })
         : sessions.length
           ? h('ul', { id: 'history', class: 'list' }, sessions.map((session) => h('li', {},
@@ -431,7 +437,8 @@ async function start() {
   settings = await Settings.load();
   await i18n.load(settings.language);
   const cached = await chrome.storage.session.get('panelState').catch(() => ({}));
-  if (cached.panelState) state = cached.panelState;
+  // A cached connection cannot serve chat requests until the worker confirms it.
+  if (cached.panelState) state = { ...cached.panelState, daemon: 'connecting' };
   await chat.start();
   render();
   connect();

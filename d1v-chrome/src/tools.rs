@@ -124,6 +124,24 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
             true,
         ),
         tool(
+            "chrome_guide",
+            "For a walkthrough, highlight one shared-tab ref or a rect [x,y,width,height] in a fresh chrome_screenshot and show a short caption. Wait for the user's trusted click (status=clicked) or, with expect_text, new visible page text after that click (status=verified). Esc stops. Never substitute chrome_click or script, even on timeout or unsupported extensions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "tab_id": { "type": "integer", "description": "Shared tab id from chrome_tabs_list." },
+                    "ref": { "type": "string", "description": "Current ref from chrome_find or chrome_read_page in that tab." },
+                    "rect": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4, "description": "For canvas/unlabeled controls only: rectangle in the most recent screenshot image pixels. Supply rect or ref, never both." },
+                    "caption": { "type": "string", "minLength": 1, "maxLength": 160 },
+                    "expect_text": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "description": "Default 45000." }
+                },
+                "required": ["tab_id", "caption"],
+                "additionalProperties": false
+            }),
+            true,
+        ),
+        tool(
             "chrome_click",
             "Click an element by ref, or a point by viewport coordinates (CSS pixels).",
             json!({
@@ -142,7 +160,7 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             "chrome_type",
-            "Type text into a field (by ref, or the focused element). Replaces the field's content unless `clear` is false. Never types into password fields.",
+            "Type text into a field (by ref, or the focused element). Replaces the field's content unless `clear` is false. For a native single-select, pass its ref and the exact visible option label or value as text. This dispatches synthetic input/change events that some sites ignore; read the page to verify. Never types into password fields.",
             json!({
                 "type": "object",
                 "properties": {
@@ -263,29 +281,35 @@ pub fn descriptors() -> Vec<ToolDescriptor> {
         ),
         tool(
             "chrome_batch",
-            "Run several page actions on shared tabs in one call, in order, e.g. find a field, type, press Enter, wait for a result, read the page. Saves a round trip per action. Stops at the first failure unless stop_on_error is false. Not for tab_open/close/activate or screenshots.",
+            "Batch known steps on a shared tab to save model round trips. For comparisons, calculations, or multiple constraints, provide checks with brief facts from the page: compare candidates, quantities, mutually exclusive choices, calculations and units. Include only final choices in actions. Use exact unique control names from chrome_read_page, and [name, option] for native single-selects: actions [[\"Blue\"], [\"Quantity\", \"2\"], [\"Preview\"]] clicks Blue, fills Quantity and clicks Preview. A bare name also clicks. Names resolve at each step. Use tool objects with refs for duplicates. Stop for decisions or user input. Call chrome_guide separately. Stops at first failure unless stop_on_error is false.",
             json!({
                 "type": "object",
                 "properties": {
+                    "tab_id": { "type": "integer", "description": "Default shared tab for actions. An action may override it." },
                     "actions": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 20,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string", "enum": [
-                                    "chrome_navigate", "chrome_read_page", "chrome_get_text", "chrome_find",
-                                    "chrome_click", "chrome_type", "chrome_press_key", "chrome_scroll",
-                                    "chrome_wait_for", "chrome_evaluate", "chrome_console_messages",
-                                    "chrome_network_requests"
-                                ] },
+                        "items": { "anyOf": [
+                            { "type": "string", "minLength": 1 },
+                            { "type": "array", "minItems": 1, "maxItems": 2, "items": { "type": ["string", "number"] } },
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "tool": { "type": "string", "enum": [
+                                        "chrome_navigate", "chrome_read_page", "chrome_get_text", "chrome_find",
+                                        "chrome_click", "chrome_type", "chrome_press_key", "chrome_scroll",
+                                        "chrome_wait_for", "chrome_evaluate", "chrome_console_messages",
+                                        "chrome_network_requests"
+                                    ] },
                                 "arguments": { "type": "object", "description": "The arguments that tool takes on its own." }
                             },
                             "required": ["tool"],
                             "additionalProperties": false
                         }
+                        ] }
                     },
+                    "checks": { "type": "array", "maxItems": 20, "items": { "type": "string", "maxLength": 240 }, "description": "For tasks with comparisons, calculations or multiple constraints, briefly state the page facts and computed values used to choose the final actions. Omit for simple actions." },
                     "stop_on_error": { "type": "boolean", "description": "Default true." }
                 },
                 "required": ["actions"],
@@ -326,11 +350,22 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), tools.len());
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 19);
         for tool in &tools {
             assert!(tool.name.starts_with("chrome_"), "{}", tool.name);
             assert_eq!(tool.parameters["type"], "object", "{}", tool.name);
         }
+    }
+
+    #[test]
+    fn batch_checks_are_optional_and_keep_existing_actions() {
+        let batch = descriptors()
+            .into_iter()
+            .find(|tool| tool.name == "chrome_batch")
+            .unwrap();
+        assert_eq!(batch.parameters["properties"]["checks"]["type"], "array");
+        assert_eq!(batch.parameters["required"], json!(["actions"]));
+        assert_eq!(batch.parameters["properties"]["actions"]["type"], "array");
     }
 
     #[test]
@@ -360,6 +395,7 @@ mod tests {
             "chrome_read_page",
             "chrome_get_text",
             "chrome_find",
+            "chrome_guide",
             "chrome_screenshot",
             "chrome_console_messages",
             "chrome_network_requests",

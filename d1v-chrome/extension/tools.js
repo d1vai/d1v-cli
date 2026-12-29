@@ -7,6 +7,7 @@
 // - only sites the user allowed in the popup (runtime host permissions);
 // - never typing into password fields.
 
+import { activeGuides, guidePage } from './guide.js';
 import { d1vPage } from './page.js';
 import { sharedTabs, share, touch } from './taskgroups.js';
 
@@ -15,6 +16,23 @@ export { sharedTabs, isShared } from './taskgroups.js';
 const BLOCKED_HOSTS = ['chromewebstore.google.com', 'chrome.google.com'];
 const CONSOLE_CAP = 500;
 const NETWORK_CAP = 300;
+// Only the latest explicit screenshot in a session can authorize a visual guide.
+const guidePictures = new Map();
+async function sameGuidePatch(before, after, rect) {
+  async function pixels(shot) {
+    const bytes = Uint8Array.from(atob(shot.data), c => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: `image/${shot.format}` }));
+    try {
+      const canvas = new OffscreenCanvas(24, 24), ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bitmap, ...rect, 0, 0, 24, 24);
+      return ctx.getImageData(0, 0, 24, 24).data;
+    } finally { bitmap.close(); }
+  }
+  const [a, b] = await Promise.all([pixels(before), pixels(after)]);
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 20 && ++changed > a.length / 30) return false;
+  return true;
+}
 const LEVELS = ['debug', 'log', 'info', 'warning', 'error'];
 
 export class ToolError extends Error {
@@ -440,6 +458,7 @@ async function screenshot(tabId, args, settings = {}) {
     height: size.height,
     cssScale: Math.round(cssScale * 1000) / 1000,
     bytes: Math.floor(shot.data.length * 3 / 4),
+    pageX: view.pageX, pageY: view.pageY,
   };
 }
 
@@ -499,7 +518,11 @@ function sleep(ms, signal) {
  */
 export async function runTool(name, args, ctx) {
   const a = args && typeof args === 'object' ? args : {};
-  const site = (tab) => requireSite(tab, ctx.onNeedSite, ctx.isDenied);
+  const site = async (tab) => {
+    const origin = await requireSite(tab, ctx.onNeedSite, ctx.isDenied);
+    if (activeGuides.has(tab.id)) throw new ToolError('Wait for the user to finish the active guide.');
+    return origin;
+  };
   switch (name) {
     case 'chrome_tabs_list': {
       const shared = await sharedTabs();
@@ -588,6 +611,70 @@ export async function runTool(name, args, ctx) {
       return { output: result.output, origin };
     }
 
+    case 'chrome_guide': {
+      const byRef = typeof a.ref === 'string' && /^e[0-9]+$/.test(a.ref);
+      const byRect = Array.isArray(a.rect) && a.rect.length === 4 && a.rect.every(Number.isFinite)
+        && a.rect[0] >= 0 && a.rect[1] >= 0 && a.rect[2] >= 4 && a.rect[3] >= 4;
+      if (!Number.isInteger(a.tab_id) || byRef === byRect || (a.ref !== undefined && !byRef) || (a.rect !== undefined && !byRect)) {
+        throw new ToolError('Give a shared tab_id and exactly one current ref or screenshot rect [x,y,width,height].');
+      }
+      const caption = typeof a.caption === 'string' && a.caption.trim();
+      const expected = typeof a.expect_text === 'string' && a.expect_text.trim();
+      if (!caption || [...caption].length > 160 ||
+          (a.expect_text !== undefined && (!expected || [...expected].length > 200))) {
+        throw new ToolError('Give a short caption (1–160 characters) and optional expect_text (1–200).');
+      }
+      const tab = await controlledTab(a.tab_id, ctx.sessionId);
+      const origin = await site(tab);
+      let rect;
+      if (byRect) {
+        const ref = guidePictures.get(ctx.sessionId);
+        if (!ref || ref.tabId !== tab.id || ref.url !== tab.url || Date.now() - ref.at > 60000 ||
+            a.rect[0] + a.rect[2] > ref.shot.width || a.rect[1] + a.rect[3] > ref.shot.height) {
+          throw new ToolError('Missing, stale or invalid screenshot rect. Take a fresh chrome_screenshot of this tab.');
+        }
+        await attach(tab.id);
+        const shot = await screenshot(tab.id, { format: ref.shot.format, quality: ref.quality }, ctx.settings);
+        if (shot.width !== ref.shot.width || shot.height !== ref.shot.height || shot.cssScale !== ref.shot.cssScale ||
+            shot.pageX !== ref.shot.pageX || shot.pageY !== ref.shot.pageY || !(await sameGuidePatch(ref.shot, shot, a.rect))) {
+          throw new ToolError('Screenshot target changed. Take a fresh chrome_screenshot before guiding.');
+        }
+        rect = a.rect.map(n => n / shot.cssScale);
+      }
+      const timeout = int(a.timeout_ms, 45000, 100, 60000);
+      const id = crypto.randomUUID();
+      const target = { tabId: tab.id };
+      const cancel = () => chrome.scripting.executeScript({
+        target, world: 'ISOLATED', args: [id],
+        func: (id) => {
+          const guide = globalThis.__d1v?.guide;
+          if (guide?.id === id) guide.cancel();
+        },
+      }).catch(() => {});
+      if (ctx.signal?.aborted) throw new ToolError('status=cancelled');
+      activeGuides.set(tab.id, cancel);
+      ctx.signal?.addEventListener('abort', cancel, { once: true });
+      try {
+        const [{ result }] = await withTimeout(chrome.scripting.executeScript({
+          target, world: 'ISOLATED', func: guidePage,
+          args: [{ id, ref: a.ref, rect, caption, expected, timeout, origin }],
+        }), timeout + 3000, 'Waiting for the guide');
+        if (!result) throw new ToolError('Guide interrupted. Read the page again.', { origin });
+        if (result.error) throw new ToolError(result.error, { origin });
+        const output = `status=${result.status}`;
+        if (!['verified', 'clicked'].includes(result.status)) {
+          throw new ToolError(output + '. Stop guiding. Do not click for the user.', { origin });
+        }
+        return { output, origin };
+      } catch (error) {
+        if (!error.origin) cancel();
+        throw error;
+      } finally {
+        activeGuides.delete(tab.id);
+        ctx.signal?.removeEventListener('abort', cancel);
+      }
+    }
+
     case 'chrome_click': {
       const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
@@ -610,6 +697,12 @@ export async function runTool(name, args, ctx) {
       const tab = await controlledTab(a.tab_id, ctx.sessionId);
       const origin = await site(tab);
       const clear = a.clear !== false;
+      if (a.ref && typeof a.text === 'string' && a.text.length) {
+        const choice = await page(tab.id, 'selectOption', { ref: a.ref, text: a.text });
+        if (choice.selected) {
+          return { output: `Selected "${choice.label}" (value "${choice.value}") using synthetic input/change events. Read the page to verify.`, origin };
+        }
+      }
       if (a.ref) {
         let focus = await page(tab.id, 'focus', { ref: a.ref, clear });
         if (focus.password) throw new ToolError(PASSWORD_REFUSAL);
@@ -655,6 +748,10 @@ export async function runTool(name, args, ctx) {
       const origin = await site(tab);
       await attach(tab.id);
       const shot = await screenshot(tab.id, a, ctx.settings);
+      guidePictures.set(ctx.sessionId, { tabId: tab.id, url: tab.url, at: Date.now(), shot,
+        quality: int(a.quality, ctx.settings?.screenshotQuality || 80, 10, 100) });
+      const saved = guidePictures.get(ctx.sessionId);
+      setTimeout(() => { if (guidePictures.get(ctx.sessionId) === saved) guidePictures.delete(ctx.sessionId); }, 60000);
       const kb = Math.round(shot.bytes / 1024);
       return {
         output: `Screenshot of ${describeTab(tab)}: ${shot.width}x${shot.height} ${shot.format.toUpperCase()}, ${kb} KB. ` +
@@ -757,14 +854,30 @@ export async function runTool(name, args, ctx) {
       const origins = new Set();
       let failed = 0;
       for (const [index, action] of actions.entries()) {
-        const tool = String(action?.tool || '');
+        const named = typeof action === 'string' ? [action] : Array.isArray(action) ? action : null;
+        const typing = named?.length === 2;
+        const tool = named ? (typing ? 'chrome_type' : 'chrome_click') : String(action?.tool || '');
         const label = `${index + 1}. ${tool}`;
         if (ctx.signal?.aborted) break;
         if (!BATCHABLE.has(tool)) {
           throw new ToolError(`${label}: not allowed in a batch (allowed: ${[...BATCHABLE].join(', ')}).`);
         }
         try {
-          const result = await runTool(tool, action.arguments || {}, ctx);
+          let args = action.arguments || {};
+          if (named) {
+            if (!named.length || named.length > 2 || typeof named[0] !== 'string' || !named[0].trim() ||
+                (typing && !['string', 'number'].includes(typeof named[1]))) {
+              throw new ToolError('Expected a control name, [name], or [name, text].');
+            }
+            const tab = await controlledTab(a.tab_id, ctx.sessionId);
+            origins.add(await site(tab));
+            const { ref } = await page(tab.id, 'namedControl', { label: named[0], typing });
+            if (ctx.signal?.aborted) break;
+            args = { tab_id: tab.id, ref, ...(typing ? { text: String(named[1]) } : {}) };
+          } else if (a.tab_id !== undefined) {
+            args = { tab_id: a.tab_id, ...args };
+          }
+          const result = await runTool(tool, args, ctx);
           if (result.origin) origins.add(result.origin);
           lines.push(`${label}: ok\n${result.output}`);
         } catch (error) {

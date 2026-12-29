@@ -158,8 +158,18 @@ export function d1vPage(op, args) {
       const value = clean(el.value);
       if (value) extras.push(`value "${quote(cut(value, 60))}"`);
     }
-    if (el.checked) extras.push('checked');
-    if (el.disabled) extras.push('disabled');
+    if (el instanceof HTMLSelectElement && !el.multiple) {
+      const options = [...el.options].filter((option) => !option.hidden && !option.closest('[hidden]') && getComputedStyle(option).display !== 'none').slice(0, 20).map((option) => {
+        const disabled = option.disabled || option.parentElement?.disabled;
+        return `"${quote(cut(clean(option.label), 40))}"${disabled ? ' disabled' : ''}`;
+      });
+      if (el.options.length > 20) options.push('…');
+      if (options.length) extras.push('options ' + cut(options.join(', '), 320));
+    }
+    const ariaChecked = el.getAttribute('aria-checked');
+    if (el.indeterminate || ariaChecked === 'mixed') extras.push('mixed');
+    else if (el.checked || ariaChecked === 'true') extras.push('checked');
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') extras.push('disabled');
     const expanded = el.getAttribute('aria-expanded');
     if (expanded) extras.push(expanded === 'true' ? 'expanded' : 'collapsed');
     if (el.getAttribute('aria-selected') === 'true') extras.push('selected');
@@ -205,6 +215,13 @@ export function d1vPage(op, args) {
         if (child.nodeType === Node.TEXT_NODE) {
           if (interactive_only) continue;
           const value = clean(child.textContent);
+          // A wrapping label often repeats the control name verbatim. Only
+          // drop an exact copy for a visible child we actually describe.
+          if (value && node.tagName === 'LABEL' && node.control?.parentNode === node) {
+            const control = node.control;
+            const kind = role(control);
+            if (kind && visible(control) && value === cut(name(control, kind), MAX_NAME)) continue;
+          }
           // Lone punctuation between elements ("." after a link) says nothing.
           if (value && !/^[\p{P}\p{S}]{1,3}$/u.test(value)) addText(depth, value, parentRect);
           continue;
@@ -347,6 +364,58 @@ export function d1vPage(op, args) {
     };
   }
 
+  // Resolve at the moment the action runs. Never pick the first of several matches.
+  function namedControl({ label, typing }) {
+    let match;
+    for (const el of document.body?.querySelectorAll('*') || []) {
+      const r = role(el);
+      if (!INTERACTIVE.has(r) || name(el, r) !== clean(label) || !visible(el) ||
+          el.closest('[aria-hidden="true"]') || !el.checkVisibility({ checkOpacity: true })) continue;
+      if (match) return { error: 'Ambiguous control name. Read the page and use a ref.' };
+      match = el;
+    }
+    if (!match) return { error: 'No visible control with that exact name. Read the page again.' };
+    if (match.matches(':disabled') || match.closest('[inert], [aria-disabled="true"]')) {
+      return { error: 'The named control is disabled.' };
+    }
+    const field = ['textbox', 'searchbox', 'spinbutton'].includes(role(match)) || match.isContentEditable;
+    const select = match instanceof HTMLSelectElement && !match.multiple;
+    if (typing !== field && !(typing && select)) return { error: 'Use [name, text] for text fields or single-select options and [name] for clicks.' };
+    return { ref: refFor(match) };
+  }
+
+  // Select only an exact, unambiguous native option. Events are synthetic;
+  // some sites may ignore them, so the caller must inspect the resulting page.
+  function selectOption({ ref, text }) {
+    const el = lookup(ref);
+    if (!el) return gone(ref);
+    if (!(el instanceof HTMLSelectElement)) return { notSelect: true };
+    if (el.multiple) return { error: 'Multiple-select controls are not supported. Ask the user.' };
+    if (!visible(el) || el.closest('[inert], [aria-hidden="true"], [aria-disabled="true"]') ||
+        !el.checkVisibility({ checkOpacity: true }) || el.matches(':disabled')) {
+      return { error: 'The select control is hidden or disabled.' };
+    }
+    const target = clean(text);
+    const matches = [...el.options].filter((option) => clean(option.label) === target || option.value === text);
+    if (!target || !matches.length) return { error: 'No option matches exactly. Read the current options.' };
+    if (matches.length !== 1) return { error: 'Ambiguous option. Ask the user or inspect the page.' };
+    const option = matches[0];
+    if (option.disabled || option.parentElement?.disabled || option.hidden || option.closest('[hidden]') ||
+        getComputedStyle(option).display === 'none' || getComputedStyle(option).visibility !== 'visible') {
+      return { error: 'The option is hidden or disabled.' };
+    }
+    const changed = el.selectedIndex !== option.index;
+    if (changed) {
+      el.selectedIndex = option.index;
+      el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (!el.isConnected || el.selectedIndex !== option.index) {
+      return { error: 'Selection changed during page update. Read the page to verify.' };
+    }
+    return { selected: true, label: clean(option.label), value: option.value, changed };
+  }
+
   function resolve({ ref }) {
     const el = lookup(ref);
     if (!el) return gone(ref);
@@ -457,6 +526,8 @@ export function d1vPage(op, args) {
     case 'snapshot': return snapshot(args || {});
     case 'text': return text(args || {});
     case 'find': return find(args || {});
+    case 'namedControl': return namedControl(args);
+    case 'selectOption': return selectOption(args);
     case 'resolve': return resolve(args || {});
     case 'label': return label(args || {});
     case 'activeInfo': return activeInfo();

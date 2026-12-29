@@ -311,7 +311,7 @@ done
 #[cfg(target_os = "macos")]
 const ZCODE: &str = r#"#!/bin/sh
 case "$*" in *"/Resources/glm/zcode.cjs app-server --stdio") ;; *) exit 1;; esac
-[ "$ELECTRON_RUN_AS_NODE" = 1 ] && [ -n "$ZCODE_BUILTIN_PROVIDER_CONFIG_FILE" ] || exit 1
+[ "${0##*/}" = node ] && [ -n "$ZCODE_BUILTIN_PROVIDER_CONFIG_FILE" ] || exit 1
 say() { printf '%s\n' "$1"; }
 event() { say '{"method":"session/event","params":{"sessionId":"conv","type":"'"$1"'","payload":'"$2"'}}'; }
 model='{"ref":{"providerId":"mine","modelId":"glm"},"label":"GLM","providerLabel":"Mine","reasoning":{"levels":[{"value":"low"}],"defaultLevel":"low"}}'
@@ -379,6 +379,13 @@ impl Fixture {
             fs::set_permissions(own.join(other), fs::Permissions::from_mode(0o700)).unwrap();
         }
         if name == "ZCode" {
+            let resources = bin.parent().unwrap().join("Resources/glm");
+            let runtime = resources.join("node-runtime/bin");
+            fs::create_dir_all(&runtime).unwrap();
+            fs::write(resources.join("zcode.cjs"), "").unwrap();
+            fs::write(runtime.join("node"), script).unwrap();
+            fs::set_permissions(runtime.join("node"), fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(bin.join(name), "#!/bin/sh\nexit 1\n").unwrap();
             let config = home.path().join(".zcode/v2");
             fs::create_dir_all(&config).unwrap();
             fs::write(config.join("provider_config.json"), "{}").unwrap();

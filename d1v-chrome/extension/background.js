@@ -23,6 +23,7 @@ const state = {
   bridgeError: '',
   daemon: 'unknown', // connecting | connected | unavailable | unknown
   daemonDetail: '',
+  connectionId: null,
   session: null, // { id, title, emoji }
   controlEnabled: true,
   pendingSites: [], // [{ origin, pattern }]
@@ -165,6 +166,8 @@ function onHostMessage(message) {
       if (message.build) reloadIfUpdated(message.build);
       break;
     case 'status':
+      // A quick daemon restart can fit between two coalesced panel snapshots.
+      if (message.daemon === 'connected' && state.daemon !== 'connected') state.connectionId = crypto.randomUUID();
       state.daemon = message.daemon;
       state.daemonDetail = message.detail || '';
       // Without the daemon no turn is running: nothing is being worked on.
@@ -357,6 +360,7 @@ async function snapshot() {
     bridgeError: state.bridgeError,
     daemon: state.daemon,
     daemonDetail: state.daemonDetail,
+    connectionId: state.connectionId,
     session: state.session,
     controlEnabled: state.controlEnabled,
     pendingSites: state.pendingSites,

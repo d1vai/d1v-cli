@@ -1,3 +1,84 @@
+# Integrate browser controls and saved agent settings
+
+- Goal: synchronize local changes with the paired account release.
+- Background: local usage dispatch predates paired account support. Preserve the released dispatch and integrate agent and extension updates.
+- Validators: @session-runtime-qa workspace tests, Chrome panel unit tests, @api-backend-qa remote relay tests.
+- [x] Merged the remote usage dispatch. cargo fmt --all --check passed, 4 panel tests passed, and cargo test --workspace passed (1102 passed, 4 ignored), including remote relay coverage.
+
+# Native select interactions
+
+- Goal: make selection of standard HTML select controls reliable through D1V browser tools, without changing physical mouse state or active tab.
+- Background: isolated real Chrome smoke test showed click + ArrowDown/Enter claims success but leaves the select unchanged.
+- Validators: @session-runtime-qa headless and visible Chrome regression through actual extension and native bridge, stale/ambiguous/disabled cases, and crate tests. @docs-adoption-qa update tool guidance.
+- [ ] Complete visible Chrome regression for native select support.
+  - Headless Chrome native select stayed unchanged after both D1V CDP keyboard events and Puppeteer keyboard input, even when focused. Do not claim this diagnosis applies to all visible browsers.
+  - Added exact single-select choice through chrome_type by ref or unique name, with synthetic input/change events and readback. Refuses ambiguous, missing, hidden, disabled, stale and multi-select controls. Text behavior remains unchanged.
+  - Headless isolated integration through scripted model, d1vd, native message bridge and actual Chrome extension passed 3 tests. Selected label/value and synthetic event flags verified. Real model multi-stage benchmarks are ongoing.
+
+# Check candidates before browser batches
+
+- Goal: carry the measured option, arithmetic, and exclusivity checks into the shared Chrome tool description used by chat and voice.
+- Background: independent planning tests showed omissions and multiple choices for single-optimum tasks.
+- Validators: @session-runtime-qa real-model benchmark using the actual descriptor, Chrome crate tests.
+- [x] Added optional checks for comparisons, calculations and multiple constraints without changing required actions or existing batch forms.
+  - Shared-description benchmark: 45/50 on 10 simulated webpage workflows, with three extra-tool rejections and two incorrect selections.
+  - Candidate: 49/50, one omitted file. All 50 original actions and check arrays were replayed through extension runTool and isolated Chrome with an API adapter, preserving the single failure and 349 steps. This does not cover the installed extension or full application.
+  - 33 matched tasks outside the initial heavy-load sample had model-wait medians 6.59s without checks and 6.78s with checks. Timings are observational and affected by machine load.
+  - cargo fmt check and 24 Chrome library tests passed, including checks optionality and existing actions schema. Isolated browser integration passed 3 batch tests through scripted model, d1vd, native bridge and a real extension, including checks.
+
+# Guide controls drawn on a webpage
+
+- Goal: guide a screenshot-selected canvas control on a shared tab with a caption, and wait for the user.
+- Background: canvas controls have no accessible DOM ref, so ref-only guiding cannot target them.
+- Validators: @session-runtime-qa isolated Chrome coordinate guide, stale screenshot, cancellation and normal ref regression. @docs-adoption-qa tool description and README.
+- [x] Screenshot-bound coordinate guidance, viewport and image-patch validation.
+  - Isolated Chromium 1208 guide regression passed 2/2, including canvas coordinates, missing and changed screenshot rejection, user click verification, plus ref, scrolling, Escape and timeout behavior. cargo test -p d1v-chrome passed 23 unit and 11 bridge tests, and cargo fmt -p d1v-chrome -- --check passed.
+  - README and tool schema describe screenshot pixel coordinates. Rebuilt the local unpacked directory and zip from extension sources.
+  - Risk: screenshot-patch validation precedes display and cannot detect every subsequent page mutation. Scroll or resize cancels the coordinate guide. Browser-level automated clicks can report isTrusted.
+
+# Exact names in Chrome batches
+
+- Goal: resolve a unique visible control by its current name inside a batch.
+- Background: current refs cannot identify controls rendered by earlier actions.
+- Validators: @session-runtime-qa isolated browser, @docs-adoption-qa call example.
+- [x] Added short click and fill forms to chrome_batch. Documented a mixed batch in the extension README.
+  - Isolated Chrome 1208 passed all 3 checks in tests/browser/run.mjs --only batch: including dynamic enablement, missing and ambiguous names, disabled and password controls, mixed refs, and stop-on-error. The extension directory and zip match source bytes. cargo fmt -p d1v-chrome -- --check passed.
+
+# Short Codex guide turns
+
+- Goal: reduce model waiting for read-only spoken screen guidance without changing the selected model or ordinary planning.
+- Background: real browser runs show model wait dominates action execution.
+- Validators: @session-runtime-qa Codex bridge unit tests and local guide probe.
+- [ ] In progress: low effort for unconfigured Luna voice guide turns only.
+
+# Compact page state for desktop control
+
+- Goal: avoid duplicate labels and distinguish mixed/checked/disabled controls in observed Chrome traces.
+- Background: nested checkbox labels appear twice, and ARIA states may be lost.
+- Validators: @session-runtime-qa isolated real browser snapshots and action traces.
+- [x] Chrome headless using the extension snapshot showed one checked Blue label, one mixed/disabled ARIA checkbox, and preserved distinct total text beside the price field. Repeated Blue was removed.
+
+# Guide a user on a shared Chrome tab
+
+- Goal: show a caption and a live target for a page ref while the user acts.
+- Background: existing page tools can inspect or click but cannot wait for a user's own click.
+- Validators: @session-runtime-qa (Rust and isolated Chrome harness), @docs-adoption-qa (README example).
+- [x] Expose chrome_guide on a shared tab and document the standalone call in d1v-chrome/README.md.
+  - cargo fmt -p d1v-chrome -- --check passed. cargo test -p d1v-chrome passed 23 unit and 11 bridge tests, including an older extension rejecting the guide without clicking.
+  - node d1v-chrome/tests/browser/run.mjs --only guide: passed both checks in a fresh Chromium 1208 profile via the local model, daemon and native messaging. Covered unshared and stale refs, batch rejection, scroll tracking, literal captions, synthetic input rejection, trusted clicks, existing and new text, Esc, timeout and cleanup.
+  - Compared the unpacked directory and zip in target/d1v-chrome-guide against the extension sources, retaining the local manifest key. No publishing or installation.
+  - Risk: isTrusted cannot distinguish a human from browser-level automation. Verification stays in the original document. No cross-navigation success is inferred.
+
+# Keep ZCode desktop closed during discovery
+
+- Goal: discover and run the bundled ZCode CLI without executing its desktop entry point.
+- Background: the Electron app can ignore its Node-only environment and open during usage refresh.
+- Validators: @session-runtime-qa (fake desktop and Node executables, real installed CLI).
+- [x] Switch the app-backed CLI to Node and verify discovery and explicit sessions.
+  - Two ZCode integration tests passed using a fixture whose desktop executable fails.
+    The installed CLI reports its version under Node. Isolated usage and model discovery
+    against the installed bundle did not create a desktop process.
+
 # Send now with attachments
 
 - Goal: deliver a promoted screenshot to the current Codex turn.
@@ -16,15 +97,15 @@
 - [x] Verify parent-only delivery, approval, isolation, and MCP discovery.
   - MCP integration verified one-time confirmation and session attribution. Unit tests verified rejection, cancellation, target restrictions and queued delivery. Workspace passed.
 
-# Provider quota reset times
+# Per-account provider usage
 
-- Goal: report provider-supplied reset times through the existing local and remote usage RPC.
-- Background: quota values are already available to paired clients through `usage.list`.
-- Validators: @api-backend-qa (provider fixtures and the remote method policy).
-- [x] Preserve valid reset timestamps and omit missing or malformed values.
-  - Evidence: all 13 usage tests passed, including Codex Unix seconds, Claude RFC3339
-    and missing dates. The serial workspace run passed with the timing test run
-    separately. The remote method policy still grants only the existing view access.
+- Goal: return independent Codex and Claude Code account usage to macOS settings.
+- Background: the existing response reports only the active account.
+- Validators: @api-backend-qa (daemon usage fixtures and socket smoke).
+- [x] Read quotas by explicit account, preserve the default response and exclude unfinished accounts.
+  - Evidence: 13 usage unit tests passed. A temporary daemon socket smoke verified independent
+    Codex quotas, Claude sign-in status per profile, pending-account exclusion, the old response,
+    and the selected account and meters after a switch.
 
 # Paired mobile sessions and quotas
 Goal: let phones fork a reachable session, inspect account limits and select an existing Codex or Claude account.
@@ -762,3 +843,14 @@ sign-in action. Verify usage JSON, terminal command shapes, and native macOS bui
 Verify the logged-in standalone CLI's model catalogue and real response through D1V.
 - [x] Handle the standalone CLI's JSON event array and avoid false model rejection when discovery times out. The parser regression test passed.
 - [x] Recheck a named model through the daemon and installed D1V. Both returned a real reply from hy4flash-free after authorization. The notarized local app lists 19 specific choices plus Default.
+
+## Chrome panel model recovery
+
+- Goal: recover after a native bridge timeout without hiding unrelated failures.
+- Background: the previous load failure stays visible after reconnection and older requests can finish late.
+- Validators: @session-runtime-qa with Node recovery tests, locale checks and d1v-chrome crate tests.
+- [x] Discard stale model and session reads, offer Retry, and test recovery.
+  - All four Node recovery tests and 33 d1v-chrome tests passed. The locale check passed for 10 languages.
+  - Two local jsdom checks exercised Retry and startup with cached state followed by a fast reconnect.
+    Both displayed Qwen4 without the stale timeout. No installed extension or browser was changed.
+  - A new extension build is required to deliver the UI fix to Chrome Web Store users.

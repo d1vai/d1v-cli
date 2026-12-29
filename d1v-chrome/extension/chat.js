@@ -4,6 +4,7 @@
 // The view is built once and updated in parts, so typing, focus and scrolling survive
 // the state updates and the streamed text.
 
+import { panelRead } from './panel-read.js';
 import { h, clean } from './dom.js';
 import { markdown } from './markdown.js';
 import * as i18n from './i18n.js';
@@ -54,6 +55,9 @@ function icon(name) {
 }
 
 export function createChat({ ask, go, getState, allow, inTab }) {
+  const models = panelRead();
+  const sessionRead = panelRead();
+  const history = panelRead();
   const chat = {
     sessionId: null,
     session: null,
@@ -143,16 +147,22 @@ export function createChat({ ask, go, getState, allow, inTab }) {
   }
 
   async function loadModels() {
-    try {
-      chat.models = await request('models', {});
+    await models.run(() => request('models', {}), (result) => {
+      chat.models = result;
       renderPicker();
       updateComposer();
-    } catch (error) {
-      fail(t('loadFailed', { error: error.message }));
-    }
+    });
+    renderBanner();
+  }
+
+  function disconnected() {
+    chat.online = false;
+    models.clear();
+    sessionRead.clear();
   }
 
   function reset(sessionId) {
+    sessionRead.clear();
     chat.sessionId = sessionId;
     chat.session = null;
     chat.events = new Map();
@@ -169,21 +179,19 @@ export function createChat({ ask, go, getState, allow, inTab }) {
   }
 
   async function load(sessionId) {
-    try {
-      const result = await request('open', { session_id: sessionId });
-      if (chat.sessionId !== sessionId) return;
+    await sessionRead.run(() => request('open', { session_id: sessionId }), (result) => {
       chat.session = result.session;
       chat.hasMore = result.has_more;
       chat.inbox = result.inbox || [];
       chat.live = result.live_text || '';
       merge(result.events);
       chooseFrom(result.session);
-    } catch (error) {
-      if (chat.sessionId !== sessionId) return;
+    }, (error) => {
       // Archived or deleted since: start over.
-      if (error.code === 'not_allowed' || /not found|no session/i.test(error.message)) reset(null);
-      else fail(t('loadFailed', { error: error.message }));
-    }
+      if (error.code !== 'not_allowed' && !/not found|no session/i.test(error.message)) return false;
+      reset(null);
+      return true;
+    });
     schedule();
   }
 
@@ -215,12 +223,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
   }
 
   async function loadSessions() {
-    try {
-      chat.sessions = (await request('sessions', {})).sessions;
-    } catch (error) {
-      chat.sessions = [];
-      fail(t('loadFailed', { error: error.message }));
-    }
+    await history.run(() => request('sessions', {}), (result) => { chat.sessions = result.sessions; });
   }
 
   function addFiles(files) {
@@ -461,6 +464,16 @@ export function createChat({ ask, go, getState, allow, inTab }) {
       notes.push(note('warn', t('controlStoppedChat'),
         h('button', { id: 'resume', type: 'button', onclick: () => ask({ type: 'resume' }) }, t('resumeControl'))));
     }
+    const failed = models.error || sessionRead.error;
+    if (failed && connected()) {
+      notes.push(note('bad', t('loadFailed', { error: failed }), h('button', {
+        id: 'retry-load', type: 'button', onclick: () => {
+          if (models.error) loadModels();
+          if (sessionRead.error && chat.sessionId) load(chat.sessionId);
+          renderBanner();
+        },
+      }, t('retry'))));
+    }
     if (chat.error) notes.push(note('bad', chat.error));
     banner.replaceChildren(...notes);
   }
@@ -667,7 +680,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
       loadModels();
       if (chat.sessionId) load(chat.sessionId);
     } else if (!online) {
-      chat.online = false;
+      disconnected();
     }
     renderBanner();
     renderLog();
@@ -705,7 +718,7 @@ export function createChat({ ask, go, getState, allow, inTab }) {
     loadSessions,
     sessions: () => chat.sessions,
     current: () => chat.sessionId,
-    error: () => chat.error,
-    disconnected: () => { chat.online = false; },
+    error: () => history.error ? t('loadFailed', { error: history.error }) : '',
+    disconnected,
   };
 }

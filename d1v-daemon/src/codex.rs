@@ -471,6 +471,16 @@ impl Bridge {
         if let Some(model) = &self.model {
             params["model"] = json!(model);
         }
+        // A spoken, read-only guide asks for a single visual cue. Keep the
+        // model and explicit configuration intact for other kinds of work.
+        if self.model.as_deref() == Some("gpt-6-luna")
+            && self.config["model_reasoning_effort"].is_null()
+            && params["input"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("[Voice command] ") && s.contains("\nGuide only."))
+        {
+            params["effort"] = json!("low");
+        }
         // What it thinks is only summed up on request.
         if self.config["model_reasoning_summary"].is_null() {
             params["summary"] = json!("auto");
@@ -1122,6 +1132,19 @@ fn change(changes: &Value, cwd: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spoken_guide_respects_configured_effort() {
+        let mut bridge = Bridge {
+            model: Some("gpt-6-luna".into()),
+            ..Default::default()
+        };
+        let cue = json!([{"text":"[Voice command] 圈出按钮\nGuide only."}]);
+        assert_eq!(bridge.turn(&cue)["effort"], "low");
+        assert!(bridge.turn(&json!([{"text":"Plan the release"}]))["effort"].is_null());
+        bridge.config = json!({"model_reasoning_effort":"high"});
+        assert!(bridge.turn(&cue)["effort"].is_null());
+    }
 
     #[test]
     fn the_reason_for_a_refusal_joins_the_running_turn() {

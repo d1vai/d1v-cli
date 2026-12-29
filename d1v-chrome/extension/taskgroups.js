@@ -16,6 +16,8 @@
 // - Groups left behind by a browser restart (Chrome restores groups) are dissolved
 //   the next time the extension starts.
 
+import { activeGuides } from './guide.js';
+
 export const SHARE_GROUP_TITLE = 'D1V';
 export const WORKING = '⌛';
 export const WAITING = '✋';
@@ -144,6 +146,7 @@ export async function share(tab, sessionId = null) {
 export async function unshare(tabId) {
   await load();
   const id = Number(tabId);
+  activeGuides.get(id)?.();
   tabs.delete(id);
   save();
   const tab = await chrome.tabs.get(id).catch(() => null);

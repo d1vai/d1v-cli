@@ -82,8 +82,9 @@ Stdout carries native messaging frames only.
 | `chrome_read_page` | yes | Accessibility-tree-like outline with stable element refs, 20,000 characters by default (see below). |
 | `chrome_get_text` | yes | `innerText`, capped. |
 | `chrome_find` | yes | Text, label or placeholder → refs. |
+| `chrome_guide` | yes | Highlight a ref or a fresh screenshot rectangle and wait for a trusted click. Esc cancels. |
 | `chrome_click` | no | Ref or x,y; trusted input through CDP. |
-| `chrome_type` | no | Never into password fields; refuses when nothing editable is focused. |
+| `chrome_type` | no | Never into password fields. With a native single-select ref, selects one exact option label or value using synthetic input/change events. Read back the page because some sites ignore synthetic events. |
 | `chrome_press_key` | no | Keys and chords. |
 | `chrome_scroll` | yes | Moves only the viewport. |
 | `chrome_screenshot` | yes | Viewport at CSS-pixel size (≤ 1568 px long side), JPEG q80 by default (Settings › Behaviour, or `format`/`quality`), returned as `image` with `image_mime`. |
@@ -94,9 +95,38 @@ Stdout carries native messaging frames only.
 
 Input, screenshots, console and network go through `chrome.debugger` (CDP); DOM
 reads through `chrome.scripting` in the extension's isolated world. Element refs live
-in a `WeakRef` table in that isolated world, so the page DOM is never modified.
+in a `WeakRef` table in that isolated world. Only the guide adds a temporary overlay.
 Iframes and closed shadow roots are not read. The debugger stays attached to a tab
 once used (it survives a service-worker restart), so later calls skip the attach.
+
+**Batch known steps.** Pass exact, unique control names from `chrome_read_page`
+to `chrome_batch`. For example, select Blue, fill Quantity, then click Preview.
+
+```json
+{"tab_id":7,"actions":[["Blue"],["Quantity","2"],"Preview"]}
+```
+
+Each step resolves the current page again. A string or one-item array clicks.
+A two-item array fills a text field. Case matters. Ambiguous names fail, so use
+the original action form `{"tool":"chrome_click","arguments":{"ref":"e12"}}`
+when several controls share a name. Both forms can appear in one batch.
+
+**Guide a user.** On an allowed, shared tab, use `chrome_find({"tab_id":7,"query":"Preview"})`
+or `chrome_read_page` to obtain a current ref. Run the guide separately from batches.
+
+```json
+{"tab_id":7,"ref":"e12","caption":"Click Preview to check your changes","expect_text":"Preview ready","timeout_ms":45000}
+```
+
+For a control drawn on canvas, take `chrome_screenshot` of the shared tab, then pass `rect: [x,y,width,height]` in screenshot pixels instead of `ref`. The target patch and viewport must still match the screenshot. Scrolling or resizing cancels the visual guide.
+
+Pass this object to `chrome_guide`. It returns `status=clicked` on a trusted target
+click, or `status=verified` when the optional text appears in the same document
+after that click. Choose text absent at the start. The default wait is 45 seconds
+(maximum 60). On Esc, timeout, navigation or unsupported extensions, stop and
+check the page with the user. Never replace the guide with an automated click.
+Chrome's trusted flag filters page-script clicks but cannot distinguish a person
+from browser-level input. A guide does not grant approval for any other action.
 
 **The outline.** One pass over the DOM collects every visible node with its role,
 name and distance from the viewport; hidden nodes (`display:none`, `aria-hidden`)

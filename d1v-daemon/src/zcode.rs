@@ -18,7 +18,7 @@ use tokio::process::Command;
 /// What [`crate::acp_agents`] looks for to tell that a plan of an account was asked for.
 pub const ACCOUNT_PLAN: &str = "zcode account plan";
 
-/// The app's own executable, which runs the CLI inside it as Node would.
+/// Locate the desktop installation. Its executable is never used to run the CLI.
 #[cfg(target_os = "macos")]
 pub fn app(home: &Path) -> Option<PathBuf> {
     [home.join("Applications"), "/Applications".into()]
@@ -32,23 +32,44 @@ pub fn providers(home: &Path) -> PathBuf {
     home.join(".zcode/v2/provider_config.json")
 }
 
-/// Sets up `command`, which runs `bin`, to serve the protocol.
-pub fn serve(command: &mut Command, bin: &Path) {
-    if bin.ends_with("ZCode.app/Contents/MacOS/ZCode")
-        && let Some(contents) = bin.ancestors().nth(2)
-    {
-        let resources = contents.join("Resources");
+/// Runs the bundled CLI with a Node executable, so discovery cannot open the Electron app.
+pub fn command(bin: &Path) -> Option<Command> {
+    let mut command = if bin.ends_with("ZCode.app/Contents/MacOS/ZCode") {
+        let home = d1v_core::home_dir()?;
+        let resources = bin.ancestors().nth(2)?.join("Resources");
+        let entrypoint = resources.join("glm/zcode.cjs");
+        if !entrypoint.is_file() {
+            return None;
+        }
+        let node = node_runtime(&resources, &home)?;
         let builtin = resources.join("config/provider/zcode-builtin.json");
+        let mut command = crate::local_agents::command(&node);
         command
-            .env("ELECTRON_RUN_AS_NODE", "1")
             .env("ZCODE_BUILTIN_PROVIDER_CONFIG_FILE", &builtin)
             .env("ZCODE_BUILTIN_PROVIDER_BUNDLED_CONFIG_FILE", &builtin)
-            .arg(resources.join("glm/zcode.cjs"));
-        if let Some(home) = d1v_core::home_dir() {
-            command.env("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", providers(&home));
-        }
-    }
+            .env("ZCODE_PERSONAL_PROVIDER_CONFIG_FILE", providers(&home))
+            .arg(entrypoint);
+        command
+    } else {
+        crate::local_agents::command(bin)
+    };
     command.args(["app-server", "--stdio"]);
+    Some(command)
+}
+
+fn node_runtime(resources: &Path, home: &Path) -> Option<PathBuf> {
+    let runtime = resources.join("glm/node-runtime");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    [runtime.join("bin"), runtime, home.join(".local/bin")]
+        .into_iter()
+        .chain(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+        .chain([
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ])
+        .chain(crate::local_agents::node_dirs(home))
+        .map(|dir| dir.join("node"))
+        .find(|node| node.is_file())
 }
 
 /// One connection's translation.

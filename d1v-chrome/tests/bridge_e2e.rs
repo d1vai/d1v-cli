@@ -453,6 +453,34 @@ async fn a_model_tool_call_reaches_the_extension_and_its_result_returns() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_older_extension_fails_the_guide_without_falling_back_to_click() {
+    let mut fx = fixture(vec![
+        tool_reply(
+            "chrome_guide",
+            json!({"tab_id": 7, "ref": "e1", "caption": "Preview"}),
+        ),
+        text_reply("Please update the extension."),
+    ])
+    .await;
+    let mut ext = FakeExtension::start(
+        &fx.daemon.paths.endpoint(),
+        Arc::new(|tool, _| {
+            assert_eq!(tool, "chrome_guide");
+            Some(json!({"ok": false, "output": "Unknown tool chrome_guide."}))
+        }),
+    );
+    ext.daemon_state("connected").await;
+    let project = fx.project.path().canonicalize().unwrap();
+    fx.client.start_session(&project, "guide me").await;
+    let result = fx.client.event("tool_result").await;
+    assert_ne!(result["status"], "ok", "{result}");
+    assert!(result["output"].as_str().unwrap().contains("Unknown tool"));
+    fx.client.event("turn_finished").await;
+    ext.close().await;
+    fx.daemon.shutdown(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_acting_tool_asks_for_approval_first() {
     let mut fx = fixture(vec![
         tool_reply("chrome_click", json!({"ref": "e1"})),
