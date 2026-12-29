@@ -26,6 +26,13 @@
     and missing dates. The serial workspace run passed with the timing test run
     separately. The remote method policy still grants only the existing view access.
 
+# Paired mobile sessions and quotas
+Goal: let phones fork a reachable session, inspect account limits and select an existing Codex or Claude account.
+Background: paired clients currently cannot fork or switch and usage lists only the active account.
+Validators: @api-backend-qa remote relay and access policy, provider fixtures, workspace tests.
+- [x] Verified view/control separation, full-access sources, account snapshots and release build.
+  - cargo test --workspace passed. The additional relay test verified a fork, inherited permissions and rejected an unknown account. Isolated socket smoke on 0.1.57 selected existing Codex and Claude accounts, returned active and alternate rows, and rejected unknown and pending names.
+
 # Agent comparison benchmark
 
 - Goal: a repeatable, free benchmark of d1vd against Claude Code, Codex, pi and OpenCode

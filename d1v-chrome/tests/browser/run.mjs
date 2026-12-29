@@ -715,7 +715,8 @@ test('chat: acting on the page is not asked about; files are attached; typed val
   const body = JSON.stringify(request.body.messages);
   // The scripted model cannot see pictures: the daemon says so where one would be.
   assert(/attached-files/.test(body) && /pasted\.png/.test(body) && /notes\.txt/.test(body), 'the model gets the picture and the file', body.slice(-600));
-  assert(await count('#files .attachment') === 0, 'the tray empties once sent');
+  // The model may hear before the panel has the reply to its send.
+  await L.until('the tray empties once sent', async () => await count('#files .attachment') === 0);
   env.model.answer(request, toolReply('chat_2', 'chrome_find', { tab_id: chatTab.id, query: 'Press me' }));
   request = await env.model.next();
   const ref = JSON.stringify(request.body.messages.at(-1)).match(/ref=(e\d+)/)[1];
@@ -762,6 +763,22 @@ test('chat: a removed chip shares nothing; queued follow-ups; Stop; new chat and
   await side.waitText(/Bridge connected/);
   await side.click('#back');
   await appears('#prompt');
+});
+
+test('chat: a new chat on a tab a session opened keeps that session\'s permissions', async () => {
+  await agent.newSession('full_access', 'Desktop task');
+  await ok('chrome_tab_open', { url: site.url('/other') });
+  await agent.endTurn();
+  const opened = await worker(`chrome.tabs.query({ url: ${JSON.stringify(site.url('/other'))} }).then((tabs) => tabs.sort((a, b) => b.id - a.id)[0])`);
+  await worker(`chrome.tabs.update(${opened.id}, { active: true }).then(() => true)`);
+  await side.click('#new-chat');
+  await L.until('the tab chip', async () => /Other fixture/.test(await textOf('#chip')));
+  await say('Carry on here.');
+  env.model.answer(await env.model.next(), textReply('Carrying on.'));
+  await L.until('the reply', async () => /Carrying on\./.test(await textOf('.msg.assistant:not(.live)')));
+  const { sessions } = await agent.client.call('sessions.list', {});
+  const mine = sessions.filter((s) => s.cwd.endsWith('panel')).sort((a, b) => b.created_at - a.created_at)[0];
+  assert(mine.preset === 'full_access', 'the permissions came along', mine);
 });
 
 test('chat: without the daemon, and without the bridge, it says what to do', async () => {

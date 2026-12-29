@@ -211,7 +211,8 @@ panel.js / chat.js ⇄ service worker ⇄ {"type":"panel", id, method, params} �
 The extension never sends daemon requests. It names one of `models`, `sessions`,
 `create`, `open`, `send`, `interrupt`, `approve`, `unqueue`, `promote` (`src/bridge/panel.rs`), and
 the bridge builds the request: the panel's sessions work in `<local home>/chrome/panel`,
-always with the `ask` preset and `bare`, the daemon allows `chrome_*` tools in that
+`bare` and with the `ask` preset (a chat started on a tab another session brought in
+takes over that session's preset), the daemon allows `chrome_*` tools in that
 folder without asking, other approvals are only allow-once or reject, uploads are written
 under its `uploads/`, and
 every method that names a session is refused unless that session works in that folder.
@@ -237,7 +238,11 @@ What is at stake is the user's signed-in browser: mail, banking, admin consoles.
   the extension cannot check.
 - **Approval.** In the panel's own chats acting on pages is not asked about, by the
   user's choice: a page that talks the model into something can therefore act on any
-  signed-in site in a shared tab. Commands and file changes on the computer still ask.
+  signed-in site in a shared tab. Commands and file changes on the computer still ask,
+  except in a chat started on a tab that a `full_access` or `accept_edits` session
+  brought in: it takes over that preset, so there a page that misleads the model can
+  change files (and with `full_access` run commands) unasked. The extension only names
+  the session; the bridge accepts one it has served and reads the preset itself.
   Other sessions follow their preset: `ask` asks, `read_only` refuses, `full_access`
   runs.
 - **Stop.** "Stop agent control" in the side panel detaches the debugger from every tab,

@@ -583,11 +583,12 @@ async fn a_phone_pairs_and_works_within_its_level() {
     let hello = link.call(&mut relay, "hello", hello).await.unwrap();
     let methods = hello["methods"].to_string();
     assert!(methods.contains("sessions.send") && methods.contains("remote.self"));
+    assert!(methods.contains("sessions.fork") && methods.contains("account.switch"));
     for hidden in [
         "remote.status",
         "remote.respond",
         "mcp.add",
-        "sessions.fork",
+        "account.set_default_env",
         "env.merge",
     ] {
         assert!(!methods.contains(hidden), "{methods}");
@@ -612,6 +613,25 @@ async fn a_phone_pairs_and_works_within_its_level() {
         .await
         .unwrap();
     assert_eq!(made["preset"], "ask");
+    let fork = link
+        .call(
+            &mut relay,
+            "sessions.fork",
+            json!({"session_id": made["id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fork["forked_from"], made["id"]);
+    assert_eq!(fork["preset"], "ask");
+    assert!(
+        link.call(
+            &mut relay,
+            "account.switch",
+            json!({"id":"codex","account":"../unknown"})
+        )
+        .await
+        .is_err()
+    );
     let full = json!({"cwd": project.path(), "preset": "full_access"});
     denied(link.call(&mut relay, "sessions.create", full.clone()).await);
     let elsewhere = json!({"cwd": other.path()});

@@ -105,6 +105,9 @@ struct Shared {
     /// Sessions that used the browser during their current turn: their state changes go
     /// to the extension until the turn ends.
     working: Mutex<HashSet<String>>,
+    /// Sessions that have used this browser. A side panel chat started on a tab one of
+    /// them brought in takes over its permission preset.
+    drivers: Mutex<HashSet<String>>,
     /// The connection to the daemon once registered, for the side panel's requests.
     daemon: Mutex<Option<Arc<DaemonConn>>>,
     /// Replies and notifications for the side panel, in order. Unlike tool calls they
@@ -150,6 +153,7 @@ where
         last_session: Mutex::default(),
         browser: Mutex::default(),
         working: Mutex::default(),
+        drivers: Mutex::default(),
         daemon: Mutex::default(),
         to_panel,
         panel_sessions: Mutex::default(),
@@ -651,6 +655,11 @@ fn forward_session_state(shared: &Shared, session: &Value) {
 
 /// Lets the extension show which session is driving the browser.
 fn announce_session(conn: &Arc<DaemonConn>, shared: &Arc<Shared>, session_id: &str) {
+    shared
+        .drivers
+        .lock()
+        .unwrap()
+        .insert(session_id.to_string());
     shared
         .working
         .lock()

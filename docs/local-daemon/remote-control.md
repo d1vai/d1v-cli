@@ -155,7 +155,12 @@ Every level:
   `control` and `full` add: `sessions.create`, `sessions.send`, `sessions.interrupt`,
   `sessions.update`, `sessions.archive`, `sessions.compact`, `sessions.side`, `approvals.respond`,
   `inbox.cancel`, `inbox.promote`, `tasks.stop`, `files.search`, `commands.list`,
-  `commands.expand`.
+  `commands.expand`, `sessions.fork`, `account.switch`.
+- Pass `{"include_accounts":true}` to `usage.list` for additional Codex and Claude quota rows
+  in `account_usage`. The parent row is the active account. To switch, send an existing name,
+  e.g. `{"id":"codex","account":"work"}`. This affects the computer and requires an idle agent.
+- Fork uses the source session's access rules. Pass `session_id` and optionally `through_seq` for
+  a branch ending at one message.
 - A folder (`cwd`) must be the `cwd` or `project_root` of a session this computer already has.
 - `sessions.send` takes no `attachments` from a remote device yet (phase 2), and a file mention must
   stay inside the session's folder.
