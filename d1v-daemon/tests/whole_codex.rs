@@ -136,6 +136,10 @@ fn of(events: &[Value], kind: &str) -> Vec<Value> {
 
 impl Daemon {
     fn start() -> Self {
+        Self::with_idle_seconds(0)
+    }
+
+    fn with_idle_seconds(seconds: u64) -> Self {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let home = dir.path();
         let bin = home.join(".local/bin");
@@ -150,7 +154,7 @@ impl Daemon {
             .env_clear()
             .env("HOME", home)
             .env("PATH", "/usr/bin:/bin")
-            .env("D1V_AGENT_IDLE_SECS", "0")
+            .env("D1V_AGENT_IDLE_SECS", seconds.to_string())
             .env("D1V_LOCAL_HOME", &root)
             .stdout(Stdio::null())
             .spawn()
@@ -440,6 +444,43 @@ fn rules_and_hooks_do_not_answer_for_the_user() {
     assert_eq!(of(&done, "turn_finished")[0]["outcome"], "failed");
     let said = of(&done, "error")[0]["message"].to_string();
     assert!(said.contains("rules"), "{said}");
+}
+
+#[test]
+fn moved_project_reports_the_folder_and_recovers_after_restore() {
+    let mut daemon = Daemon::start();
+    let id = daemon.session("full_access", "default");
+    let moved = daemon.home().join("moved");
+    fs::rename(daemon.work(), &moved).unwrap();
+    let failed = daemon.turn(&id, "hi", yes());
+    let message = of(&failed, "error")[0]["message"].to_string();
+    assert!(
+        message.contains("session folder") && !message.contains("sign-in"),
+        "{message}"
+    );
+    assert!(!daemon.work().exists());
+    assert!(daemon.read("frames").is_empty());
+
+    fs::rename(moved, daemon.work()).unwrap();
+    let done = daemon.turn(&id, "try again", yes());
+    assert_eq!(of(&done, "turn_finished")[0]["outcome"], "completed");
+}
+
+#[test]
+fn moving_a_project_also_blocks_reuse_of_a_running_codex() {
+    let mut daemon = Daemon::with_idle_seconds(60);
+    let id = daemon.session("ask", "default");
+    let done = daemon.turn(&id, "hi", yes());
+    assert_eq!(of(&done, "turn_finished")[0]["outcome"], "completed");
+    let frames = daemon.read("frames");
+    fs::rename(daemon.work(), daemon.home().join("moved")).unwrap();
+    let failed = daemon.turn(&id, "go on", yes());
+    assert!(
+        of(&failed, "error")[0]["message"]
+            .to_string()
+            .contains("session folder")
+    );
+    assert_eq!(daemon.read("frames"), frames);
 }
 
 #[test]

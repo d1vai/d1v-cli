@@ -1,9 +1,11 @@
-# Integrate browser controls and saved agent settings
+# Missing project folders in whole-agent sessions
 
-- Goal: synchronize local changes with the paired account release.
-- Background: local usage dispatch predates paired account support. Preserve the released dispatch and integrate agent and extension updates.
-- Validators: @session-runtime-qa workspace tests, Chrome panel unit tests, @api-backend-qa remote relay tests.
-- [x] Merged the remote usage dispatch. cargo fmt --all --check passed, 4 panel tests passed, and cargo test --workspace passed (1102 passed, 4 ignored), including remote relay coverage.
+- Goal: explain a missing working directory before starting or reusing a CLI.
+- Background: moving a project left an idle Codex session pointing to a missing folder. Process startup reported a model or login error.
+- Validators: @session-runtime-qa real daemon with a moved and restored folder, Codex integration tests, formatting and daemon tests.
+- [x] Check the session folder before process reuse and on spawn failure. The new regression reproduced the incorrect sign-in error before the change. After the change cargo fmt --all --check passed, cargo test --locked -p d1v-daemon passed (263 passed, 3 ignored), and the final whole_codex run passed 8/8 including warm reuse and restoration. A new session in the replacement project completed a live Codex turn.
+- Pre-commit verification passed with cargo test --workspace --locked (1104 passed, 4 ignored).
+- The signed app still needs a future build to display the new diagnostic. Missing projects are never silently redirected.
 
 # Native select interactions
 

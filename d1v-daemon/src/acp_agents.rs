@@ -230,6 +230,13 @@ impl ModelResolver for Routes {
     }
 }
 
+fn unavailable_folder() -> LlmError {
+    LlmError::Unreachable(
+        "The session folder is missing or inaccessible. Restore it at its original location or start a new session in the correct folder."
+            .into(),
+    )
+}
+
 struct WholeAgent {
     kind: Kind,
     bin: PathBuf,
@@ -269,6 +276,12 @@ impl LlmClient for WholeAgent {
                 _ => None,
             })
             .ok_or_else(failed)?;
+        // A folder can disappear between turns, even while a CLI is still running.
+        // Never run in a different project with this session's permissions.
+        if !Path::new(&self.session.cwd).is_dir() {
+            self.host.warm.take(&self.session.id);
+            return Err(unavailable_folder());
+        }
         // The process of the turn before, if nothing it was started with has changed.
         let kept = self.host.warm.take(&self.session.id);
         // Until this request ends, however it does.
@@ -894,7 +907,14 @@ impl Process {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|_| failed())?;
+            .map_err(|_| {
+                // The folder may have disappeared after the check at turn start.
+                if launch.cwd.is_dir() {
+                    failed()
+                } else {
+                    unavailable_folder()
+                }
+            })?;
         Ok(Self {
             kind,
             input: child.stdin.take(),
